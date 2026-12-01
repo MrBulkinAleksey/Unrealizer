@@ -1,41 +1,111 @@
-# Unrealizer
+<p align="center">
+  <img src="docs/assets/unrealizer-banner.svg" alt="Unrealizer by urPackage — Classic Unreal Engine Converter, 3D Viewer, and Character &amp; Weapon Mixer" width="100%">
+</p>
 
-Open-source asset converter for classic Unreal Engine games. Reads UE1, UE2, and UE3 packages (plus console releases) and writes standard interchange files (glTF, FBX, PNG, WAV, STL/3MF) or UT2004 `.usx` static meshes.
+<p align="center">
+  <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.1.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.1.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
+  <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 + Consoles"></a>
+  <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
+</p>
 
-New here? Read the [quick start](docs/quick-start.md), then the [wiki](docs/wiki/README.md). Unrealizer ships no game files: point it at games you already own ([LEGAL.md](LEGAL.md)).
+<p align="center">
+  <a href="https://www.nexusmods.com/profile/urPackage"><img src="https://img.shields.io/badge/Nexus%20Mods-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Nexus Mods"></a>
+  <a href="https://www.moddb.com/members/urpackage"><img src="https://img.shields.io/badge/ModDB-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="ModDB"></a>
+  <a href="https://gamebanana.com/members/808304"><img src="https://img.shields.io/badge/GameBanana-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="GameBanana"></a>
+  <a href="https://www.youtube.com/@urPackage"><img src="https://img.shields.io/badge/YouTube-%40urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="YouTube"></a>
+  <a href="https://steamcommunity.com/id/urpackage"><img src="https://img.shields.io/badge/Steam-urPackage-FFB61C?style=flat-square&amp;labelColor=19100B" alt="Steam"></a>
+  <a href="https://urpackage.github.io/"><img src="https://img.shields.io/badge/Mod%20Hub-urpackage.github.io-FFDE80?style=flat-square&amp;labelColor=19100B" alt="Mod Hub"></a>
+</p>
 
-## Supported games
+## Built for the Unreal community
 
-- **UE1:** Unreal Gold and Unreal Tournament (UT99) PC, plus UT99 PS2 (`.umd`, `.lin`, AICA audio) and Dreamcast (`.u`, `.unr`, `.utx`, `.pvr`, `.adx`, `.dat`).
-- **UE2:** Unreal Championship 1, Unreal Tournament 2003/2004, Unreal II: The Awakening (`.un2`, Golem `.gem`), and Unreal Championship 2 (Xbox).
-- **UE3:** Unreal Tournament 3 on PC, PS3 (big-endian `.xxx`, zlib, RSX textures, `.msf` audio), and Xbox 360 (big-endian `.xxx`, LZX, tiled textures, `.xma` audio).
-- **UE4 and UE5 (paused):** Early `.pak`, `.utoc`, and `.uasset` readers exist in the repository ([docs/ue4-ue5.md](docs/ue4-ue5.md)), though active development is paused while classic UE1–UE3 support is finished.
+I made Unrealizer for the Unreal community so players, modders, and modelers can inspect, convert, and kitbash classic Unreal assets in one open-source tool. Point it at game folders you already own ([LEGAL.md](LEGAL.md)), and it exports characters, weapons, maps, textures, and sounds to glTF, FBX, PNG, WAV, 3D-printable STL/3MF, or UT2004 `.usx` packages.
 
-Run `unrealizer support` (or check [docs/games.md](docs/games.md)) for the full support matrix and per-game notes.
+My favorite part is the **Character and Weapon Mixer**. You can take a head from one character, arms from another, or combine weapon barrels, stocks, and projectiles across Unreal games right inside the 3D viewer. Mixes save to tiny `.recipe.json` files that hold only package paths and part picks (`unrealizer recipe check`), so anyone can share cool builds without posting copyrighted game files. I cannot wait to see what the community creates and shares with each other.
 
-## What else is in the box
+New here? Start with the [quick start](docs/quick-start.md), check the [wiki](docs/wiki/README.md), or jump into the [3D viewer guide](docs/viewer/README.md).
 
-- **3D viewer:** `unrealizer-viewer` previews packages, maps, and glTF exports ([docs/viewer](docs/viewer/README.md)).
-- **Blender add-on:** Imports packages into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
-- **Character and weapon mixer:** `unrealizer mix` builds modular characters or weapons from `.recipe.json` files ([docs/character-mixer.md](docs/character-mixer.md), [docs/weapon-mixer.md](docs/weapon-mixer.md)).
-- **3D printing:** `unrealizer print` exports watertight STL, 3MF, and OBJ meshes ([docs/3d-printing.md](docs/3d-printing.md)).
-- **Batch export:** `unrealizer batch` converts an entire install or mod folder and writes `batch-report.json` ([docs/batch.md](docs/batch.md)).
+---
+
+## Interface & 3D viewer
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/viewer/content-tree.png"><img src="docs/viewer/content-tree.png" alt="Unrealizer 3D Viewer and Content Browser showing MercFemaleA with skeleton overlay" width="100%"></a>
+      <br><strong>3D Asset Browser &amp; Skeleton Inspector</strong><br>
+      <sub>Scan installs and inspect meshes, animations, bones, and materials side by side.</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/viewer/character-builder.png"><img src="docs/viewer/character-builder.png" alt="Unrealizer Character Builder swapping head and arm parts between UT2004 characters" width="100%"></a>
+      <br><strong>Character Part Mixer</strong><br>
+      <sub>Mix heads, torsos, arms, hands, legs, and feet across packages, then export glTF or recipes (<a href="docs/character-mixer.md">guide</a>).</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/viewer/weapon-builder.png"><img src="docs/viewer/weapon-builder.png" alt="Unrealizer Weapon Builder combining UE1 weapon parts and custom projectiles" width="100%"></a>
+      <br><strong>Weapon &amp; Projectile Mixer</strong><br>
+      <sub>Swap bodies, barrels, stocks, and grips, attach custom projectiles, and tune fire modes (<a href="docs/weapon-mixer.md">guide</a>).</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/viewer/map-builder.png"><img src="docs/viewer/map-builder.png" alt="Unrealizer Map Builder carving BSP rooms and placing lights and pickups" width="100%"></a>
+      <br><strong>Map Builder</strong><br>
+      <sub>Carve rooms, drop in meshes from any classic game, place lights and starts, and export `.t3d` + glTF (<a href="docs/map-builder.md">guide</a>).</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/viewer/photo-mode.png"><img src="docs/viewer/photo-mode.png" alt="Unrealizer Photo Mode rendering a showcase shot with neon rim lighting" width="100%"></a>
+      <br><strong>Showcase Photo Mode</strong><br>
+      <sub>Stage turntable shots, neon rim lighting, and crisp showcase PNGs from the viewer or CLI (<a href="docs/viewer/photo-mode.md">guide</a>).</sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/viewer/unrealscript.png"><img src="docs/viewer/unrealscript.png" alt="Unrealizer UnrealScript workspace showing class tree and syntax-highlighted editor" width="100%"></a>
+      <br><strong>UnrealScript Workspace</strong><br>
+      <sub>Browse extracted classes, trace inheritance, and compile mutators through `ucc make` (<a href="docs/unrealscript.md">guide</a>).</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Supported games & consoles
+
+Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full per-game breakdown.
+
+| Era | Titles & Console Editions | Highlights |
+|---|---|---|
+| **UE1** | Unreal Gold, UT99 PC, UT99 PS2 (`.umd`, `.lin`, AICA audio), UT99 Dreamcast (`.u`, `.unr`, `.utx`, `.pvr`, `.adx`, `.dat`) | Vertex & LOD meshes, BSP maps, textures, sounds/music, `.umod`/`.umd` unpacking |
+| **UE2** | Unreal Championship 1, UT2003, UT2004, Unreal II (`.un2`, Golem `.gem`), Unreal Championship 2 (Xbox) | Rigged characters & animations, static meshes (glTF / FBX), maps, mixer, `.usx` export |
+| **UE3** | Unreal Tournament 3 PC, UT3 PS3 (big-endian `.xxx`, zlib, RSX textures, `.msf` audio), UT3 Xbox 360 (big-endian `.xxx`, LZX, tiled textures, `.xma` audio) | Skeletal meshes, animations, static meshes + collision hulls, BSP/terrain maps, audio, `--to ut2004` |
+| **UE4 / UE5** | Status: **paused** | Early `.pak`, `.utoc`, and `.uasset` readers exist ([docs/ue4-ue5.md](docs/ue4-ue5.md)); active work is paused while classic UE1–UE3 tools ship |
+
+## Extra tools included
+
+- **Blender add-on:** Imports packages directly into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
+- **3D printing:** `unrealizer print` builds watertight STL, 3MF, and OBJ meshes ready for slicers ([docs/3d-printing.md](docs/3d-printing.md)).
+- **Batch export:** `unrealizer batch` converts an entire install or mod folder and generates `batch-report.json` ([docs/batch.md](docs/batch.md)).
+- **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md)).
+
+---
 
 ## Install
 
 Prebuilt downloads are on the [Releases](https://github.com/urpackage/Unrealizer/releases) page:
 
-- **Windows:** run `unrealizer-<version>-windows-x86_64-setup.exe`. It installs for your user without an admin prompt, adds `unrealizer` to PATH, and adds a Start menu entry for the viewer. A plain `.zip` is there too.
-- **Linux:** unpack `unrealizer-<version>-linux-x86_64.tar.gz` and run `./install.sh` (installs to `~/.local/bin`; `./install.sh --uninstall` removes it).
+- **Windows:** Run `unrealizer-<version>-windows-x86_64-setup.exe`. It installs per user without an admin prompt, adds `unrealizer` to PATH, and creates a Start menu shortcut for the viewer. A standalone `.zip` is available alongside it.
+- **Linux:** Unpack `unrealizer-<version>-linux-x86_64.tar.gz` and run `./install.sh` (installs to `~/.local/bin`; `./install.sh --uninstall` removes it).
 
-Every release bundle includes `LICENSE`, `LEGAL.md`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting a release: [docs/releasing.md](docs/releasing.md).
+Every download includes `LICENSE`, `LEGAL.md`, and `BRING-YOUR-OWN-GAME-FILES.txt`. Building and cutting releases: [docs/releasing.md](docs/releasing.md).
 
 ## First steps
 
 ```
-unrealizer scan <any game file or folder>   # which game, what is inside, the command to convert it
-unrealizer convert <file> --asset <Name>    # character, weapon or map -> glTF folder (skins found automatically)
-unrealizer support                          # what converts for each game; `support ut2004` for quirks
+unrealizer scan <any game file or folder>   # detect the game, list contents, and print the convert command
+unrealizer convert <file> --asset <Name>    # convert character, weapon, static mesh, or map to glTF
+unrealizer support                          # list supported games; `support ut2004` shows per-game notes
 ```
 
 ## Commands
@@ -64,7 +134,20 @@ cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...
 cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html
 ```
 
-To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your sample folder before `cargo test --workspace`.
+To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test --workspace`.
+
+---
+
+## urPackage links
+
+More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
+
+- **ModDB:** [moddb.com/members/urpackage](https://www.moddb.com/members/urpackage)
+- **Nexus Mods:** [nexusmods.com/profile/urPackage](https://www.nexusmods.com/profile/urPackage)
+- **GameBanana:** [gamebanana.com/members/808304](https://gamebanana.com/members/808304)
+- **YouTube:** [@urPackage](https://www.youtube.com/@urPackage)
+- **Steam:** [steamcommunity.com/id/urpackage](https://steamcommunity.com/id/urpackage)
+- **GitHub & Mod Hub:** [github.com/urpackage](https://github.com/urpackage) · [urpackage.github.io](https://urpackage.github.io/)
 
 ## License
 
