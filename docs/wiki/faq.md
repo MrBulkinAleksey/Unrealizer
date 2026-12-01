@@ -42,4 +42,4 @@ glTF in about 20 ms on a cloud test machine (without skins).
 
 **How do I report a bug or add a game?**
 Open an issue with the `--json` output of the failing command. To add a
-game, start from `docs/findings.md` and `_config/prior-art.md`.
+game, start from `docs/findings.md` and `crates/unrealizer-core/src/games/`.

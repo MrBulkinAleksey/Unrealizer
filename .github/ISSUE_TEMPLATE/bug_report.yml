@@ -1,0 +1,56 @@
+name: Bug report
+description: Report a broken package, conversion error, or viewer crash
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Do not upload copyrighted game files (`.utx`, `.ukx`, `.usx`, `.uax`, `.u`, `.unr`, `.upk`, `.xxx`, `.iso`, or extracted assets).
+        Paste the `--json` output and package names instead.
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system
+      options:
+        - Windows
+        - Linux
+        - macOS
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Unrealizer version
+      placeholder: e.g. v0.1.0 or commit hash
+    validations:
+      required: true
+  - type: input
+    id: game
+    attributes:
+      label: Game and platform
+      placeholder: e.g. UT2004 PC, UT3 Xbox 360, UT99 Dreamcast
+    validations:
+      required: true
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened
+      description: Describe what went wrong and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Command or viewer steps and `--json` output
+      description: Paste the command or viewer steps you ran, plus any `--json` output from the CLI.
+      render: shell
+    validations:
+      required: false
+  - type: checkboxes
+    id: agreement
+    attributes:
+      label: Copyrighted files check
+      options:
+        - label: I have not attached any copyrighted game files or proprietary assets.
+          required: true

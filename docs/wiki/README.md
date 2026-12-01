@@ -19,11 +19,10 @@ need more than that.
 
 - [Findings](../findings.md): format facts that each took a real sample or a
   debugging session to learn, with how they were verified.
-- [`_config/format-versions.md`](../../_config/format-versions.md): package
-  version numbers by engine generation and game.
-- [`_config/prior-art.md`](../../_config/prior-art.md): where UEViewer,
-  CUE4Parse and SurrealEngine keep the code for each format.
-- [`_config/glossary.md`](../../_config/glossary.md): terms used in the code.
+- [Games and their quirks](../games.md): package version numbers, formats, and
+  known traps by engine generation and game.
+- [Game catalog](../../crates/unrealizer-core/src/games/): per-game definitions
+  and format overrides in code.
 
 Wiki pages are plain Markdown in `docs/wiki/`, so a fix is a normal pull
 request. Keep facts that only hold for one game on the games page (edit the
