@@ -1,0 +1,21 @@
+[package]
+name = "unrealizer-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "unrealizer"
+path = "src/main.rs"
+
+[dependencies]
+unrealizer-core = { path = "../unrealizer-core" }
+unrealizer-viewer = { path = "../unrealizer-viewer" }
+unrealizer-print = { path = "../unrealizer-print" }
+anyhow.workspace = true
+clap.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing.workspace = true
+tracing-subscriber.workspace = true

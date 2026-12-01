@@ -1,0 +1,133 @@
+name: Release
+
+# Push a tag like v0.2.0 to build Windows and Linux downloads and attach them
+# to a draft GitHub release. Running it by hand (workflow_dispatch), or a PR that
+# touches packaging, builds the same files as workflow artifacts without a release.
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - ".github/workflows/release.yml"
+      - "packaging/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Oldest supported runner, so the binary runs on older glibc distros too.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install viewer system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target ${{ matrix.target }} -p unrealizer-cli -p unrealizer-viewer
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)-dev.${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          name=unrealizer-${{ steps.version.outputs.version }}-linux-x86_64
+          mkdir -p dist/$name
+          cp target/${{ matrix.target }}/release/unrealizer target/${{ matrix.target }}/release/unrealizer-viewer dist/$name/
+          cp packaging/linux/install.sh packaging/linux/unrealizer-viewer.desktop README.md LICENSE LEGAL.md dist/$name/
+          cp packaging/BRING-YOUR-OWN-GAME-FILES.txt dist/$name/
+          chmod +x dist/$name/install.sh
+          tar -C dist -czf dist/$name.tar.gz $name
+          rm -rf dist/$name
+
+      - name: Package (Windows zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "unrealizer-${{ steps.version.outputs.version }}-windows-x86_64"
+          $stage = "dist/$name"
+          New-Item -ItemType Directory -Force $stage | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/unrealizer.exe, target/${{ matrix.target }}/release/unrealizer-viewer.exe, README.md, LICENSE, LEGAL.md, packaging/BRING-YOUR-OWN-GAME-FILES.txt $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/$name.zip"
+
+      - name: Package (Windows installer)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --no-progress -y
+          }
+          & $iscc /Qp `
+            "/DAppVersion=${{ steps.version.outputs.version }}" `
+            "/DBinDir=$PWD\target\${{ matrix.target }}\release" `
+            "/DOutDir=$PWD\dist" `
+            packaging\windows\unrealizer.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force "dist/unrealizer-${{ steps.version.outputs.version }}-windows-x86_64"
+
+      - name: Smoke test
+        shell: bash
+        run: target/${{ matrix.target }}/release/unrealizer --help
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: unrealizer-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --draft --generate-notes \
+            --title "Unrealizer $GITHUB_REF_NAME"

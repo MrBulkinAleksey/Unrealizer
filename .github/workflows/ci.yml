@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fmt:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install viewer system libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-dev libwayland-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --workspace --all-targets --locked 2>&1 | tee build.log
+
+      - name: Test
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
+
+      # Turn build errors and each failing test's output into annotations, so failures show on
+      # the PR's Checks tab without opening the raw log.
+      - name: Annotate test failures
+        if: failure()
+        shell: bash
+        run: |
+          touch build.log test.log
+          # Drop CRs and the colour codes CARGO_TERM_COLOR adds.
+          sed -i -e 's/\r$//' -e 's/\x1b\[[0-9;]*m//g' build.log test.log
+          awk '/^---- .* stdout ----$/ { name = $2; gsub(/::/, " ", name); body = ""; n = 0; next }
+               name != "" && /^$/ { printf "::error title=%s::%s\n", name, body; name = ""; next }
+               name != "" && n < 15 { gsub(/%/, "%25"); body = body $0 "%0A"; n++ }' test.log
+          grep -h -A6 -E "^error(\[|:)" build.log test.log | head -60 | awk '{ gsub(/%/, "%25"); b = b $0 "%0A" } END { if (b != "") print "::error title=build::" b }'
+
+      # Report-only for now: existing lints would fail every open PR.
+      # Switch to `-- -D warnings` once the backlog is cleared.
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked

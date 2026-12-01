@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["crates/unrealizer-core", "crates/unrealizer-cli", "crates/unrealizer-viewer", "crates/unrealizer-print"]
+
+[workspace.package]
+version = "0.1.0"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/urpackage/Unrealizer"
+edition = "2021"
+
+[workspace.dependencies]
+thiserror = "1"
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+flate2 = "1"
+clap = { version = "4", features = ["derive"] }

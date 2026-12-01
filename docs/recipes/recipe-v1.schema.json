@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/urpackage/Unrealizer/docs/recipes/recipe-v1.schema.json",
+  "title": "Unrealizer shareable recipe, version 1",
+  "description": "Spec: docs/recipes/README.md. `unrealizer recipe check` is the authoritative check.",
+  "type": "object",
+  "required": ["unrealizer_recipe", "kind", "meta", "recipe"],
+  "properties": {
+    "unrealizer_recipe": { "const": 1 },
+    "kind": { "enum": ["character", "weapon"] },
+    "meta": {
+      "type": "object",
+      "required": ["title"],
+      "properties": {
+        "title": { "type": "string", "minLength": 1 },
+        "author": { "type": "string" },
+        "description": { "type": "string" },
+        "games": { "type": "array", "items": { "enum": ["ut99", "ut2004", "uc2", "ut3", "ut4", "ue5"] } },
+        "tags": { "type": "array", "items": { "type": "string" } },
+        "license": { "type": "string" },
+        "preview": { "type": "string" }
+      }
+    },
+    "recipe": { "type": "object" }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "kind": { "const": "character" } } },
+      "then": { "properties": { "recipe": { "$ref": "#/$defs/character" } } }
+    },
+    {
+      "if": { "properties": { "kind": { "const": "weapon" } } },
+      "then": { "properties": { "recipe": { "$ref": "#/$defs/weapon" } } }
+    }
+  ],
+  "$defs": {
+    "packagePath": {
+      "type": "string",
+      "description": "Prefer <game>:<path inside the game folder>, e.g. ut2004:Animations/HumanFemaleA.ukx"
+    },
+    "region": {
+      "enum": ["head", "torso", "hips", "left_arm", "right_arm", "left_hand", "right_hand", "left_leg", "right_leg", "left_foot", "right_foot"]
+    },
+    "weaponPart": { "enum": ["body", "barrel", "stock", "scope", "grip", "magazine", "hands"] },
+    "character": {
+      "type": "object",
+      "required": ["name", "base", "sources"],
+      "properties": {
+        "name": { "type": "string" },
+        "base": { "type": "string" },
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source", "regions"],
+            "properties": {
+              "source": { "type": "string" },
+              "regions": { "type": "array", "items": { "$ref": "#/$defs/region" } }
+            }
+          }
+        },
+        "sources": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["package"],
+            "properties": {
+              "package": { "$ref": "#/$defs/packagePath" },
+              "asset": { "type": "string" },
+              "skins": { "type": "array", "items": { "$ref": "#/$defs/packagePath" } },
+              "bone_overrides": { "type": "object", "additionalProperties": { "type": "string" } }
+            }
+          }
+        }
+      }
+    },
+    "weapon": {
+      "description": "Weapon mixer recipe; full reference in docs/weapon-mixer.md.",
+      "type": "object",
+      "required": ["name", "base", "sources"],
+      "properties": {
+        "name": { "type": "string" },
+        "base": { "type": "string" },
+        "parts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["source", "parts"],
+            "properties": {
+              "source": { "type": "string" },
+              "parts": { "type": "array", "items": { "$ref": "#/$defs/weaponPart" } },
+              "scale": { "type": "number" }
+            }
+          }
+        },
+        "remove": { "type": "array", "items": { "$ref": "#/$defs/weaponPart" } },
+        "fire_modes": { "type": "array", "items": { "type": "object" } },
+        "sources": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "required": ["package"],
+            "properties": {
+              "package": { "$ref": "#/$defs/packagePath" },
+              "class": { "type": "string" },
+              "asset": { "type": "string" },
+              "view": { "enum": ["first_person", "third_person", "pickup"] },
+              "skins": { "type": "array", "items": { "$ref": "#/$defs/packagePath" } }
+            }
+          }
+        },
+        "projectiles": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "object",
+            "properties": { "package": { "$ref": "#/$defs/packagePath" }, "class": { "type": "string" }, "asset": { "type": "string" } }
+          }
+        }
+      }
+    }
+  }
+}

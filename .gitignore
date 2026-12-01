@@ -1,0 +1,12 @@
+/target/
+/.worktrees/
+/stages/*/output/*.png
+/stages/*/output/*.uasset
+/stages/*/output/*.gltf
+/stages/*/output/*.bin
+/.canon_sync/
+.unrealizer-scratch/
+/blender/unrealizer_import/bin/
+/blender/*.zip
+__pycache__/
+*.pyc

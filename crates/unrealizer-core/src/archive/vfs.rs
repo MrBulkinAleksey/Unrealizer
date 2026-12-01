@@ -1,0 +1,311 @@
+//! One view over a cooked UE4/UE5 game's archives: every `.pak` and
+//! `.utoc` under a `Content/Paks` folder (or the files given), mounted
+//! together so assets can be found by path and loaded as packages.
+//!
+//! Later archives win when two contain the same path, which matches how
+//! patch paks (`*_P.pak`) override the base game.
+
+use super::aes_key::AesKey;
+use super::iostore::{ChunkId, IoStore};
+use super::pak::PakFile;
+use crate::error::{ParseError, Result};
+use crate::package::zen::{is_zen_package, parse_zen, ScriptObjects};
+use crate::package::Package;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+enum Archive {
+    Pak(PakFile),
+    Io(IoStore),
+}
+
+#[derive(Debug, Clone)]
+pub struct VfsEntry {
+    pub path: String,
+    pub size: u64,
+    archive: usize,
+}
+
+/// A package loaded from the archives, ready for the asset readers.
+pub struct LoadedPackage {
+    pub path: String,
+    pub package: Package,
+    /// Bytes the package's `serial_offset`s index into.
+    pub data: Vec<u8>,
+    /// `.ubulk` bytes when the package has a companion bulk file.
+    pub bulk: Option<Vec<u8>>,
+    /// Zen packages only: see [`crate::package::zen::ZenPackage`].
+    pub legacy_offset_delta: i64,
+    pub zen: bool,
+}
+
+impl LoadedPackage {
+    /// Loads a package from disk: `.uasset`/`.umap` (+ `.uexp`, `.ubulk`
+    /// beside it), or a zen package extracted from an IoStore container
+    /// (class names then need the game's `global.utoc`: use [`GameFiles`]).
+    pub fn open(path: &Path) -> Result<Self> {
+        let bulk = std::fs::read(path.with_extension("ubulk")).ok();
+        let head = std::fs::read(path)?;
+        if is_zen_package(&head) {
+            let z = parse_zen(&head, None)?;
+            return Ok(Self {
+                path: path.display().to_string(),
+                package: z.package,
+                data: head,
+                bulk,
+                legacy_offset_delta: z.legacy_offset_delta,
+                zen: true,
+            });
+        }
+        let (package, data) = Package::open(path)?;
+        Ok(Self {
+            path: path.display().to_string(),
+            package,
+            data,
+            bulk,
+            legacy_offset_delta: 0,
+            zen: false,
+        })
+    }
+}
+
+pub struct GameFiles {
+    archives: Vec<(PathBuf, Archive)>,
+    /// Lower-cased path -> entry.
+    entries: BTreeMap<String, VfsEntry>,
+    pub script_objects: Option<ScriptObjects>,
+    /// Archives that could not be opened, with the reason.
+    pub skipped: Vec<(PathBuf, String)>,
+}
+
+fn find_archives(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = rd.flatten().map(|e| e.path()).collect();
+    items.sort();
+    for p in items {
+        if p.is_dir() {
+            find_archives(&p, out, depth + 1);
+        } else if is_archive(&p) {
+            out.push(p);
+        }
+    }
+}
+
+pub fn is_archive(p: &Path) -> bool {
+    matches!(
+        p.extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("pak") | Some("utoc")
+    )
+}
+
+impl GameFiles {
+    /// Mounts every `.pak`/`.utoc` in `inputs` (files or folders, searched
+    /// recursively). Archives that fail to open are listed in `skipped`.
+    pub fn open(inputs: &[PathBuf], key: Option<AesKey>) -> Result<Self> {
+        let mut files = Vec::new();
+        for i in inputs {
+            if i.is_dir() {
+                find_archives(i, &mut files, 0);
+            } else {
+                files.push(i.clone());
+            }
+        }
+        // Base archives first, patches (`_P`) last so they override.
+        files.sort_by_key(|p| {
+            let s = p
+                .file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            (s.ends_with("_p"), p.clone())
+        });
+        let mut vfs = Self {
+            archives: Vec::new(),
+            entries: BTreeMap::new(),
+            script_objects: None,
+            skipped: Vec::new(),
+        };
+        for f in files {
+            let is_utoc = f
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("utoc"));
+            let opened = if is_utoc {
+                IoStore::open(&f, key.clone()).map(Archive::Io)
+            } else {
+                PakFile::open(&f, key.clone()).map(Archive::Pak)
+            };
+            match opened {
+                Ok(a) => vfs.mount(f, a),
+                Err(e) => vfs.skipped.push((f, e.to_string())),
+            }
+        }
+        if vfs.archives.is_empty() {
+            let why = vfs
+                .skipped
+                .first()
+                .map(|(p, e)| format!(" ({}: {e})", p.display()))
+                .unwrap_or_default();
+            return Err(ParseError::Unsupported(format!(
+                "no readable .pak or .utoc archives found{why}"
+            )));
+        }
+        Ok(vfs)
+    }
+
+    fn mount(&mut self, path: PathBuf, a: Archive) {
+        let idx = self.archives.len();
+        let mut add = |p: &str, size: u64| {
+            self.entries.insert(
+                p.to_ascii_lowercase(),
+                VfsEntry {
+                    path: p.to_string(),
+                    size,
+                    archive: idx,
+                },
+            );
+        };
+        match &a {
+            Archive::Pak(p) => p.entries.iter().for_each(|e| add(&e.name, e.size)),
+            Archive::Io(s) => {
+                s.entries.iter().for_each(|e| add(&e.name, e.size));
+                let global = ChunkId {
+                    id: 0,
+                    index: 0,
+                    kind: ChunkId::SCRIPT_OBJECTS,
+                };
+                if self.script_objects.is_none() && s.has_chunk(&global) {
+                    if let Ok(so) = s.read_chunk(&global).and_then(|c| ScriptObjects::parse(&c)) {
+                        self.script_objects = Some(so);
+                    }
+                }
+            }
+        }
+        self.archives.push((path, a));
+    }
+
+    pub fn archive_count(&self) -> usize {
+        self.archives.len()
+    }
+
+    pub fn archive_paths(&self) -> impl Iterator<Item = &Path> {
+        self.archives.iter().map(|(p, _)| p.as_path())
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = &VfsEntry> {
+        self.entries.values()
+    }
+
+    /// Finds a file by exact path, case-insensitively, or by `/Game/...`
+    /// package path, or by unique path suffix.
+    pub fn find(&self, path: &str) -> Option<&VfsEntry> {
+        let p = path
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if let Some(e) = self.entries.get(&p) {
+            return Some(e);
+        }
+        let p = p
+            .strip_prefix("game/")
+            .map(|r| format!("content/{r}"))
+            .unwrap_or(p);
+        let tail = format!("/{p}");
+        let mut hits = self.entries.iter().filter(|(k, _)| k.ends_with(&tail));
+        let first = hits.next()?;
+        Some(first.1)
+    }
+
+    pub fn read(&self, path: &str) -> Result<Vec<u8>> {
+        let e = self
+            .find(path)
+            .ok_or_else(|| ParseError::Unsupported(format!("no file {path} in the archives")))?;
+        match &self.archives[e.archive].1 {
+            Archive::Pak(p) => p.read(&e.path),
+            Archive::Io(s) => s.read(&e.path),
+        }
+    }
+
+    /// Every `.uasset` / `.umap` path, in sorted order.
+    pub fn packages(&self) -> Vec<&str> {
+        self.entries
+            .values()
+            .filter(|e| {
+                let l = e.path.to_ascii_lowercase();
+                l.ends_with(".uasset") || l.ends_with(".umap")
+            })
+            .map(|e| e.path.as_str())
+            .collect()
+    }
+
+    /// Loads `.uasset`/`.umap` (+ `.uexp`, `.ubulk`) or a zen package.
+    pub fn load_package(&self, path: &str) -> Result<LoadedPackage> {
+        let mut p = path.to_string();
+        if !p.to_ascii_lowercase().ends_with(".uasset")
+            && !p.to_ascii_lowercase().ends_with(".umap")
+        {
+            if self.find(&format!("{p}.uasset")).is_some() {
+                p.push_str(".uasset");
+            } else {
+                p.push_str(".umap");
+            }
+        }
+        let entry = self
+            .find(&p)
+            .ok_or_else(|| ParseError::Unsupported(format!("no package {path} in the archives")))?
+            .clone();
+        let stem = &entry.path[..entry.path.rfind('.').unwrap_or(entry.path.len())];
+        let bulk = self.read(&format!("{stem}.ubulk")).ok();
+        let mut data = self.read(&entry.path)?;
+        if is_zen_package(&data) {
+            let z = parse_zen(&data, self.script_objects.as_ref())?;
+            return Ok(LoadedPackage {
+                path: entry.path,
+                package: z.package,
+                data,
+                bulk,
+                legacy_offset_delta: z.legacy_offset_delta,
+                zen: true,
+            });
+        }
+        if let Ok(uexp) = self.read(&format!("{stem}.uexp")) {
+            data.extend_from_slice(&uexp);
+        }
+        let package = Package::parse(&data)?;
+        Ok(LoadedPackage {
+            path: entry.path,
+            package,
+            data,
+            bulk,
+            legacy_offset_delta: 0,
+            zen: false,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mounts_a_folder_of_paks_and_reads_by_suffix() {
+        let Some(dir) =
+            crate::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue4/pak/packs")
+        else {
+            eprintln!("skipping: test-assets/ue4/pak/packs not present");
+            return;
+        };
+        let key = AesKey::parse("lNJbw660IOC+kU7cnVQ1oeqrXyhk4J6UAZrCBbcnp94=").unwrap();
+        let vfs = GameFiles::open(&[dir], Some(key)).unwrap();
+        assert!(vfs.archive_count() >= 40);
+        assert!(vfs.skipped.is_empty(), "{:?}", vfs.skipped);
+        assert_eq!(vfs.read("directory/nested.txt").unwrap().is_empty(), false);
+    }
+}

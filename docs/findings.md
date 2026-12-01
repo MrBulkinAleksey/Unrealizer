@@ -1,0 +1,547 @@
+# Unrealizer findings (hard-won facts)
+
+Facts that cost a debugging session or a real-sample check to learn. Each entry
+says how it was verified. Newest first inside each section. Stage evidence
+lives in `stages/*/output/`; this file is the short form for the Unreal canon
+(`unreal_canon`, corpus `formats`), synced with `scripts/sync_project_canon.py`.
+
+## UE4 / UE5 packages
+
+- **The summary layout is fully gated by three versions** (`LegacyFileVersion`,
+  `FileVersionUE4`, `FileVersionUE5`) plus the editor bit
+  (`PackageFlags & 0x8000_0000 == 0`). Guessing table strides breaks on real
+  files; read every field in order. Exact layout and gate table:
+  `stages/01-foundation/references/ue4-ue5-package-layout.md`. Verified
+  2026-10-20: a decoder built from it parsed all 886 `.uasset` files in the NAS
+  `UC2004_UE5` and `Tron2_UE5` projects, with the summary ending exactly at
+  `NameOffset` and the export table ending exactly at `DependsOffset`.
+- **UE 5.4+ (`LegacyFileVersion` -9, `ue5` >= 1016) moved fields.** `SavedHash`
+  (20 bytes) and `TotalHeaderSize` come *before* the custom-version list, and
+  the package `Guid` is gone. Older readers that assume the UE4 order shift
+  every later field. Real UE 5.7 editor saves carry ue4 522 / ue5 1018.
+- **UE5 packages still carry `FileVersionUE4` = 522.** A UE5 fixture with
+  ue4 = 0 takes the oldest layout for every ue4-gated field and does not
+  match real files. Fixtures now use 522.
+- **Entry sizes are a quick sanity check.** `FObjectImport`: 40 bytes in a UE
+  5.7 editor save, 36 in UE 4.27 editor, 28 in UE 4.27 cooked. `FObjectExport`:
+  112 bytes in UE 5.7, 104 in UE 4.27.
+- **Unversioned packages (ue4 = ue5 = 0, from `-unversioned` cooks, common in
+  shipped games) carry no layout version.** They need the game's engine
+  version from outside the file (CUE4Parse takes it as a setting). With 0
+  every gate reads false and a reader silently takes the pre-4.0 layout, so
+  ours now refuses them with a clear "unversioned" error (2026-11-29).
+- **`PKG_UnversionedProperties` (0x2000) also changes the export table.** The
+  16-byte ScriptSerialization start/end offsets (ue5 >= 1010) are present only
+  when that flag is clear. The name-table hash pair exists only at
+  ue4 >= 504 (NAME_HASHES_SERIALIZED).
+- **CUE4Parse reads an older-UE4 `NumTextureAllocations` field** when
+  `LegacyFileVersion` > -7. Our reader skips it the same way; unverified on a
+  real pre-4.27 file.
+- **No `AnimSequence` exists in either NAS UE5 project** (census 2026-10-20: 114
+  Skeleton, 114 SkeletalMesh, 0 AnimSequence). An AnimSequence reference must
+  come from a fresh UE 5.x editor save.
+- **Cooked writer layout (2026-10-20):** we write -7 / ue4 522 / licensee 0,
+  flags `0x8000_0200`, in UE's own file order: summary, names, imports (28 B
+  each), exports (104 B each), depends map, then payloads. `TotalHeaderSize` =
+  first payload offset; `BulkDataStartOffset` = file length;
+  `FirstExportDependency` = -1 with four zero dependency counts. An earlier
+  writer patched i32 summary offsets with 8-byte `usize` writes, which smashed
+  the next field. Summary offsets are i32 patches; export SerialSize /
+  SerialOffset are i64 at ue4 >= 511 and are patched as 8 bytes.
+- **Our cooked writer is layout-valid but not yet UE-loadable** (review
+  2026-11-29): exports use ObjectFlags 0x40 (RF_Transient; UE wants
+  RF_Public|RF_Standalone 0x3), class imports name `CoreUObject` / the class
+  itself with Outer 0 (UE wants ClassPackage `/Script/CoreUObject`, ClassName
+  `Class`, Outer = a `/Script/Engine` Package import), non-struct exports set
+  a SuperIndex (should be 0), and the custom-version list is empty. Fix these
+  before claiming a package loads in UE.
+- **A cooked `.uasset` is not editor source.** UnrealEd will not open our
+  cooked texture as an editable asset; import the companion PNG instead.
+
+- **UE 5.4+ property tags are a different format** (ue5 >= 1012,
+  PROPERTY_TAG_COMPLETE_TYPE_NAME). The type is a tree of FName + child
+  count nodes (`ArrayProperty(StructProperty(BoneNode(/Script/Engine)))`),
+  followed by i32 Size and a u8 flag byte; ArrayIndex and PropertyGuid
+  appear only when their flag bit is set. Our classic UE4 tag reader misreads
+  every UE 5.4+ asset. Exports also start with a 1-byte class
+  serialization-control field from ue5 >= 1011. Verified on the UE 5.7
+  Skeleton sample (2026-11-29).
+- **UE5 Skeleton payloads round-trip byte for byte** with
+  `assets::ue5::skeleton` (UE 5.7 sample, 54 bones). Bind poses are f64
+  FTransforms (rotation, translation, scale) from ue5 >= 1004; editor
+  packages add an FString ExportName per bone. Exact layout in the layout
+  doc's USkeleton section.
+
+## UE3 packages
+
+- UE3 tables need `HeadersSize`, an i32 `PackageGroup`, i32 FNames, and an
+  export tail (ComponentMap, ExportFlags, NetObjectCount + Guid, one unknown
+  i32). Validated on UT3 `CH_Krall_Cine.upk` (v512: 261 names, 59 exports,
+  27 imports).
+- Every UE3 export starts with an i32 `NetIndex` (ArVer >= 322) before the
+  property list.
+- UE3 `FPropertyTag`: `Size` is the whole payload (an `ArrayProperty`'s
+  count included), every tag with `Size > 0` has a payload (static-array
+  elements too), `BoolProperty` stores its value after `ArrayIndex` (i32
+  below ArVer 673, byte after), `ByteProperty` adds an `EnumName` FName from
+  ArVer 633. Struct elements of dynamic arrays are tagged lists.
+- `TArray::BulkSerialize` (index buffers, GPU skin vertices) has an i32
+  `ElementSize` before the count from ArVer 453. `VJointPos` is just
+  orientation + position from ArVer 224.
+- UT3 skeletal meshes (v512): LOD = Sections, index bulk array, `f68`
+  (u16), UsedBones, `f74` (bytes), Chunks, Size, NumVertices, Edges (16 B),
+  RequiredBones, FWordBulkData (header + inline), GPU skin (bUseFull
+  PrecisionUVs i32, bulk array of `FGPUVert3Half/Float`; position first below
+  ArVer 592; PC never uses packed positions). GPU vertex bone indices go
+  through the owning chunk's bone map. Only LOD 0 is read.
+- UE3 non-root bind rotations are inverted relative to UE1/2 and to UE3
+  animation keys: flip W for every bone but the root (UEViewer ConvertMesh).
+- UT3 animations: no native RawAnimData before ArVer 577. Single-key rotation
+  tracks have no Mins/Ranges; multi-key ones always do before ArVer 761.
+  Rotation and translation channels have independent key counts.
+- UT3 cooked textures: top mips may be `.tfc`-stored or unused; decode the
+  inline chain. Compressed bulk holds one (compressed, uncompressed) size
+  pair per block after the summary.
+- Material diffuse: follow `DiffuseColor.Expression` through expression
+  inputs to the first `MaterialExpressionTextureSample*`; fall back to
+  `ReferencedTextures` with a `_D` name. MICs: diffuse-named texture
+  parameter, else `Parent`.
+- Batch 2026-12-01: all 27 skeletal meshes in UT3 `CookedPC/Weapons/WP_*.upk`
+  convert (`convert --asset <mesh> --to gltf`) with 0 glTF validator errors;
+  25 resolve every slot texture. Sockets become bone child nodes.
+- Streamed `.tfc` texture data is reported as unsupported, not guessed.
+- UT3 `UStaticMesh` (ArVer 472..685, UEViewer `UStaticMesh3::Serialize`):
+  props, `Bounds` (28 B), `BodySetup` (object ref), bulk `kDOPNodes`, bulk
+  `kDOPTriangles` (4 x u16: three vertex indices + material = the collision
+  triangles, indexing the LOD 0 vertices), `InternalVersion`, a name array
+  when InternalVersion >= 17 below ArVer 593, then the LODs. LOD:
+  `FUntypedBulkData` (skip), sections (9 i32 at v512: Material, f10, f14,
+  bEnableShadowCasting, FirstIndex, NumFaces, MinVertex, MaxVertex, Index;
+  ArVer >= 514 adds an int-pair array), position stream (VertexSize,
+  NumVerts, bulk FVector), UV stream (NumTexCoords, ItemSize, NumVerts,
+  bUseFullPrecisionUVs, bulk items: packed tangent + normal, a 4 B colour for
+  ArVer 434..614, then float or half UVs), colour stream (ArVer >= 615),
+  shadow-volume stream (below 686), NumVerts, bulk u16 indices. Sections with
+  NumFaces 0 exist and must not become empty glTF primitives.
+- **UT3 whole-package compression & console packages (`2026-12-01`)**:
+  - Cooked UE3 packages with `PKG_StoreCompressed` (`0x02000000`, `*_SF.upk`,
+    `.ut3` maps, `*_LOC_*.upk`, `Core.u`/`Engine.u`, plus PS3 `.XXX` and Xbox
+    360 `.xxx`) store an uncompressed summary up to `NameOffset` (`105`) and
+    `CompressedChunks` holding `FCompressedChunkHeader` streams (LZO `0x2` on PC,
+    Zlib `0x1` on PS3 with 64 KB blocks, LZX `0x4` on Xbox 360 with 128 KB
+    blocks). `Package::read_bytes` decompresses them and clears
+    `PKG_StoreCompressed`, making 953/953 Steam UT3 PC packages readable.
+  - Console big-endian UE3 headers pack `(licensee << 16) | version` as a single
+    32-bit `u32` (not two `u16`s): PS3 `0x00000200` (`v512`) and Xbox 360
+    `0x00000202` (`v514`).
+  - Xbox 360 `XMemCompress` LZX framing uses big-endian chunk headers (2-byte
+    `u16` compressed length for 32 KB blocks, or `0xFF` + big-endian `u16`
+    uncompressed + `u16` compressed lengths). Big-endian Xbox 360 v514 `FObjectExport`
+    omits `ComponentMap` (68 bytes vs PS3/PC v512 72 bytes); UE3 `.ut3` maps
+    can hold 65–280 `ComponentMap` entries (`implausible` cap raised to `65_536`).
+  - Verified (`2026-12-01`): PS3 `CH_IRONGUARD_MALE_SF.XXX` / `MALE2_SF.XXX`,
+    `CORE.XXX`, `DM-DECK.XXX` and Xbox 360 `CH_IRNM_Blaine_SF.xxx`, `Core.xxx`,
+    `DM-Sanctuary.xxx` open and convert skeletal characters (`1134`/`4453` verts).
+    PS3 inline `Texture2D` mips decode linearly as RSX DXT (`155` PNGs from
+    `CH_IRONGUARD_MALE_SF.XXX`), and Xbox 360 inline `Texture2D` mips untile
+    cleanly via `XGAddress2DTiledOffset` with 16/32-bit byte swaps (`18/18` PNGs
+    in `CH_IRNM_Blaine_SF.xxx` + `2/2` character textures resolved). Both consoles
+    also ship `Textures.tfc` / `CharTextures.tfc` for full-res streamed mips.
+  - UT3 audio (`2026-12-01`): all 17 `Sounds/INT/*.upk` wave packs export
+    2,036 `.ogg` files (`0` failed); PS3 exports raw Sony `.msf` (`4D 53 46 02`,
+    `28`/`98` files on `DM-DECK_LOC_INT`/`DM-DECK`), Xbox 360 exports raw `.xma`
+    (`18`/`67` files on `DM-Diesel_LOC_int`/`DM-Sanctuary`).
+  - UT3 static meshes (`2026-12-01`): PC `Environments/*.upk` and PS3 v512
+    `DM-DECK.XXX --asset S_EV_FogSheet_01` convert cleanly; Xbox 360 v514
+    `DM-Sanctuary.xxx` hits `implausible array count -1023410176` (`StaticMesh`
+    LOD layout at v514 needs investigation).
+- **UT2004 `.utx` edge cases (`2026-12-01`)**: trailing tiny mips (`1x1`/`2x1`)
+  in DXT textures can be 0 bytes (`Albatross_architecture.utx`,
+  `InterfaceContent.utx`, `MapThumbnails.utx`, `PC_UrbanTex.utx`), and some
+  `Texture` exports (`X_jm-prefabs.utx`) have empty mip chains; skipping empty
+  tail mips and placeholder textures allows all 5 packages to export cleanly.
+- UT3 simple collision lives in the mesh's `RB_BodySetup`:
+  `AggGeom` (`KAggregateGeom`) holds `ConvexElems` (tagged structs:
+  `VertexData` = FVector array, `FaceTriData` = int triangles, plus cooked
+  plane/edge data) and `BoxElems` (`TM` FMatrix rows X/Y/Z/origin, full
+  extents `X`/`Y`/`Z`). Unrealizer exports these as `UCX_<mesh>_NN` glTF
+  nodes (UE4/5 collision prefix) and `MCDCX_<mesh>_NN` ASE objects (UT2004).
+  Sphere/capsule elements are not converted yet.
+- UT3 normal maps: the material's `Normal` input (or a `normal`-named MIC
+  parameter, or an `_N` referenced texture). Unreal normal maps are
+  DirectX (Y down): glTF `normalTexture` gets green flipped, and Z rebuilt
+  when the map has only X/Y (blue all 0).
+- Cooked UT3 materials and textures often live in another package
+  (`HU_Deco` meshes use `HU_Deco_Materials`, ...): follow the import's
+  outermost package to `<Name>.upk` anywhere under `CookedPC/`.
+- Batch 2026-12-01: all 1,967 static meshes in UT3
+  `CookedPC/Environments/*.upk` (138 packages) convert with 0 glTF validator
+  errors; 1,872 have every slot textured (2,179 of 2,278 slots; 72 slots
+  have no material), 1,630 carry 3,711 collision hulls.
+
+## Static mesh write-back
+
+- UT2004 (`convert --asset <mesh> --to ut2004 -o <UT2004 folder>`): writes
+  `<Mesh>Pkg/Models/<Mesh>.ase`, `<Mesh>Pkg/Textures/*.tga` and
+  `<Mesh>Pkg/Classes/<Mesh>Pkg.uc` (`#exec TEXTURE IMPORT`, then
+  `#exec STATICMESH IMPORT NAME=<Mesh> FILE=Models\<Mesh>.ase COLLISION=0`);
+  `ucc make` builds `System/<Mesh>Pkg.u`. The package is not named after the
+  mesh because a class and a mesh cannot share a name in one package.
+- ASE axes: Max is right-handed Z-up, Unreal left-handed Z-up, so the writer
+  negates Y (the importer flips it back) and keeps index order, as the glTF
+  writer does for its Y/Z swap. UVs are written V-up (`1 - v`). Not yet
+  checked in UnrealEd/`ucc`: verify orientation and facing on the first
+  in-game import.
+- UE5: the glTF folder from `--to gltf` is the hand-off. Unreal's importers
+  treat `UCX_`-prefixed meshes as convex collision; not yet checked with
+  UE 5.x glTF (Interchange) import.
+
+## Telling the games apart (`unrealizer scan`, 2026-12-01)
+
+- **UC2 packages (version 145-151, licensee 0/1) have no compact index.**
+  Table FName indices, FString lengths and array counts are int32; from 150
+  the import/export `PackageIndex` is int16, and export class/super values
+  are int32 that fit in int16 (UE Viewer `Serialize2X`). With this, `info`
+  and `list` read `K_Female.ukx`, `T_CharacterSkins.utx`, `DM-Praxis.unr`.
+  Object data: see "UC2, Unreal II and UC1 object data" below.
+- **UC1 names are `u16 len + chars + NUL + u32 flags`** (version 119,
+  licensee 28/30). Verified on `test-assets/uc1/AdriftML.utx` and all 139
+  packages in UC1's `System/XBoxGame.umd`. Textures and animation keys:
+  see "UC2, Unreal II and UC1 object data" below.
+- **UMOD (`.umod`, `.ut4mod`, console `.umd`)**: 20-byte trailer `magic
+  0x9FE3C5A3, dir_offset, file_size, version, crc`; compact count, then per
+  file compact name length + name + NUL, `u32 offset, size, flags`. The first
+  stored file is often a package, so test for the trailer before the package
+  tag. Bonus Pack 4 stores both `System\` and `system\`; unpack keeps the
+  first spelling. Checked on `UTBonusPack4.umod` (19 files) and UC1
+  `XBoxGame.umd` (139 files).
+- **UT2004 is not only version 118-128**: its Steam install has 30 `.utx`
+  at version 99 (UT2003 development saves, which our header code calls UE1)
+  and `Sounds/Announcer.uax` at 68. Identify by install folder first. No UE1
+  game wrote 70-99, so 70-99 is reported as UT2003/UT2004.
+- **Unreal II (110/2481, 2609)**: tables and object data convert (maps,
+  static meshes, textures, sounds). Characters are Golem `.gem` (`LGEM` magic).
+- **UT99 Bonus Pack 4 `SkeletalChars.u` holds UE1 `SkeletalMesh` exports**
+  (NewXan, WarMachineBoss); our UE1 path reads only LodMesh/Mesh.
+
+## UC2, Unreal II and UC1 object data (2026-12-01)
+
+- **UC2 property tags** start with a `UseObject` byte (version >= 148). A
+  tag of `01 00000000` (UseObject set, object 0) is "None": that is how every
+  struct property's inner tag list ends (`Region` = `PointRegion` holding
+  `Zone`, `iLeaf`, `ZoneNumber`). Level URL strings use int32 lengths.
+- **UC2 actors in a state** (`RF_HasStack`) store the `FStateFrame` code
+  offset as 16 bits, not a compact index. Before this, every
+  `StaticMeshActor` in `DM-Praxis.unr` failed (399 of 1215 actors read).
+- **UC2 textures** read with the int32 indices; `T_CharacterSkins.utx` has a
+  `Format` property (8 = DXT5) and all 225 textures export. The alpha
+  channel is a mask, so diffuse PNGs look sparse in viewers that show alpha.
+- **UC2 skeletal meshes**: from version 136 one int precedes the LOD models,
+  and each `FStaticLODModel` ends with three vectors (>= 136), sections,
+  shorts, an int, an `FUC2Unk1` vertex block (licensee 0: 64-byte items, 3+3+1+1+8
+  ints) and `FUC2Unk2` groups (>= 128). The base `Points`/`Wedges`/
+  `Triangles`/`VertInfluences` are present, so geometry comes from them. All
+  22 meshes in `K_Female.ukx` convert. Mesh texture refs are null; the skin
+  is the skin package's `<Mesh>_Diffuse` (5 of 22 match by name).
+- **UC2 animation (>= 147)**: `FNamedBone` adds a vector (>= 130) and byte
+  (>= 132). Moves are a byte buffer (`DataSize`, plus a flag on licensee 1
+  meaning "in an .xpr"), then the motion chunk headers (analog tracks carry
+  only `Flags`, flex tracks only their type), then per array its byte size;
+  keys come from the buffer in the same order. Type 4 maps to 3 from
+  version 130. 197 sequences read from `K_Female.ukx`; frame 0 quaternions
+  sit within 0.01 (median 1 - |dot|) of the bind pose.
+- **UC2 static meshes** add `f120, VectorScale, 4 ints` (>= 135) and
+  `VectorBase` (>= 137) after the second bounding box. On licensee 0 the
+  streams are the plain UT2004 ones (UE Viewer's int-packed reading is for
+  licensee 1, and it then loads geometry from `.xpr`). Index buffers are
+  triangle strips; `NumFaces` counts indices. Read as lists they leave half
+  the faces missing; as strips the `DM-Praxis.unr` tube closes.
+- **Unreal II** textures carry one extra byte (equal to `TextureType`)
+  between the properties and the mip array. BSP nodes have 16 more bytes
+  after `ExclusiveSphereBound` (zero in `PD_Hell.un2`). Version-110 static
+  meshes already use the version-112 layout (`AsteroidA` reads 479 verts,
+  800 tris).
+- **UC1 textures** ship the 64x64 top mip with zero bytes; start at the first
+  mip with data (as UE Viewer does for `DemoPlayerSkins.utx`).
+- **UC1 animation keys** are shorts: quaternions / 16383, positions / 100
+  (UE Viewer `AnalogTrack::SerializeUC1`). Not yet checked on the
+  `XBoxGame.umd` packages.
+- **Golem `.gem`** (`Aida.gem`): `LGEM` skeletal container — now natively decoded (see "Unreal II Golem (`.gem` / `LGEM`), 2026-12-01" below).
+
+## UE2 (UT2004 / UC2) characters
+
+- **Load characters by name.** In `HumanFemaleA.ukx` the first SkeletalMesh
+  export is `MercFemaleB` (31 bones); the tracer `MercFemaleA` has 39 bones,
+  89 anims (`BipedFemaleA`), 2490 verts, 2 slots. Unnamed loads give the wrong
+  mesh.
+- **Skins live in another package.** `MercFemaleA` slot textures
+  (`MercFemaleABodyA`, `MercFemaleAHeadA`) are imports resolved from the live
+  UT2004 `Textures/PlayerSkins.utx`. `DemoPlayerSkins.utx` uses different
+  names (`MercFem1_Body`) and does not resolve them.
+- `IrMeshMaterial.texture_ref` on real UE2 meshes is a package `ObjectRef`
+  (usually a negative import), not a slot index. `validate_closure` still
+  assumes a slot index; do not run it on real UE2 closures.
+- **UC2 textures omit the `Format` property.** Infer it from the base mip's
+  byte count (4 Bpp RGBA8, 3 Bpp RGB8, 1 Bpp P8, 0.5 Bpp block-aligned DXT1).
+  Palette-less P8 gets the engine's grayscale ramp (`UTexture::PostLoad`).
+  Verified on 419 textures from `UC2PlayerPictures.utx` and
+  `UC2PlayerSkins.utx`.
+- UE1 and UE2 disagree on texture format codes: UE1 6/7 = DXT3/DXT5, UE2 7/8
+  (per UEViewer `GetTexturePixelFormat`).
+- Legacy `EPolyFlags` used for blend mode: Masked 0x02, Translucent 0x04,
+  Modulated 0x40, AlphaBlend 0x20000. PBR defaults when the source has no
+  maps: roughness 0.8, metallic 0.0, reported on `FidelityReport.defaulted`.
+- `PD_Hell.un2` is Unreal II v110 (pre-112 StaticMesh layout); UT2004 `.usx`
+  samples are v126.
+- **Unreal II Steam (v110, licensee `2481` and `2609`)**: both licensee
+  versions use the same 1-byte `UTexture` tail and 16-byte BSP node extra.
+  `GraysonT.utx`, `JungleT.utx`, and `SulferonT.utx` use `Format = 10`
+  (`TEXF_G16`, 16-bit LE grayscale -> high-byte grayscale RGBA8). `GrantT.utx`
+  contains only `FinalBlend` wrappers and 0 `Texture` exports; `M09a.usx`
+  is an empty 0-export stub. Verified on Steam Unreal II (2026-12-01): 47/47
+  `.un2` maps, 34/35 `.usx` static meshes (`M09a.usx` empty), 55/57 `.utx`
+  bitmap packages (other 2 FX/material-only), and 77/77 `.uax` sounds convert.
+- **UC1 (`XBoxGame.umd`) and UC2 (2026-12-01)**: unpacking `XBoxGame.umd` yields
+  139 readable v119 (`lic=28/30`) packages; all 7/7 `.ukx` characters and 88/91
+  `.utx` texture packages export (`CheckerFXUC.utx` is `TexPanner`-only,
+  `DefaultFluid.utx`/`gooseFX.utx` have 0 exports), while 3/3 Xbox `.usx` and
+  16/16 stub `.uax` (audio is in XACT `.xwb/.xsb`) remain unsupported. UC2 PC
+  spot-checks (`K_Female.ukx`, `K_Male.ukx`, `K_Liandri.ukx`,
+  `S_LI_Architecture.usx`, `CTF-Judgment.unr`, `CIN_Stadium_Tex.utx`) convert
+  cleanly; `XboxStaticMeshes/*.usx` (`lic=1`) fail cleanly because geometry
+  lives in `.xpr`.
+- Known gap: UT2004 `WarfareFonts.utx` fails on an FString property holding a
+  lone-surrogate UTF-16 code unit.
+- **UE1-3 IR bone rotations are Unreal's legacy quaternions**, inverted for
+  every non-root bone; `IrSkeleton::global_bind_matrices` on a UE2 skeleton
+  puts MercFemaleB's head bone at x=62 while its head vertices are at z=200.
+  Conjugate non-root rotations first (`mixer::retarget::bind_positions` with
+  `BindConvention::LegacyUnreal`). The UE5 reader stores standard rotations,
+  so the glTF exporter (which assumes legacy) gives wrong joints for a UE5
+  skeleton: checked 2026-12-01, `nf_b_foot_R` lands at glTF y=2.8 m instead
+  of 0.18 m.
+
+- **UT2004 player meshes are placed by `ULodMesh` fields, not the skeleton.**
+  HumanFemaleA meshes: `MeshOrigin` (0, 0, 105), `RotOrigin` yaw -16384,
+  `MeshScale` 0.44. Now kept as `IrSkeletalMesh::legacy_placement`; the
+  UT2004 `#exec MESH ORIGIN` takes yaw/pitch/roll as `RotOrigin >> 8`.
+- **No hand-written UE2 skeletal meshes.** `FStaticLODModel::SkinningData`
+  (UEViewer `UnMesh2.h`: "floating stream format") is undocumented, so a
+  playable UT2004 mesh comes from `ucc make` importing a PSK, not from a
+  package writer.
+
+## UE1 (UT99 / Unreal) vertex meshes
+
+- **`LodMesh` and `Mesh` exports convert to glTF morph targets.** Every frame
+  is a full set of packed `FMeshVert` words (X:11, Y:11, Z:10 signed, raw
+  integers, no /8 scaling unlike the `.3d` files). The in-game pose is
+  `RotOrigin * ((v - MeshOrigin) * MeshScale)`. Wedge indices skip the
+  `SpecialVerts` block at the start of each frame. Verified 2026-11-30: all
+  542 `LodMesh`/`Mesh` exports in UT99 `BotPack.u` (198), `UnrealShare.u`
+  (232) and `UnrealI.u` (112) convert; all 50 in `UPak.u` parse in tests.
+- **UE1 vertex-mesh triangles must be re-wound for glTF.** With the exporter's
+  Y/Z swap, raw winding gives negative signed volume on 50 of 50 `UPak.u`
+  meshes; swapping corners 0 and 1 fixes it.
+- **UT99 player models carry no mesh textures.** The player class whose
+  `Mesh` default is the model (`TMale2` for `Soldier`) names the skin in
+  `DefaultSkinName` ("SoldierSkins.blkt"), and the game script assigns
+  `<skin><n>` per slot, with face variants like `blkt4Malcom`. The converter
+  does the same: slot texture index *i* draws `Blkt<i+k>` (k = 0 or 1,
+  whichever resolves more), loading the skin package from the `Textures`
+  folder. Soldier, Commando, FCommando, SGirl and Boss come out fully
+  textured. Classes that set `MultiSkins`/`Skin` instead are honoured too.
+
+- **UT99 Dreamcast (`BOTPACK.U`, `DCEXTRA.U`, `DCTEX.UTX`, `DCMINITEX.UTX`,
+  `*.UNR`, `*.PVR`, `*.ADX`)**:
+  - `.UNR` maps (`DM_BARRICADE_DC`, `DOM_HOOD_DC`) are standard UE1 v69 packages
+    and convert directly; `*.DAT` (`ENTRY.DAT`, `DM_DECK16_DC.DAT`) are
+    interleaved linear-load streams (`UMOD` magic at offset 0 for `ENTRY.DAT`,
+    dependency headers injected mid-stream in `*_DC.DAT`).
+  - `.UTX` mipmaps store Sega PowerVR `PVRT` payloads (`VQ`, `VQ+Mipmaps`,
+    `Twiddled`, `Twiddled+Mipmaps`, `Rectangle` in `ARGB1555`, `RGB565`,
+    `ARGB4444`) with no `Format` property on the `UTexture` (`DCTEX.UTX`: 233,
+    `DCMINITEX.UTX`: 23, plus standalone `DCGAME.PVR`).
+  - Secret Level's `ULodMesh` leaves PC `Verts` and `Faces` empty and appends
+    five arrays: `TArray` strips (`mat, flags, first, count`), strip indices
+    (`u16`), compressed frame vertices (`u16` stream: bit 15 = 15-bit signed
+    5-bit delta `(dx, dy, dz)` from previous vertex in the same frame; bit 15
+    = 0 = 31-bit `(w0<<16)|w1` with `X = 10b*2, Y = 11b, Z = 10b`), `u32`
+    frame offsets, and strip `(u8 u, u8 v)` coordinates. Strip indices already
+    address `0..FrameVerts` directly (do not re-add `SpecialVerts`). Verified
+    all 257 meshes in `BOTPACK.U` convert cleanly, and closed-shell signed
+    volumes (`AutoML`, `Trans3loc`, `Flag1M`, `MedBox`) match positive PC
+    volumes.
+  - `DCEXTRA.U` `USound` prepends four zero bytes before a `RIFF/WAVE` header
+    using `wFormatTag = 0x0020` (Yamaha AICA 4-bit ADPCM); voice directories
+    (`VOICE*/`) contain standard CRI `.ADX` streams.
+- **UT99 PlayStation 2 (`PSX2SHIP.UMD`, `PSX2LINS.UMD`)**:
+  - `PSX2SHIP.UMD` is a standard UMOD container with 5 character `.utx` packages
+    (388 textures, row-major P8, no GS swizzle). `PSX2LINS.UMD` holds 57
+    `.lin` linear-load streams (`e0 fc 11 16` prefix).
+
+## Weapons (UT99 / UT2004), 2026-12-01
+
+- UT2004 1st/3rd-person weapon meshes (`Animations/Weapons.ukx`) reference
+  Shaders/FinalBlends in `Textures/WeaponSkins.utx`; `convert` follows them
+  with the map loader's slot resolution through the game folders, so no
+  `--skins` is needed. 28/28 meshes validate, 47/48 slots textured (one
+  ShockRifle_1st effect slot left).
+- UT2004 pickups and props are `StaticMesh` exports (`StaticMeshes/
+  WeaponStaticMesh.usx` etc.); `convert --asset <StaticMesh>` writes a
+  textured, unskinned glTF. 38/38 validate, 35 fully textured.
+- UT99 weapon ammo counters (`FlakAmmoLED`, `AmmoLed`, `miniammoled`) are
+  `ScriptedTexture`s drawn at run time; their `SourceTexture` is exported as
+  the background.
+
+## UE1 maps (`.unr`)
+
+- **UE1 v60–61 `UModel` (Unreal Gold campaign maps: 54 of 55 `.unr`)**:
+  `FSphere` omits its `f32` radius at `version <= 61` (12 bytes; radius is
+  `version > 61`), and `UModel` stores 5 compact object refs (`Vectors`,
+  `Points`, `BspNodes`, `BspSurfs`, `Verts`) instead of inline arrays. Each
+  referenced `UDatabase` export starts with `skip_state_frame` + property list +
+  `i32 count, i32 max`: `Vectors`/`Points` store `FVector`s, `BspNodes` stores
+  nodes with `Zone0`/`Zone1` as compact indices (identical to bytes for 0..63),
+  `BspSurfs` stores UE1 surfs, and `Verts` stores `(pVertex, iSide)` compact
+  pairs. Verified on all 54 v60–61 maps in Steam Unreal Gold (2026-11-30).
+- **`ULevel` layout (v60+)**: state frame if `RF_HasStack`, property list,
+  `Actors` as a TTransArray (i32 count, i32 max, compact refs), then URL
+  (4 FStrings, options array, port i32, valid i32), then the `Model` ref.
+- **`UModel` reading order** after UPrimitive props + bounds: Vectors,
+  Points, Nodes, Surfs, Verts. Node: 25 bytes of plane/zone mask/flags,
+  then iVertPool, iSurf and 7 more compacts, NumVertices u8, then 8 bytes.
+  Surf: Texture, PolyFlags u32, pBase, vNormal, vTextureU, vTextureV,
+  iLightMap, iBrushPoly, PanU i16, PanV i16, Actor.
+- **BSP UVs**: `u = (dot(p - Points[pBase], Vectors[vTexU]) + PanU) / USize`.
+- **BSP polygon winding is not reliable from the first triangle**: node
+  polygons often start with collinear corners. Orient each polygon with
+  Newell's normal against `Vectors[vNormal]` and drop zero-area fan slivers.
+  UT-Logo-Map: 37/37 triangles agree with the surface normal after that.
+- **Skip surfaces** flagged Invisible (0x1), FakeBackdrop (0x80) and Portal
+  (0x04000000).
+- **UE1 class defaults are at the end of the class export.** UE1 class
+  exports have a Null class ref. The defaults property list is found by
+  scanning back from the end for a start offset whose list parses to exactly
+  the end *and* where the UClass tail (ClassFlags, Guid, Dependencies,
+  PackageImports, ClassWithin, ClassConfigName) ends exactly there. A plain
+  back-scan gives many false hits. Finds all 166 real classes in `UPak.u`
+  (the other 112 Null-class exports are named `None`, not classes) and 358
+  of 360 in UT99 `UnrealShare.u`.
+- **Actor visuals come from the class chain.** Pickups and decorations set
+  `Mesh`/`DrawType` only in class defaults, so the converter walks
+  class -> `super_field` across packages (`Botpack` -> `Engine`), applies
+  defaults root class first, then the instance's own properties. Object refs
+  in defaults index the class's package, not the map. DM-Deck16: 69 pickup
+  and weapon actors placed this way. Instances can override to a sprite
+  (`Barrel0` in DM-Deck16 sets `DrawType=1`), which stays an empty node.
+- **Movers draw their own brush model** (`DrawType` 3, `Brush` property): the
+  brush `Model` has its own built BSP, read with the same node/surf reader,
+  in coordinates relative to `PrePivot`. CSG `Brush` actors are skipped.
+- **Procedural textures have no pixels to export.** `FireTexture`,
+  `WaveTexture` and friends (e.g. `BotPack.top3`) are generated at runtime;
+  they stay unresolved in `map.json`.
+
+## UE2 maps (`.ut2`)
+
+- **`ULevel` header is the same as UE1** up to the `Model` ref (actors
+  TTransArray, URL, port 7777, valid, model). Checked on CTF-Magma (v127).
+- **UE2 `FBspNode`**: Plane, ZoneMask, NodeFlags, then 7 compacts (iVertPool,
+  iSurf, iBack, iFront, iPlane, iCollisionBound, iRenderBound), then
+  ExclusiveSphereBound (FSphere, 16 bytes), iZone[2] (bytes), NumVertices
+  (byte), iLeaf[2] (i32), then iSection, iFirstVertex, iLightMap (i32).
+- **UE2 `FBspSurf`**: Material, PolyFlags u32, pBase, vNormal, vTextureU,
+  vTextureV, iBrushPoly, Actor (compacts), Plane (16), LightMapScale (f32).
+  No iLightMap and no PanU/PanV (panning is baked into pBase).
+- **UE2 `FVert`** is still two compacts (pVertex, iSide). CTF-Magma: 296
+  vectors, 1288 points, 979 nodes, 343 surfs, 18961 verts.
+- **Map imports carry the class name**, so an import is matched to the
+  export with the same name *and* class (BotPack has a `Palette` and a
+  `FireTexture` both named `bluestuff`).
+- **UE2 terrain** (`TerrainInfo`): `TerrainMap` is a G16 texture (format
+  10, 16-bit heights); vertex `(x, y)` is at `Location + ((x - W/2) *
+  Scale.X, (y - H/2) * Scale.Y, (h - 32768) * Scale.Z / 256)`. Checked on
+  ONS-Torlan: all PlayerStarts sit 0.3-0.5 m above the terrain under them
+  (their collision half-height). `Layers[i]` are tagged TerrainLayer structs
+  (`Texture`, `AlphaMap`, `UScale`, `VScale`); `QuadVisibilityBitmap` is a
+  DWORD array, one bit per sample, 1 = drawn. `TerrainScale.Z` can be
+  negative.
+- **Terrain layers in glTF** (2026-12-01): baked into one texture per
+  terrain, 8 texels per heightmap quad (max 4096 px): layer 0 everywhere,
+  each later layer blended over by its alpha map (one alpha sample per
+  heightmap vertex, bilinear) and tiled every `UScale * width` world units.
+  ONS-Torlan's 6 alpha maps are 128x128 RGBA with the weight in alpha and
+  RGB a constant 127; greyscale maps (constant alpha) use red.
+- **Actor skins**: UE2 `Skins` is a dynamic array (type 9: compact count,
+  compact refs); `Skins[i]` replaces static-mesh material *i*. UE1 follows
+  `UMesh::GetTexture`: `MultiSkins[texture index]`, else the mesh texture
+  unless it is slot 0 or empty, else `Skin`.
+- **Animated textures**: a texture's `AnimNext` chains frames (loop back to
+  the first); `MaxFrameRate` is the speed, 0 = one frame per rendered
+  frame. Exported as extra PNGs listed in `map.json` and in the glTF
+  material's `extras.unrealizer_animation`. DM-Morpheus: `jptrimA`, 2
+  frames at 2 fps.
+- **UE2 class defaults** use the UE1 tail plus up to two trailing FName
+  arrays after ClassConfigName (HideCategories, ...). With that, the same
+  back-scan finds 10/10 classes in `XPickups.u` and 279/281 in `Engine.u`.
+- **UE2 `StaticMesh.Materials`** is a tagged array: compact count, then each
+  FStaticMeshMaterial element is its own tagged property list
+  (`EnableCollision` bool, `Material` object, `None`). Section *i* draws
+  material *i*.
+- **Negative `DrawScale3D`** is used to mirror static meshes (CTF-Magma);
+  it goes to the glTF node scale as is, and glTF flips winding for a
+  negative-determinant transform just as the engine does.
+
+## UE3 PC, PS3 & Xbox 360 (`*.upk`, `*.ut3`, `*.xxx`, `*.tfc`), 2026-12-01
+
+- **UT3 Xbox 360 (`v514`, `licensee=0`, big-endian) differs from standard `v514+`**:
+  - `FObjectExport` still omits `ComponentMap` (68-byte exports instead of PC v512 72-byte).
+  - `FStaticMeshSection3` omits the `v514` `TArrayOfArray<int, 2>` (`f30`) field; reading `f30` consumes `VertexSize = 12` and skips straight into float vertex positions. After skipping `f30` for big-endian `v514` `licensee=0`, Xbox 360 static meshes (`S_ASC_Floor_SM_StairsSid01`, `S_EV_FogSheet_01`, `S_Necris_Nano_Gas_Cone01` in `DM-Sanctuary.xxx`) and `RB_BodySetup` collision convert cleanly.
+- **UE3 `.tfc` texture streaming (`TextureFileCacheName`)**:
+  - Cooked console packages (`CHARTEXTURES.TFC` / `TEXTURES.TFC` on PS3; `CharTextures.tfc` / `Textures.tfc` on Xbox 360) keep lower mips inline and mark high-res top mips with `BULKDATA_STORE_IN_SEPARATE_FILE` (`0x1`) + Zlib (`0x2`) or LZX (`0x80`) + `BulkDataOffsetInFile` into `<TextureFileCacheName>.tfc`. Seeking directly to `BulkDataOffsetInFile` and reading `BulkDataSizeOnDisk` bytes streams top mips up to `1024x1024` (`CH_IRONGUARD_MALE_SF.XXX` 155 PNGs, `CH_IRNM_Blaine_SF.xxx` 18 PNGs) without loading the 225–660 MB `.tfc` into memory.
+  - Xbox 360 textures (including streamed `.tfc` mips) untile cleanly with `XGAddress2DTiledOffset` (32x32 macrotiles, 2-byte/4-byte block swap, and packed 16 px mip-tail skip).
+- **UE3 maps (`StaticMeshActor`, `InterpActor`, `KActor`, `StaticMeshComponent`)**:
+  - Map actors carry `RF_HasStack` (`0x0200_0000_0000_0000` in 64-bit `ExportEntry::flags`), so serialization starts with a 28-byte+ `FStateFrame` (`Node`, `StateNode`, `ProbeMask` u64, `LatentAction` i32, `StateStack` count * 12, and `Offset` i32 when `Node != 0`) before `NetIndex` and `FPropertyTag`s.
+  - `StaticMeshComponent` starts with `TemplateOwnerClass` (`i32`), an 8-byte `TemplateName` (`FName`) when template flag `0x0000_0004_0000_0000` is set, then `NetIndex` and `FPropertyTag`s (`StaticMesh`, `Materials`, `Scale`/`Scale3D`/`Translation`/`Rotation`, `HiddenGame`). Verified on UT3 PC (`DM-Deck.ut3` 4772/4772 actors, `DM-Sanctuary.ut3` 4310/4310 actors), PS3 (`DM-DECK.XXX` 4666 actors), and Xbox 360 (`DM-Sanctuary.xxx` 4415 actors).
+- **UE3 World BSP (`Level` -> `UModel`), Terrain (`UTerrain`), Lights, and Console Collection Actors (2026-12-01)**:
+  - **World `UModel`**: `Level` serializes `NetIndex` + properties + `TTransArray<AActor*>` + `FURL` (4 `FString`s + `Op` array + `Port` + `Valid`) + `Model` `ObjectRef`. After properties + 28-byte `FBoxSphereBounds`, `UModel` stores `Vectors` (`TBulkArray<FVector>`, elem 12), `Points` (`TBulkArray<FVector>`, elem 12), `Nodes` (`TBulkArray<FBspNode>`, elem 64 with `NumVertices u8` at offset 54 on both LE PC and BE PS3/Xbox 360), `Surfs` (`TTransArray<FBspSurf>`, 56 bytes/surf starting with `Material`, `PolyFlags`, `pBase`, `vNormal`, `vTextureU`, `vTextureV`), and `Verts` (`TBulkArray<FVert>`, elem 24 starting with `pVertex`). UE3 BSP UVs divide by a canonical `128.0` (`u = dot(d, u_vec) / 128.0`), not by texture dimensions. Verified `DM-Deck.ut3` / `DM-DECK.XXX` = 7,233 BSP triangles, `WAR-Torlan` PC/PS3/Xbox360 = 2,991 BSP triangles.
+  - **UE3 `Terrain`**: `Terrain` omits `DrawScale3D` when equal to the UT3 class default **`[256.0, 256.0, 256.0]`** (observed on `WAR-Torlan` `Terrain` #2); `TERRAIN_ZSCALE = 1.0 / 128.0` around mid-height `32768`. Immediately after `None`, `Terrain` serializes `Heights` (`i32` count + `u16` grid), `InfoData` (`i32` count + `u8` flags where bit `0x01` is `TID_OrientationFlip` diagonal flip and bit `0x02` is `TID_Visibility_Off`), and `AlphaMaps` (`i32` count + `i32 len` + raw `u8` arrays). Layer textures resolve `Layers[i].Setup` -> `TerrainLayerSetup.Materials[0].Material` -> `TerrainMaterial.(Material, MappingScale)` (default `4.0`). Verified `WAR-Torlan` (PC/PS3/Xbox360) = 106,390 terrain triangles, `Xbox360 DM-Sanctuary.xxx` = 524,288 terrain triangles.
+  - **UE3 Lights & `KHR_lights_punctual`**: Light components (`PointLightComponent`, `SpotLightComponent`, `DirectionalLightComponent`, `SkyLightComponent`) store `LightColor` as `FColor::DWColor()` (`u32`, endian-safe `(dw >> 16) & 0xff` R / `(dw >> 8) & 0xff` G / `dw & 0xff` B) converted from sRGB to linear RGB. Since Unreal lights aim along `+X` and glTF `KHR_lights_punctual` shines along `-Z`, compose `-90°` around `+Y` (`[0, -FRAC_1_SQRT_2, 0, FRAC_1_SQRT_2]`) after `rotator_to_gltf_quat`.
+  - **Console `StaticMeshCollectionActor` & `StaticLightCollectionActor` (PS3 & Xbox 360)**: UT3's console cooker merges static components into collection actors holding `StaticMeshComponents` / `LightComponents` (`ArrayProperty<ObjectRef>`) followed immediately after `None` by `refs.len()` raw 64-byte row-major `FMatrix` actor transforms (no extra count prefix). Note: `StaticMeshComponent` `Scale3D`/`Translation` stay on the component and are NOT baked into the `FMatrix`. Expanding collections brings PS3 `DM-DECK.XXX` to 4,666 actors / 659 lights and Xbox 360 `WAR-Torlan.xxx` to 3,031 actors / 311 lights.
+- **UT99 Bonus Pack 4 UE1 `SkeletalMesh` & `Animation` (`SkeletalChars.u`, 2026-12-01)**:
+  - `SkeletalChars.u` stores animations in an export of class `Animation` (not `MeshAnimation` — `SoldierAnim`, 48 `RefBones`, 68 `Moves`/`AnimSeqs`), with `KeyTime` stored in seconds (`<= track_time`) and occasional empty `key_time` vectors across multi-key tracks (synthesized uniformly as `k / rate`).
+  - `VBoneInfIndex` / `VBoneInfluence1` assigns multiple bone weights to individual vertices, so per-vertex influences must be accumulated as `Vec<(usize, f32)>` rather than overwriting with an `Option`. Verified `SkeletalChars.u`: `NewXan` (915 verts, 47 bones, 68 anims, `SteveXan.png`), `WarMachineBoss` (933 verts, 47 bones, 68 anims).
+- **UT3 Console Audio (`SoundNodeWave` PS3 `.msf` & Xbox 360 `.xma`, 2026-12-01)**:
+  - PS3 `SoundNodeWave` stores Sony MSF (`MSF\x02...`), decoded directly to 16-bit PCM WAV via `ffmpeg`.
+  - Xbox 360 `SoundNodeWave` stores a 12-byte big-endian `(fmt_sz, seek_sz, data_sz)` header, big-endian `XMA2WAVEFORMAT` (`fmt_sz >= 44`: version 3 or 4, `num_streams`, `loop_count`, `sample_rate`, `avg_bps`, `block_size`, `samples_encoded`, `block_count`, `channels`), seek table, and raw XMA2 payload. Repacking into a 52-byte little-endian `WAVE_FORMAT_XMA2` (`0x0166`) `RIFF/WAVE` lets `ffmpeg` decode directly to 16-bit PCM WAV. Verified 28/28 voice lines on both PS3 `DM-DECK_LOC_INT.XXX` and Xbox 360 `DM-Deck_LOC_int.xxx`.
+- **Console Linear-Load Maps (UT99 PS2 `.lin`, UT99 Dreamcast `*_DC.DAT`, UC1 Xbox `.lin`, 2026-12-01)**:
+  - Package 0 inside linear-load streams stores its Name, Import, and Export tables sequentially right after the summary header (`Package::parse_sequential`), while export `serial_offset` values remain PC-side offsets unusable inside the stream.
+  - World `UModel` BSP starts with `None` + 41 zero bytes (`FBox` + `FSphere`) followed by `Vectors`, `Points`, `Nodes`, `Surfs`, and `Verts`.
+  - In UT99 PS2 `.lin`, lazy dependency preloads (e.g. `Fire.WetTexture` / `hubeffects`) inject dependency package/class data mid-`FBspSurf` immediately after `Texture` (`ObjectRef`), occasionally on the very last surface (`dom-osiris.lin` surf 209/210). Resyncing requires checking either subsequent surfaces (`min(6, remaining)`) or, when `< 6` remain, matching the immediately following `Verts` header with `nvt >= max_vp` computed from `Nodes`. Verified **54/54** UT99 PS2 `.lin` maps (`dm-deck16.lin` = 4,531 tris / 28/28 textures, `dm-hood.lin` = 2,343 tris / 20/20 textures).
+  - **UC1 `.lin` files** frame chunks as `[u32 raw_size][u32 comp_size][zlib 0x78 ...]`, store `u16`-length names (`uses_uc1_names()`), and follow UE2 `FBspNode`/`FBspSurf` layouts (`TexPanner`/`Cubemap` material refs included). Verified **32/32** playable UC1 `.lin` maps (`BR-*`, `CTF-*`, `DM-*`, `DOM-*`).
+- **Unreal II Golem (`.gem` / `LGEM`), 2026-12-01**:
+  - **Container**: 128-byte LE `u32[32]` header (`hdr[0]="LGEM"`, `hdr[1]=1`, `hdr[2]=file_size`), Latin-1 NUL-separated string table (`hdr[3..6]`), 64-byte objects (`hdr[6..8]`), 16-byte imports (`hdr[8..10]`), `u32` value pool (`hdr[10..12]`), and 16-byte typed properties (`hdr[12..14]`: `val_type` 1=int, 2=f32, 3=string, 4=signed 1-based object/import ref; `array_index = type_and_idx >> 16`). All 226 shipped `.gem` files use skeletal `GemBlueprint` → `GemModel` (0 `GemPointFrames` files exist).
+  - **Geometry & Skeleton**: `GemBoneHierarchy` = `BoneCount * 88` bytes (`name_idx`, `parent_idx`, `t[3]`, RH `q[4]`, `s[3]`); `GemBonePoints` = `BoneCount*4` + `PointCount*16` (`pos[3]`, `u16 wc`, `u16 ws`) + `WeightCount*8` (`u32 bone`, `f32 w`) + `NormalCount*16`; `GemVertices` = `VertexCount*10` bytes (`u16 pt, norm, uv, col` at offset 0); `GemTexUVFrames` = `TexUVCount*8` bytes (`f32 u, v`); `GemTriangles` = `80`-byte header (`tri_count = u[0]`) + `tri_count*8` (`u16 mat, v0, v1, v2`, CCW outward in Golem Y-up RH).
+  - **Materials**: `GemMaterials` stores `MaterialCount * 32 + LevelCount * 320` bytes (`mat[i]` `u[0]=slot_name`, `u[2]` `lvl_start=(u[2]>>16)`/`lvl_count=((u[2]>>8)&0xff)`; `lvl[lvl_start]` `u[17]` = texture name string index). Variants also specify `GemBlueprint.Material` (`MattT.<Group>.<Mat>`) and `CommonBlueprint`.
+  - **5-byte Animation Keys (`GemBoneFrames`)**: Payload holds `UsedBoneCount` `u32` string-table indices naming the animated bones (`file.str_at(idx)`), `t_mask`/`r_mask`/`s_mask` (`FrameCount * ceil(ub/8)` bytes), `FrameCount * 16`-byte frame info, `tc*12`-byte translations, `rc*5`-byte rotations, `sc*12`-byte scales. Each 5-byte rotation encodes `[axis_oct_24 | angle_16]` with sign bits `23(X), 22(Y), 21(Z)` and 21-bit octahedral L1 projection (`M=2047`, `a=(v24>>11)&0x3ff`, `b=v24&0x7ff`; fold `(2048-a, 2047-b)` when `a+b>2047`; `iz=2047-ix-iy`) plus angle `ang16 / 65536 * 2*pi` applied as `q_bind * q_delta` (`min |qdot| = 0.9999998` across 913/913 keys vs `ArmorAnimsAimDn_Fr01.FT.psa`), while translation keys add `q_bind`-rotated delta (`max err = 1e-6`).
+
+## glTF hand-off
+
+- **The Khronos glTF validator must report 0 errors** before calling an
+  export UE-ready. Fixed 2026-11-30: morph-target POSITION accessors need
+  exact min/max, animation sampler inputs need min/max, animation outputs
+  must not use an ARRAY_BUFFER buffer view, and UE2 skin influences must be
+  merged per bone, cut to the 4 heaviest and renormalized (MercFemaleA had
+  282 errors from that).
+- **Shipped UT2004 static meshes carry zero normals and NaN UVs** (e.g.
+  `vegemitekid` in AS-BP2-Outback). glTF forbids both, so the exporter
+  normalizes normals (zero -> +Y) and writes non-finite UVs as 0. After that
+  fix, 213 of the 214 converted UT99 + UT2004 stock maps were validated and
+  all report 0 errors (2026-12-01).
+
+- Blender 5.2 merges split glTF vertices on import (MercFemaleA 2490 -> 2421)
+  but keeps all 39 bones and 89 actions; `Idle_Rest` deforms the mesh. That is
+  the interim Phase C proof; UE 5.8 Interchange import is still open.
+- Image URIs are not percent-encoded; fine for UE texture names, which have no
+  spaces.
+
+> **Canon review note (2026-11-30):** (1) Unversioned UE4/UE5 packages: since PR #56 the reader takes the engine version from `--ue X.Y` or `UNREALIZER_UE_VERSION` (with `--usmap` for unversioned properties) and refuses with the "unversioned" error only when neither is given. (2) UC2 static meshes: since PR #55 each `FStaticMeshSection` starts with an `i32` `IsStrip` flag. Only strip sections are triangle strips whose `NumFaces` counts indices; non-strip sections are plain triangle lists whose `NumFaces` counts triangles. (3) "The UE5 reader stores standard rotations" refers to the editor-save `assets::ue5::skeleton` reader only. The cooked `assets::ue45::skeletal_mesh` reader (PR #56) conjugates child rotations into the legacy UE1-3 convention, so its glTF joints are correct. (4) Dates written 2026-12-01 are UTC (evening of 2026-11-30 Pacific).

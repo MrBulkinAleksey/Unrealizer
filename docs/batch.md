@@ -1,0 +1,66 @@
+# Batch conversion and mod packages
+
+`unrealizer batch` converts every package under a game install, a mod folder,
+or a single file, and writes `batch-report.json` saying what happened to each.
+
+```
+unrealizer batch "~/Games/UT2004" -o ut2004-out
+unrealizer batch MyMod/ -o mymod-out --search "~/Games/UT2004"   # resolve the game's own packages
+unrealizer batch MyMod/ -o mymod-out --check                     # just check what can be read
+```
+
+Options: `--check` reads every file and reports its contents without
+converting; `--search <dir>` (repeatable) adds folders whose packages satisfy
+imports; `-j/--jobs <n>` sets how many packages convert at once (default: one
+per CPU core); `--timeout <secs>` (default 600) gives up on a package that
+hangs. The global `--json` flag prints the report to stdout as well.
+
+## What gets converted
+
+The output mirrors the source layout, one folder per package
+(`Textures/Foo.utx/`):
+
+| Package holds | Output | Engines |
+|---|---|---|
+| A map (`Level`) | `map/` (glTF scene + `map.json`, same as `convert --to gltf`) | UE1, UE2 |
+| Skeletal or vertex meshes | `meshes/<Name>/` glTF closure per mesh | UE1, UE2, UE3 |
+| Static meshes | `static-meshes/<Name>.gltf` | UE2 |
+| Textures | `textures/<Name>.png` | UE1-UE5 |
+| Sounds | `sounds/<Name>.wav` | UE1, UE2 (embedded WAV) |
+
+Skipped with a note: music, procedural (fire/water/ice) textures, and mesh
+types an engine doesn't support yet. A map package converts as a map only; its
+embedded textures go into the map's `textures/`.
+
+## Statuses
+
+`converted` (everything written), `partial` (some items failed),
+`failed` (nothing written, with problems), `unreadable` (the file couldn't be
+opened), `nothing-to-convert` (code-only packages or unsupported content), and
+`readable` (with `--check`).
+
+## Reading community packages
+
+Every file is opened in-process first, and a failure is explained in plain
+words (`unrealizer_core::diagnose`) with the parser's error kept as
+`technical`. Recognised cases: empty files; truncated downloads (table offsets
+past the end of the file); UMOD installers; UT99 `.uz` redirect files; ZIP,
+WAV, Ogg, tracker music, XML and text files with a package extension;
+unsupported versions or compression; and game-specific (licensee) layouts.
+`info`, `list` and `browse` print the same explanation.
+
+UT2004 `.uz2` redirect files (zlib chunks from `ucc compress`) are unpacked
+transparently by `Package::open`, so every command reads them like the package
+inside.
+
+Each readable package is then converted in a child `batch-package` process, so
+a crash or hang on an odd package only costs that package. The report also
+lists `missing_dependencies`: imported packages not found in the scanned or
+`--search` folders (stock `Core`/`Engine` show up there for a lone mod folder).
+
+## Sample run
+
+`batch test-assets` (25 packages) runs in about a second in release: 12
+converted, 3 failed (two maps the map converter doesn't handle yet, and the
+Unreal 2 `Glands.utx` textures), 3 unreadable (the Unreal Championship 2
+packages at version 151), 7 with nothing to convert.

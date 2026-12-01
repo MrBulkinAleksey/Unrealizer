@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Unrealizer Viewer
+Comment=Browse and preview Unreal Engine assets
+Exec=unrealizer-viewer %F
+Terminal=false
+Categories=Graphics;3DGraphics;Viewer;

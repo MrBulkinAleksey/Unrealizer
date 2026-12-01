@@ -1,0 +1,132 @@
+//! Level (map) IR: the world BSP as textured polygons plus the placed actors.
+//! All positions are Unreal units in Unreal axes; exporters convert.
+
+use crate::package::ObjectRef;
+
+/// One BSP node polygon (a convex, planar n-gon) with its surface mapping.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrBspPoly {
+    /// Polygon corners in drawing order.
+    pub vertices: Vec<[f32; 3]>,
+    /// Surface normal (`Vectors[vNormal]`).
+    pub normal: [f32; 3],
+    /// Surface texture (package reference; `Null` when untextured).
+    pub texture: ObjectRef,
+    pub poly_flags: u32,
+    /// Texture mapping: `u = (dot(p - base, u_vec) + pan_u) / USize`.
+    pub base: [f32; 3],
+    pub u_vec: [f32; 3],
+    pub v_vec: [f32; 3],
+    pub pan_u: f32,
+    pub pan_v: f32,
+}
+
+/// A placed actor and the transform/visual fields converters care about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrActor {
+    pub name: String,
+    pub class: String,
+    pub location: [f32; 3],
+    /// Pitch, yaw, roll in Unreal rotation units (65536 per turn).
+    pub rotation: [i32; 3],
+    pub draw_scale: f32,
+    /// UE2 `DrawScale3D` (1,1,1 when absent).
+    pub draw_scale3d: [f32; 3],
+    /// `Mesh` property (UE1 LodMesh / UE2 SkeletalMesh).
+    pub mesh: Option<ObjectRef>,
+    /// Package whose tables `mesh` indexes when it came from class
+    /// defaults in another package; `None` for the level's own package.
+    pub mesh_package: Option<String>,
+    /// `Brush` model (movers draw their brush; `DrawType` 3).
+    pub brush: Option<ObjectRef>,
+    /// Brush pivot: model coordinates are relative to it.
+    pub pre_pivot: [f32; 3],
+    /// UE2 `StaticMesh` property.
+    pub static_mesh: Option<ObjectRef>,
+    /// Package whose tables `static_mesh` indexes (see `mesh_package`).
+    pub static_mesh_package: Option<String>,
+    /// `Skin` property, or the first `Skins` entry on UE2.
+    pub skin: Option<ObjectRef>,
+    /// Per-slot material overrides: UE1 `MultiSkins[i]`, UE2 `Skins[i]`
+    /// (`(slot, material)`, level package references).
+    pub skins: Vec<(u32, ObjectRef)>,
+    /// Raw `DrawType` byte (UE1/UE2 `EDrawType`), when set.
+    pub draw_type: Option<u8>,
+    pub hidden: bool,
+}
+
+impl IrActor {
+    pub fn new(name: impl Into<String>, class: impl Into<String>) -> Self {
+        IrActor {
+            name: name.into(),
+            class: class.into(),
+            location: [0.0; 3],
+            rotation: [0; 3],
+            draw_scale: 1.0,
+            draw_scale3d: [1.0; 3],
+            mesh: None,
+            mesh_package: None,
+            brush: None,
+            pre_pivot: [0.0; 3],
+            static_mesh: None,
+            static_mesh_package: None,
+            skin: None,
+            skins: Vec::new(),
+            draw_type: None,
+            hidden: false,
+        }
+    }
+}
+
+/// Kind of placed light source in a level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IrLightKind {
+    Point,
+    Spot,
+    Directional,
+    Sky,
+}
+
+/// A placed light actor/component in Unreal space.
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrLight {
+    pub name: String,
+    pub class: String,
+    pub kind: IrLightKind,
+    pub location: [f32; 3],
+    /// Pitch, yaw, roll in Unreal rotation units (65536 per turn).
+    pub rotation: [i32; 3],
+    /// Linear RGB color in `[0.0, 1.0]`.
+    pub color: [f32; 3],
+    pub intensity: f32,
+    /// Attenuation radius in Unreal units (Point/Spot; 0 for Directional/Sky).
+    pub radius: f32,
+    /// Spot half-angles in degrees.
+    pub inner_cone_deg: f32,
+    pub outer_cone_deg: f32,
+    /// Optional lower-hemisphere color/brightness for SkyLight.
+    pub lower_color: Option<[f32; 3]>,
+    pub lower_brightness: Option<f32>,
+}
+
+/// A level: world geometry, actors, and lights.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IrLevel {
+    pub name: String,
+    pub bsp: Vec<IrBspPoly>,
+    pub actors: Vec<IrActor>,
+    pub lights: Vec<IrLight>,
+}
+
+/// UE1/UE2 `EPolyFlags` that matter for export.
+pub mod poly_flags {
+    /// Not drawn (collision/zone-only surfaces).
+    pub const INVISIBLE: u32 = 0x0000_0001;
+    pub const MASKED: u32 = 0x0000_0002;
+    pub const TRANSLUCENT: u32 = 0x0000_0004;
+    pub const TWO_SIDED: u32 = 0x0000_0100;
+    /// Sky window: drawn as the skybox, not as geometry.
+    pub const FAKE_BACKDROP: u32 = 0x0000_0080;
+    /// Zone portal: never drawn.
+    pub const PORTAL: u32 = 0x0400_0000;
+}

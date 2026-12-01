@@ -1,0 +1,25 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Night Merc",
+    "author": "Unrealizer examples",
+    "description": "Merc body with the Egyptian head and Night's arms and hands.",
+    "games": ["ut2004"],
+    "tags": ["female", "mix"],
+    "license": "CC0-1.0"
+  },
+  "recipe": {
+    "name": "NightMerc",
+    "base": "merc",
+    "parts": [
+      { "source": "egypt", "regions": ["head"] },
+      { "source": "night", "regions": ["left_arm", "right_arm", "left_hand", "right_hand"] }
+    ],
+    "sources": {
+      "merc":  { "package": "ut2004:Animations/HumanFemaleA.ukx", "asset": "MercFemaleB",  "skins": ["ut2004:Textures/PlayerSkins.utx"] },
+      "egypt": { "package": "ut2004:Animations/HumanFemaleA.ukx", "asset": "EgyptFemaleA", "skins": ["ut2004:Textures/PlayerSkins.utx"] },
+      "night": { "package": "ut2004:Animations/HumanFemaleA.ukx", "asset": "NightFemaleA", "skins": ["ut2004:Textures/PlayerSkins.utx"] }
+    }
+  }
+}

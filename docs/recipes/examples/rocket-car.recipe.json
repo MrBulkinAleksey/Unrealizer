@@ -1,0 +1,75 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Rocket CAR",
+    "author": "Unrealizer examples",
+    "description": "Unreal Mission Pack CAR rifle with the rocket launcher's barrel and the grenade launcher's stock, no scope. Primary fires harder-hitting rockets, alt fires grenades.",
+    "games": [
+      "ut99"
+    ],
+    "tags": [
+      "projectiles"
+    ],
+    "license": "CC0-1.0"
+  },
+  "recipe": {
+    "name": "RocketCAR",
+    "base": "car",
+    "parts": [
+      {
+        "source": "rl",
+        "parts": [
+          "barrel"
+        ]
+      },
+      {
+        "source": "gl",
+        "parts": [
+          "stock"
+        ],
+        "scale": 1.0
+      }
+    ],
+    "remove": [
+      "scope"
+    ],
+    "fire_modes": [
+      {
+        "mode": "primary",
+        "projectile": "rocket",
+        "overrides": {
+          "damage": 120
+        }
+      },
+      {
+        "mode": "alt",
+        "projectile": "grenade"
+      }
+    ],
+    "sources": {
+      "car": {
+        "package": "ut99:System/UPak.u",
+        "class": "CARifle"
+      },
+      "rl": {
+        "package": "ut99:System/UPak.u",
+        "class": "RocketLauncher"
+      },
+      "gl": {
+        "package": "ut99:System/UPak.u",
+        "asset": "GL1st"
+      }
+    },
+    "projectiles": {
+      "rocket": {
+        "package": "ut99:System/UPak.u",
+        "class": "UPakRocket"
+      },
+      "grenade": {
+        "package": "ut99:System/UPak.u",
+        "class": "GLGrenade"
+      }
+    }
+  }
+}
