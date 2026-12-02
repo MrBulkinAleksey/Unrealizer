@@ -1,4 +1,4 @@
-"""Apply Unrealizer's UE3 diffuse lightmap preview to an imported UE level."""
+"""Apply Unrealizer's UE3 baked lightmap preview to an imported UE level."""
 
 import math
 from pathlib import Path
@@ -23,6 +23,11 @@ def _atlas(tools, path, destination, kind):
     texture = unreal.load_asset(task.imported_object_paths[0])
     texture.set_editor_property('srgb', False)
     texture.set_editor_property('compression_settings', unreal.TextureCompressionSettings.TC_VECTOR_DISPLACEMENTMAP)
+    if kind == 'normal':
+        texture.set_editor_property('flip_green_channel', False)
+        texture.set_editor_property('address_x', unreal.TextureAddress.TA_WRAP)
+        texture.set_editor_property('address_y', unreal.TextureAddress.TA_WRAP)
+        return texture
     texture.set_editor_property('mip_gen_settings', unreal.TextureMipGenSettings.TMGS_NO_MIPMAPS)
     texture.set_editor_property('address_x', unreal.TextureAddress.TA_CLAMP)
     texture.set_editor_property('address_y', unreal.TextureAddress.TA_CLAMP)
@@ -86,7 +91,7 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
         return uv
 
     coordinates = texcoords(channel, -970, 250)
-    if kind == 'bsp':
+    if kind in ('bsp', 'bsp_directional'):
         red_green = texcoords(2, -970, 425)
         blue = mask(texcoords(3, -1020, 575), 'r', -795, 570)
         gain = binary(unreal.MaterialExpressionAppendVector, red_green, blue, -625, 425)
@@ -104,6 +109,56 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
     decode.set_editor_property('const_exponent', 2.2)
     connect(raw, decode, 'Base')
     irradiance = binary(unreal.MaterialExpressionMultiply, decode, gain, 100, 235)
+    if kind == 'bsp_directional':
+        linear_color = unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR
+        # Instance overrides supply the authored normal and the three coefficient atlases.
+        normal = sample('BspSourceNormal', atlas, linear_color, -770, -720)
+        coefficients = []
+        for i in range(3):
+            entry = sample(f'DirectionalAtlas{i}', atlas, linear_color, -770, -520 + i * 120)
+            connect(coordinates, entry, 'Coordinates')
+            coefficients.append(entry)
+
+        def scalar(name, value, x, y):
+            param = expression(unreal.MaterialExpressionScalarParameter, x, y)
+            param.set_editor_property('parameter_name', name)
+            param.set_editor_property('default_value', value)
+            return param
+
+        inputs = [
+            ('Simple', irradiance),
+            ('NormalRGB', normal),
+            ('HasNormal', scalar('BspHasNormal', 0.0, -690, -840)),
+            ('DirectionalAmount', scalar('BspDirectionalAmount', 1.0, -440, -840)),
+            *[(f'Coefficient{i}', entry) for i, entry in enumerate(coefficients)],
+            *[(f'UV{i}', texcoords(i, -390, -545 + (i - 3) * 100)) for i in range(3, 8)],
+        ]
+        directional = expression(unreal.MaterialExpressionCustom, 210, -480)
+        directional.set_editor_property('description', 'UT3 directional diffuse')
+        directional.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+        # Basis columns match UT3's tangent-space base pass. Each coefficient
+        # is RGB radiance, weighted by the squared positive normal projection.
+        directional.set_editor_property('code', """
+float3 tangentNormal = normalize(lerp(float3(0, 0, 1), NormalRGB * 2 - 1, HasNormal));
+float3 projected = saturate(float3(
+    0.816496581 * tangentNormal.y + 0.577350269 * tangentNormal.z,
+   -0.707106781 * tangentNormal.x - 0.408248290 * tangentNormal.y + 0.577350269 * tangentNormal.z,
+    0.707106781 * tangentNormal.x - 0.408248290 * tangentNormal.y + 0.577350269 * tangentNormal.z));
+float3 weights = projected * projected;
+float3 light0 = pow(Coefficient0, 2.2) * float3(UV3.y, UV4);
+float3 light1 = pow(Coefficient1, 2.2) * float3(UV5, UV6.x);
+float3 light2 = pow(Coefficient2, 2.2) * float3(UV6.y, UV7);
+return lerp(Simple, weights.x * light0 + weights.y * light1 + weights.z * light2, DirectionalAmount);
+""".strip())
+        custom_inputs = []
+        for name, _ in inputs:
+            custom_input = unreal.CustomInput()
+            custom_input.set_editor_property('input_name', name)
+            custom_inputs.append(custom_input)
+        directional.set_editor_property('inputs', custom_inputs)
+        for name, value in inputs:
+            connect(value, directional, name)
+        irradiance = directional
     if kind == 'vertex':
         # Read one texel at each vertex, decode there, then interpolate light
         # over the triangle. Interpolating lookup UVs would mix unrelated texels.
@@ -150,7 +205,8 @@ def _opaque_lit(source):
             and 'KHR_materials_unlit' not in source.get('extensions', {}))
 
 
-def _instance(tools, destination, name, master_key, original, source, atlas):
+def _instance(tools, destination, name, master_key, original, source, atlas, *,
+              directional_atlases=(), normal=None):
     materials = unreal.MaterialEditingLibrary
     diffuse = materials.get_material_instance_texture_parameter_value(original, 'BaseColorTexture')
     if diffuse is None:
@@ -171,6 +227,15 @@ def _instance(tools, destination, name, master_key, original, source, atlas):
                 materials.set_material_instance_texture_parameter_value(instance, 'SourceAtlas', atlas),
                 materials.set_material_instance_vector_parameter_value(instance, 'DiffuseTint', tint))):
         raise RuntimeError(f'Could not configure {path}')
+    for i, coefficient in enumerate(directional_atlases):
+        if not materials.set_material_instance_texture_parameter_value(instance, f'DirectionalAtlas{i}', coefficient):
+            raise RuntimeError(f'Could not configure directional coefficient {i} on {path}')
+    if normal is not None and not materials.set_material_instance_texture_parameter_value(
+            instance, 'BspSourceNormal', normal):
+        raise RuntimeError(f'Could not configure the normal map on {path}')
+    if directional_atlases and not materials.set_material_instance_scalar_parameter_value(
+            instance, 'BspHasNormal', float(normal is not None)):
+        raise RuntimeError(f'Could not configure the normal source on {path}')
     materials.update_material_instance(instance)
     return instance
 
@@ -257,9 +322,31 @@ def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_asse
             if atlas_name not in atlas_assets:
                 atlas_assets[atlas_name] = _atlas(
                     tools, gltf_path.parent / 'lightmaps' / atlas_name, lighting_path, 'bsp')
+            directional = section.get('directional')
+            kind = 'bsp'
+            normal = None
+            coefficients = []
+            if directional is not None:
+                kind = 'bsp_directional'
+                names = directional['atlases']
+                if len(names) != 3 or not all(re.fullmatch(r'ue3_atlas_\d+\.png', name) for name in names):
+                    raise ValueError(f'Invalid directional lighting in BSP section {index}')
+                for name in names:
+                    if name not in atlas_assets:
+                        atlas_assets[name] = _atlas(
+                            tools, gltf_path.parent / 'lightmaps' / name, lighting_path, 'bsp')
+                    coefficients.append(atlas_assets[name])
+                normal_name = directional.get('normal')
+                if normal_name is not None:
+                    if not re.fullmatch(r'ue3_bsp_normal_\d+_[\w.-]+\.png', normal_name):
+                        raise ValueError(f'Invalid normal map in BSP section {index}')
+                    if normal_name not in atlas_assets:
+                        atlas_assets[normal_name] = _atlas(
+                            tools, gltf_path.parent / 'lightmaps' / normal_name, lighting_path, 'normal')
+                    normal = atlas_assets[normal_name]
             material = _instance(tools, lighting_path, f'MI_bsp_{index}',
-                                 ('bsp', 1, source.get('doubleSided', False)), material, source,
-                                 atlas_assets[atlas_name])
+                                 (kind, 1, source.get('doubleSided', False)), material, source,
+                                 atlas_assets[atlas_name], directional_atlases=coefficients, normal=normal)
             count += 1
         replacement.append(material)
 

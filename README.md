@@ -156,6 +156,12 @@ When available, keep the exported `*-bsp-light.gltf` and `*-bsp-light.bin`
 alongside the main glTF. It keeps BSP material UVs in channel 0, atlas UVs
 in channel 1, and diffuse RGB scales in channels 2 and 3. The importer uses
 this mesh for rendering and keeps the original BSP mesh for collision.
+When three directional atlases are available, the preview evaluates their
+diffuse contribution against the resolved tangent-space normal map. It uses
+the geometric normal for materials without a resolved normal map. In these
+exports, the directional RGB scales also occupy channels 3 through 7.
+Set the BSP material's `BspDirectionalAmount` scalar to zero to compare with
+the simple lightmap. This is a baked diffuse preview of the material.
 Pass `baked_lighting=False` to `import_map` to disable the preview.
 
 To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test --workspace`.

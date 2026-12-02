@@ -43,14 +43,16 @@ impl Channel {
         }
     }
 
-    /// A reflection, normal, or specular map is not a diffuse image.
+    /// Skip specular and reflection inputs used as masks in material graphs.
     fn accepts_texture(self, pkg: &Package, reference: i32) -> bool {
-        if self != Self::Diffuse {
-            return true;
-        }
         let name = object_name(pkg, ObjectRef::from_raw(reference)).to_ascii_lowercase();
         !is_cubemap(pkg, reference, &name)
-            && !Self::Normal.looks_like(pkg, reference)
+            && !(if self == Self::Diffuse {
+                Self::Normal
+            } else {
+                Self::Diffuse
+            })
+            .looks_like(pkg, reference)
             && !name.ends_with("_s")
             && !name.ends_with("_spec")
             && !name.contains("_specular")
@@ -308,7 +310,7 @@ fn texture_in_expression(
         .filter_map(|(_, p)| input_expression(pkg, p))
         .filter_map(|e| texture_in_expression(pkg, data, e, channel, depth + 1));
     let first = candidates.next()?;
-    if channel == Channel::Diffuse && !channel.looks_like(pkg, first) {
+    if !channel.looks_like(pkg, first) {
         candidates
             .find(|&texture| channel.looks_like(pkg, texture))
             .or(Some(first))

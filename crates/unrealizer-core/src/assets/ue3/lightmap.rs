@@ -1,8 +1,9 @@
-//! Diffuse-only LOD0 lightmaps on UT3 PC (package 512, licensee 0).
+//! LOD0 lightmaps on UT3 PC (package 512, licensee 0).
 
 use std::collections::HashMap;
 
 use crate::assets::common::{export_class_name, export_reader, PkgReader};
+use crate::ir::level::IrLightmapCoefficient;
 use crate::package::{ObjectRef, Package};
 
 use super::props;
@@ -18,6 +19,7 @@ pub(crate) struct TextureLightmap {
     pub uv_scale: [f32; 2],
     pub uv_bias: [f32; 2],
     pub rgb_scale: [f32; 3],
+    pub directional: Option<[IrLightmapCoefficient; 3]>,
 }
 
 pub(crate) struct BspBinding {
@@ -102,13 +104,9 @@ pub(crate) fn read(pkg: &Package, data: &[u8], component: ObjectRef) -> Option<L
     }
 }
 
-fn read_texture_lightmap(pkg: &Package, r: &mut PkgReader<'_>) -> Option<Option<TextureLightmap>> {
-    skip_array(r, 16)?;
-    r.skip(48).ok()?; // Three directional texture references and RGB scales.
+fn read_coefficient(pkg: &Package, r: &mut PkgReader<'_>) -> Option<Option<IrLightmapCoefficient>> {
     let texture = ObjectRef::from_raw(r.read_i32().ok()?);
-    let rgb_scale = read_vec(r)?;
-    let uv_scale = read_vec(r)?;
-    let uv_bias = read_vec(r)?;
+    let rgb_scale = [r.read_f32().ok()?, r.read_f32().ok()?, r.read_f32().ok()?];
     let ObjectRef::Export(texture) = texture else {
         return Some(None);
     };
@@ -116,14 +114,35 @@ fn read_texture_lightmap(pkg: &Package, r: &mut PkgReader<'_>) -> Option<Option<
     Some(
         pkg.exports
             .get(texture)
-            .filter(|entry| export_class_name(pkg, entry) == "LightMapTexture2D")
-            .map(|_| TextureLightmap {
-                texture,
-                rgb_scale,
-                uv_scale,
-                uv_bias,
-            }),
+            .filter(|entry| {
+                export_class_name(pkg, entry) == "LightMapTexture2D"
+                    && rgb_scale.iter().all(|v| v.is_finite() && *v >= 0.0)
+            })
+            .map(|_| IrLightmapCoefficient { texture, rgb_scale }),
     )
+}
+
+fn read_texture_lightmap(pkg: &Package, r: &mut PkgReader<'_>) -> Option<Option<TextureLightmap>> {
+    skip_array(r, 16)?;
+    let coefficients = [
+        read_coefficient(pkg, r)?,
+        read_coefficient(pkg, r)?,
+        read_coefficient(pkg, r)?,
+    ];
+    let directional = match coefficients {
+        [Some(a), Some(b), Some(c)] => Some([a, b, c]),
+        _ => None,
+    };
+    let diffuse = read_coefficient(pkg, r)?;
+    let uv_scale = read_vec(r)?;
+    let uv_bias = read_vec(r)?;
+    Some(diffuse.map(|diffuse| TextureLightmap {
+        texture: diffuse.texture,
+        rgb_scale: diffuse.rgb_scale,
+        uv_scale,
+        uv_bias,
+        directional,
+    }))
 }
 
 fn read_nodes(r: &mut PkgReader<'_>) -> Option<Vec<u16>> {

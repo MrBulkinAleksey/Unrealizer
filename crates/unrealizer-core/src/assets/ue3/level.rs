@@ -728,6 +728,7 @@ pub fn read_ue3_model_polys(
                         texture: lm.texture,
                         rgb_scale: lm.rgb_scale,
                         atlas_uvs,
+                        directional: lm.directional,
                     })
             });
         polys.push(IrBspPoly {

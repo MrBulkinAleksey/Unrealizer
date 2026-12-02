@@ -96,6 +96,15 @@ impl IrTexture {
     /// source stores only two channels (blue empty, as in BC5/3Dc maps).
     /// Only the base mip is kept.
     pub fn to_gltf_normal(&self) -> Option<IrTexture> {
+        self.tangent_normal(true)
+    }
+
+    /// Decode the source normal while retaining the Unreal tangent-space axes.
+    pub fn to_unreal_normal(&self) -> Option<IrTexture> {
+        self.tangent_normal(false)
+    }
+
+    fn tangent_normal(&self, flip_green: bool) -> Option<IrTexture> {
         let base = self.base()?;
         let two_channel = base.pixels.chunks_exact(4).all(|p| p[2] == 0);
         let pixels = base
@@ -110,7 +119,7 @@ impl IrTexture {
                 } else {
                     p[2]
                 };
-                [p[0], 255 - p[1], z, 255]
+                [p[0], if flip_green { 255 - p[1] } else { p[1] }, z, 255]
             })
             .collect();
         let mut out = IrTexture::new(self.name.clone());
@@ -145,6 +154,10 @@ mod tests {
         assert_eq!(
             two.to_gltf_normal().unwrap().base().unwrap().pixels,
             [128, 127, 255, 255]
+        );
+        assert_eq!(
+            &t.to_unreal_normal().unwrap().base().unwrap().pixels[..4],
+            &[128, 64, 255, 255]
         );
     }
 }

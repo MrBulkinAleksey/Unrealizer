@@ -268,6 +268,7 @@ pub fn run(
                 "source_node": 1,
                 "sections": bsp.sections,
                 "lit_triangles": bsp.lit_triangles,
+                "directional_triangles": bsp.directional_triangles,
             });
         }
         std::fs::write(

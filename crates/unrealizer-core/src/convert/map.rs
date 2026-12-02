@@ -1437,7 +1437,7 @@ fn load_ue3_map(
     report.defaulted("roughness 0.8");
     report.defaulted("metallic 0.0");
 
-    let baked_lighting = lighting::collect(
+    let mut baked_lighting = lighting::collect(
         pkg,
         data,
         &actors,
@@ -1447,16 +1447,52 @@ fn load_ue3_map(
         1 + usize::from(!world.vertices.is_empty()) + terrains.len(),
         (&world, lit_faces),
     )?;
-    if let Some(baked) = baked_lighting.as_ref() {
+    if let Some(baked) = baked_lighting.as_mut() {
         report.preserve(format!(
             "{} static mesh lightmap bindings (diffuse preview in the UE editor importer)",
             baked.bindings.len()
         ));
-        if let Some(bsp) = &baked.bsp {
+        if let Some(bsp) = &mut baked.bsp {
             report.preserve(format!(
                 "{} BSP triangles with diffuse lightmaps (UE editor importer preview)",
                 bsp.lit_triangles
             ));
+            if bsp.directional_triangles != 0 {
+                let source_refs: HashMap<_, _> = slots
+                    .index
+                    .iter()
+                    .filter(|((owner, _), _)| owner.is_none())
+                    .map(|((_, reference), &slot)| (slot, ObjectRef::from_raw(*reference)))
+                    .collect();
+                let mut normals = HashMap::new();
+                for section in &mut bsp.sections {
+                    let Some(directional) = &mut section.directional else {
+                        continue;
+                    };
+                    let slot = section.source_material;
+                    directional.normal = normals
+                        .entry(slot)
+                        .or_insert_with(|| {
+                            let source = *source_refs.get(&slot)?;
+                            let mut normal =
+                                ue3_texture(source, (pkg, data), search, Channel::Normal)
+                                    .texture?
+                                    .to_unreal_normal()?;
+                            normal.name = format!(
+                                "ue3_bsp_normal_{slot}_{}",
+                                sanitize_texture_name(&normal.name)
+                            );
+                            let filename = format!("{}.png", normal.name);
+                            baked.textures.push(normal);
+                            Some(filename)
+                        })
+                        .clone();
+                }
+                report.preserve(format!(
+                    "{} BSP triangles with three directional coefficients (UE editor importer preview)",
+                    bsp.directional_triangles
+                ));
+            }
         }
     }
     let texture_animations = vec![None; slots.materials.len()];

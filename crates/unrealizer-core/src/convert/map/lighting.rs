@@ -22,6 +22,7 @@ pub struct BspRenderLighting {
     pub mesh: IrSkeletalMesh,
     pub sections: Vec<BspRenderSection>,
     pub lit_triangles: usize,
+    pub directional_triangles: usize,
 }
 
 #[derive(Serialize)]
@@ -29,6 +30,15 @@ pub struct BspRenderSection {
     pub source_material: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub atlas: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directional: Option<BspDirectional>,
+}
+
+#[derive(Serialize)]
+pub struct BspDirectional {
+    pub atlases: [String; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub normal: Option<String>,
 }
 
 pub(super) type BspFaces<'a> = Vec<(usize, &'a IrBspLightmap)>;
@@ -137,19 +147,39 @@ fn preview_bsp(
     let mut uv1 = vec![[0.0; 2]; world.vertices.len()];
     let mut red_green = vec![[0.0; 2]; world.vertices.len()];
     let mut blue = vec![[0.0; 2]; world.vertices.len()];
+    let mut directional_uvs: [Vec<[f32; 2]>; 4] =
+        std::array::from_fn(|_| vec![[0.0; 2]; world.vertices.len()]);
     let mut by_vertex = vec![None; world.vertices.len()];
     for (first, face) in faces {
         let range = first..first + face.atlas_uvs.len();
-        let [r, g, b] = face.rgb_scale;
+        let [r, g, simple_blue] = face.rgb_scale;
         uv1[range.clone()].copy_from_slice(&face.atlas_uvs);
         red_green[range.clone()].fill([r, g]);
-        blue[range.clone()].fill([b, 0.0]);
-        by_vertex[range].fill(Some(face.texture));
+        blue[range.clone()].fill([simple_blue, 0.0]);
+        if let Some([a, b, c]) = face.directional {
+            let [ar, ag, ab] = a.rgb_scale;
+            let [br, bg, bb] = b.rgb_scale;
+            let [cr, cg, cb] = c.rgb_scale;
+            // UV3 has one unused component after the blue gain of the simple atlas.
+            blue[range.clone()].fill([simple_blue, ar]);
+            for (uv, packed) in
+                directional_uvs
+                    .iter_mut()
+                    .zip([[ag, ab], [br, bg], [bb, cr], [cg, cb]])
+            {
+                uv[range.clone()].fill(packed);
+            }
+        }
+        by_vertex[range].fill(Some((
+            face.texture,
+            face.directional.map(|set| set.map(|c| c.texture)),
+        )));
     }
 
     let mut sections = Vec::new();
     let mut runs: Vec<Vec<u32>> = Vec::new();
     let mut lit_triangles = 0;
+    let mut directional_triangles = 0;
     for section in &world.sections {
         let slot = section.material_index as usize;
         let eligible = opaque_lit(materials, slot);
@@ -161,7 +191,7 @@ fn preview_bsp(
             // BSP polygons own their vertices. A triangle never crosses a polygon.
             let key = by_vertex[tri[0] as usize].filter(|_| eligible);
             let group = *by_atlas.entry(key).or_insert_with(|| {
-                let atlas = key.and_then(&mut load_atlas);
+                let atlas = key.and_then(|(diffuse, _)| load_atlas(diffuse));
                 // Missing atlases use the same material section as unbaked triangles.
                 if atlas.is_none() {
                     return *fallback.get_or_insert_with(|| {
@@ -169,21 +199,31 @@ fn preview_bsp(
                         sections.push(BspRenderSection {
                             source_material: slot,
                             atlas: None,
+                            directional: None,
                         });
                         runs.push(Vec::new());
                         index
                     });
                 }
                 let index = sections.len();
+                let directional = key.and_then(|(_, textures)| {
+                    let [a, b, c] = textures?;
+                    Some(BspDirectional {
+                        atlases: [load_atlas(a)?, load_atlas(b)?, load_atlas(c)?],
+                        normal: None,
+                    })
+                });
                 sections.push(BspRenderSection {
                     source_material: slot,
                     atlas,
+                    directional,
                 });
                 runs.push(Vec::new());
                 index
             });
             runs[group].extend_from_slice(tri);
             lit_triangles += usize::from(sections[group].atlas.is_some());
+            directional_triangles += usize::from(sections[group].directional.is_some());
         }
     }
     if lit_triangles == 0 {
@@ -195,6 +235,9 @@ fn preview_bsp(
     // Chart-specific gains are constant across each triangle. Carry them in
     // float UV attributes so sections with the same material and atlas can merge.
     mesh.additional_uvs.extend([uv1, red_green, blue]);
+    if directional_triangles != 0 {
+        mesh.additional_uvs.extend(directional_uvs);
+    }
     mesh.sections.clear();
     mesh.indices.clear();
     for (i, run) in runs.into_iter().enumerate() {
@@ -209,6 +252,7 @@ fn preview_bsp(
         mesh,
         sections,
         lit_triangles,
+        directional_triangles,
     })
 }
 
@@ -319,6 +363,7 @@ pub(super) fn collect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ir::level::IrLightmapCoefficient;
 
     #[test]
     fn bsp_preview_keeps_geometry_and_shares_an_atlas_across_scales() {
@@ -336,6 +381,7 @@ mod tests {
             texture: 1,
             rgb_scale: [2.0; 3],
             atlas_uvs: vec![[0.25, 0.5], [0.3, 0.5], [0.25, 0.6]],
+            directional: None,
         };
         let different_scale = IrBspLightmap {
             rgb_scale: [1.0; 3],
@@ -373,6 +419,66 @@ mod tests {
         assert_eq!(preview.mesh.additional_uvs[1][3..6], [[2.0; 2]; 3]);
         assert_eq!(preview.mesh.additional_uvs[2][6..9], [[1.0, 0.0]; 3]);
         assert!(world.additional_uvs.is_empty());
+    }
+
+    #[test]
+    fn bsp_directional_preview_packs_coefficients_and_keeps_diffuse_fallback() {
+        let mut world = IrSkeletalMesh::new("BSP");
+        world
+            .vertices
+            .extend((0..6).map(|i| crate::ir::IrVertex::new([i as f32, 0.0, 0.0], [1.5, 2.0])));
+        world.indices.extend(0..6);
+        world.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 6,
+        });
+        let coefficients = [
+            IrLightmapCoefficient {
+                texture: 2,
+                rgb_scale: [1.0, 2.0, 3.0],
+            },
+            IrLightmapCoefficient {
+                texture: 3,
+                rgb_scale: [4.0, 5.0, 6.0],
+            },
+            IrLightmapCoefficient {
+                texture: 4,
+                rgb_scale: [7.0, 8.0, 9.0],
+            },
+        ];
+        let face = IrBspLightmap {
+            texture: 1,
+            rgb_scale: [0.1, 0.2, 0.3],
+            atlas_uvs: vec![[0.25, 0.5], [0.3, 0.5], [0.25, 0.6]],
+            directional: Some(coefficients),
+        };
+        let mut missing = face.clone();
+        missing.directional.as_mut().unwrap()[2].texture = 5;
+        let preview = preview_bsp(
+            &world,
+            vec![(0, &face), (3, &missing)],
+            &[Some(IrMaterial::new("Floor"))],
+            |i| (i < 5).then(|| format!("atlas_{i}.png")),
+        )
+        .unwrap();
+        assert_eq!(preview.lit_triangles, 2);
+        assert_eq!(preview.directional_triangles, 1);
+        let directional = preview.sections[0].directional.as_ref().unwrap();
+        assert_eq!(
+            directional.atlases,
+            ["atlas_2.png", "atlas_3.png", "atlas_4.png"]
+        );
+        assert!(preview.sections[1].directional.is_none());
+        assert_eq!(preview.sections[1].atlas.as_deref(), Some("atlas_1.png"));
+        let packed: Vec<_> = preview.mesh.additional_uvs[2..]
+            .iter()
+            .map(|uv| uv[0])
+            .collect();
+        assert_eq!(
+            packed,
+            [[0.3, 1.0], [2.0, 3.0], [4.0, 5.0], [6.0, 7.0], [8.0, 9.0]]
+        );
     }
 
     #[test]
