@@ -10,6 +10,7 @@
 //! from the `Normal` input, `normal`-named parameters and `_N` names.
 
 use crate::assets::common::{export_class_name, object_name, PkgReader};
+use crate::ir::material::BlendMode;
 use crate::package::{ObjectRef, Package};
 
 use super::props::{self, PropTag};
@@ -42,6 +43,19 @@ impl Channel {
         }
     }
 
+    /// A reflection, normal, or specular map is not a diffuse image.
+    fn accepts_texture(self, pkg: &Package, reference: i32) -> bool {
+        if self != Self::Diffuse {
+            return true;
+        }
+        let name = object_name(pkg, ObjectRef::from_raw(reference)).to_ascii_lowercase();
+        !is_cubemap(pkg, reference, &name)
+            && !Self::Normal.looks_like(pkg, reference)
+            && !name.ends_with("_s")
+            && !name.ends_with("_spec")
+            && !name.contains("_specular")
+    }
+
     /// Whether texture `reference` is named like this channel's texture.
     fn looks_like(self, pkg: &Package, reference: i32) -> bool {
         let name = object_name(pkg, ObjectRef::from_raw(reference)).to_ascii_lowercase();
@@ -50,6 +64,23 @@ impl Channel {
             Channel::Normal => ("_n", "normal"),
         };
         name.ends_with(suffix) || name.contains(word) || name.contains(&format!("{suffix}_"))
+    }
+}
+
+fn is_cubemap(pkg: &Package, reference: i32, name: &str) -> bool {
+    // Cooked UT3 packages also store reflection maps in Texture2D exports.
+    if name.contains("_cubemaps_") || name.starts_with("cubemap_") {
+        return true;
+    }
+    match ObjectRef::from_raw(reference) {
+        ObjectRef::Import(index) => pkg
+            .imports
+            .get(index as usize)
+            .is_some_and(|import| import.class_name.eq_ignore_ascii_case("TextureCube")),
+        ObjectRef::Export(index) => pkg.exports.get(index as usize).is_some_and(|export| {
+            export_class_name(pkg, export).eq_ignore_ascii_case("TextureCube")
+        }),
+        ObjectRef::Null => false,
     }
 }
 
@@ -97,7 +128,8 @@ pub(crate) fn channel_source(
             Channel::Normal => "normal",
         };
         let pick = params.iter().find(|(name, tex)| {
-            name.to_ascii_lowercase().contains(word) || channel.looks_like(pkg, *tex)
+            channel.accepts_texture(pkg, *tex)
+                && (name.to_ascii_lowercase().contains(word) || channel.looks_like(pkg, *tex))
         });
         if let Some((_, texture)) = pick {
             return Some(ChannelSource::Texture(*texture));
@@ -113,7 +145,7 @@ pub(crate) fn channel_source(
     for (tag, payload) in &tags {
         if tag.name == channel.input() {
             if let Some(found) = input_expression(pkg, payload)
-                .and_then(|e| texture_in_expression(pkg, data, e, depth + 1))
+                .and_then(|e| texture_in_expression(pkg, data, e, channel, depth + 1))
             {
                 return Some(ChannelSource::Texture(found));
             }
@@ -121,19 +153,141 @@ pub(crate) fn channel_source(
             referenced = obj_array(pkg, payload);
         }
     }
-    let named = referenced
+    let candidates = referenced
         .iter()
         .copied()
-        .find(|&t| channel.looks_like(pkg, t));
+        .filter(|&t| channel.accepts_texture(pkg, t));
+    let named = candidates.clone().find(|&t| channel.looks_like(pkg, t));
     let texture = match channel {
-        Channel::Diffuse => named.or_else(|| referenced.first().copied()),
+        Channel::Diffuse => named.or_else(|| candidates.into_iter().next()),
         Channel::Normal => named,
     }?;
     Some(ChannelSource::Texture(texture))
 }
 
+#[derive(Default)]
+pub(crate) struct Surface {
+    pub blend: BlendMode,
+    pub unlit: bool,
+    pub two_sided: bool,
+    pub alpha_cutoff: Option<f32>,
+    pub opacity: Option<OpacityInput>,
+}
+
+pub(crate) enum SurfaceSource {
+    Material(Surface),
+    Parent(i32),
+}
+
+pub(crate) enum OpacityInput {
+    Constant(f32),
+    Texture { reference: i32, channel: usize },
+}
+
+/// The render state lives on the base material, even when the mesh uses an
+/// instance. Parameter overrides on more complex inputs are not evaluated.
+pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Option<SurfaceSource> {
+    let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
+    let class = export_class_name(pkg, export);
+    if class != "Material" && !class.starts_with("MaterialInstance") {
+        return None;
+    }
+    let tags = tagged(pkg, export_bytes(pkg, data, reference)?.get(4..)?)?;
+    if class != "Material" {
+        let (_, payload) = tags.iter().find(|(t, _)| t.name == "Parent")?;
+        return object_value(pkg, payload)
+            .filter(|r| *r != 0)
+            .map(SurfaceSource::Parent);
+    }
+
+    let mut surface = Surface::default();
+    let mut opacity = None;
+    let mut opacity_mask = None;
+    for (tag, payload) in &tags {
+        let mut reader = PkgReader::new(payload, pkg);
+        match tag.name.as_str() {
+            "BlendMode" => {
+                if let Ok(value) = props::read_enum_value(&mut reader, pkg, tag) {
+                    surface.blend = match value.as_str() {
+                        "1" | "BLEND_Masked" => BlendMode::Masked,
+                        "2" | "BLEND_Translucent" => BlendMode::Translucent,
+                        "3" | "BLEND_Additive" => BlendMode::Additive,
+                        "4" | "BLEND_Modulate" => BlendMode::Modulate,
+                        _ => BlendMode::Opaque,
+                    };
+                }
+            }
+            "LightingModel" => {
+                surface.unlit = props::read_enum_value(&mut reader, pkg, tag)
+                    .is_ok_and(|value| value == "MLM_Unlit");
+            }
+            "TwoSided" => surface.two_sided = tag.bool_value,
+            "OpacityMaskClipValue" => {
+                surface.alpha_cutoff = props::read_f32_value(&mut reader, tag)
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 1.0));
+            }
+            "Opacity" => opacity = Some(*payload),
+            "OpacityMask" => opacity_mask = Some(*payload),
+            _ => {}
+        }
+    }
+    let input = match surface.blend {
+        BlendMode::Opaque => None,
+        BlendMode::Masked => opacity_mask,
+        _ => opacity,
+    };
+    surface.opacity = input.and_then(|payload| simple_opacity(pkg, data, payload));
+    Some(SurfaceSource::Material(surface))
+}
+
+fn simple_opacity(pkg: &Package, data: &[u8], payload: &[u8]) -> Option<OpacityInput> {
+    let fields = tagged(pkg, payload)?;
+    let field_enabled = |name| {
+        fields
+            .iter()
+            .find(|(t, _)| t.name == name)
+            .is_some_and(|(t, p)| {
+                t.bool_value || object_value(pkg, p).is_some_and(|value| value != 0)
+            })
+    };
+    if field_enabled("UseConstant") || field_enabled("bUseConstant") {
+        let (_, payload) = fields.iter().find(|(t, _)| t.name == "Constant")?;
+        let value = PkgReader::new(payload, pkg).read_f32().ok()?;
+        return value
+            .is_finite()
+            .then_some(OpacityInput::Constant(value.clamp(0.0, 1.0)));
+    }
+    let expr = input_expression(pkg, payload)?;
+    let export = pkg.exports.get((expr - 1) as usize)?;
+    if export_class_name(pkg, export) != "MaterialExpressionTextureSample" {
+        return None;
+    }
+    let tags = tagged(pkg, export_bytes(pkg, data, expr)?.get(4..)?)?;
+    if tags
+        .iter()
+        .any(|(t, p)| t.name == "Coordinates" && input_expression(pkg, p).is_some())
+    {
+        return None;
+    }
+    let (_, texture) = tags.iter().find(|(t, _)| t.name == "Texture")?;
+    let reference = object_value(pkg, texture).filter(|&r| r != 0)?;
+    let channel = ["MaskR", "MaskG", "MaskB", "MaskA"]
+        .iter()
+        .position(|name| field_enabled(name))
+        .unwrap_or(0);
+    Some(OpacityInput::Texture { reference, channel })
+}
+
 /// Follow an expression graph to the first texture sample's `Texture`.
-fn texture_in_expression(pkg: &Package, data: &[u8], reference: i32, depth: usize) -> Option<i32> {
+fn texture_in_expression(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    channel: Channel,
+    depth: usize,
+) -> Option<i32> {
     if depth > MAX_DEPTH || reference <= 0 {
         return None;
     }
@@ -146,12 +300,21 @@ fn texture_in_expression(pkg: &Package, data: &[u8], reference: i32, depth: usiz
             .iter()
             .find(|(t, _)| t.name == "Texture")
             .and_then(|(_, p)| object_value(pkg, p))
-            .filter(|&t| t != 0);
+            .filter(|&t| t != 0 && channel.accepts_texture(pkg, t));
     }
-    tags.iter()
+    let mut candidates = tags
+        .iter()
         .filter(|(t, _)| t.is_type("StructProperty"))
         .filter_map(|(_, p)| input_expression(pkg, p))
-        .find_map(|e| texture_in_expression(pkg, data, e, depth + 1))
+        .filter_map(|e| texture_in_expression(pkg, data, e, channel, depth + 1));
+    let first = candidates.next()?;
+    if channel == Channel::Diffuse && !channel.looks_like(pkg, first) {
+        candidates
+            .find(|&texture| channel.looks_like(pkg, texture))
+            .or(Some(first))
+    } else {
+        Some(first)
+    }
 }
 
 /// The `Expression` object of a tagged `*MaterialInput`/`ExpressionInput`.

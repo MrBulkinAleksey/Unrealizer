@@ -371,6 +371,17 @@ pub fn read_texture_with_tfc(
     export_index: usize,
     extra_tfc_dirs: &[&Path],
 ) -> Result<IrTexture> {
+    read_texture_with_mip_status(data, package, export_index, extra_tfc_dirs)
+        .map(|(texture, _)| texture)
+}
+
+/// Read a texture and report whether any mip above its decoded base was unavailable.
+pub(crate) fn read_texture_with_mip_status(
+    data: &[u8],
+    package: &Package,
+    export_index: usize,
+    extra_tfc_dirs: &[&Path],
+) -> Result<(IrTexture, bool)> {
     let export = package
         .exports
         .get(export_index)
@@ -419,6 +430,7 @@ pub fn read_texture_with_tfc(
     // otherwise fall back cleanly to the remaining inline mips.
     let mut mips = Vec::with_capacity(mip_count as usize);
     let mut external = false;
+    let mut missing_top_mips = false;
     let is_xbox360 = package.is_ut3_xbox360();
     for mip_index in 0..mip_count {
         let payload_entry = read_bulk_entry(&mut r)?;
@@ -511,6 +523,7 @@ pub fn read_texture_with_tfc(
         }
 
         let rgba8 = texture::decode(format, &mip_bytes, width, height)?;
+        missing_top_mips |= mips.is_empty() && external;
         mips.push(IrTextureMip::new(width, height, rgba8)?);
     }
 
@@ -530,7 +543,7 @@ pub fn read_texture_with_tfc(
     for mip in mips {
         texture.push_mip(mip)?;
     }
-    Ok(texture)
+    Ok((texture, missing_top_mips))
 }
 
 #[cfg(test)]
@@ -770,9 +783,11 @@ mod tests {
             source_dir: Some(tmp.0.clone()),
         };
 
-        let tex = read_texture(&data, &package, 0).unwrap();
+        let (tex, missing_top_mips) =
+            read_texture_with_mip_status(&data, &package, 0, &[]).unwrap();
         assert_eq!((tex.width, tex.height), (8, 8));
         assert_eq!(tex.mips.len(), 2);
+        assert!(!missing_top_mips);
 
         // When `.tfc` is absent (nor in parent folder), gracefully fall back to the 4x4 inline lower mip.
         let missing_dir = tmp.0.join("nested").join("absent");
@@ -780,8 +795,10 @@ mod tests {
             source_dir: Some(missing_dir),
             ..package
         };
-        let fallback_tex = read_texture(&data, &fallback_pkg, 0).unwrap();
+        let (fallback_tex, missing_top_mips) =
+            read_texture_with_mip_status(&data, &fallback_pkg, 0, &[]).unwrap();
         assert_eq!((fallback_tex.width, fallback_tex.height), (4, 4));
         assert_eq!(fallback_tex.mips.len(), 1);
+        assert!(missing_top_mips);
     }
 }

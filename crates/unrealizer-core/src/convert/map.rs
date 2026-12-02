@@ -383,7 +383,26 @@ pub(crate) fn ue3_texture_in(
                 };
             }
             let texture = if class.eq_ignore_ascii_case("Texture2D") {
-                crate::assets::ue3::texture::read_texture_with_tfc(d, p, index, &dir_refs).ok()
+                let decoded = crate::assets::ue3::texture::read_texture_with_mip_status(
+                    d, p, index, &dir_refs,
+                )
+                .ok();
+                let missing_top_mips = decoded.as_ref().is_none_or(|(_, missing)| *missing);
+                let inline = decoded.map(|(texture, _)| texture);
+                if owner.is_none() && missing_top_mips {
+                    ue3_companion_texture(map.0, index, search, &dir_refs)
+                        .filter(|candidate| {
+                            inline.as_ref().is_none_or(|original| {
+                                candidate.width >= original.width
+                                    && candidate.height >= original.height
+                                    && (candidate.width > original.width
+                                        || candidate.height > original.height)
+                            })
+                        })
+                        .or(inline)
+                } else {
+                    inline
+                }
             } else {
                 crate::assets::read_texture(d, p, index).ok()
             };
@@ -411,6 +430,57 @@ pub(crate) fn ue3_texture_in(
         name: texture_name,
         ..Default::default()
     }
+}
+
+/// A cooked map can embed an asset under its original package and group names,
+/// with only the small mips inline. Match the full object path in that package.
+fn ue3_companion_texture(
+    map: &Package,
+    index: usize,
+    search: &mut PackageSearch,
+    tfc_dirs: &[&Path],
+) -> Option<IrTexture> {
+    let export = map.exports.get(index)?;
+    let path = ue3_outer_path(map, export.outer)?;
+    let (package_name, groups) = path.split_first()?;
+    let (package, data) = search.get(package_name)?;
+    let index = package.exports.iter().position(|candidate| {
+        candidate
+            .object_name
+            .eq_ignore_ascii_case(&export.object_name)
+            && export_class_name(package, candidate).eq_ignore_ascii_case("Texture2D")
+            && ue3_outer_path(package, candidate.outer).is_some_and(|path| {
+                path.len() == groups.len()
+                    && path
+                        .iter()
+                        .zip(groups)
+                        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+            })
+    })?;
+    crate::assets::ue3::texture::read_texture_with_tfc(data, package, index, tfc_dirs).ok()
+}
+
+fn ue3_outer_path(package: &Package, mut outer: ObjectRef) -> Option<Vec<&str>> {
+    let mut path = Vec::new();
+    for _ in 0..64 {
+        let (name, parent) = match outer {
+            ObjectRef::Null => {
+                path.reverse();
+                return Some(path);
+            }
+            ObjectRef::Export(index) => {
+                let entry = package.exports.get(index as usize)?;
+                (&entry.object_name, entry.outer)
+            }
+            ObjectRef::Import(index) => {
+                let entry = package.imports.get(index as usize)?;
+                (&entry.object_name, entry.outer)
+            }
+        };
+        path.push(name.as_str());
+        outer = parent;
+    }
+    None
 }
 
 /// Each simple collision shape of `closure` as an untextured mesh named
@@ -650,8 +720,25 @@ impl Ue3SlotTable {
         if let Some(tex) = resolved.as_mut() {
             tex.name = self.unique_name(&tex.name, slot);
         }
-        let label = tex_name.unwrap_or(fallback_name);
-        let mat = translate_legacy_to_pbr(&label, resolved.clone(), None, None, 0, false);
+        let label = tex_name.unwrap_or_else(|| fallback_name.clone());
+        // Interchange identifies section materials by name. Reuse the unique
+        // texture names so two variants of a material cannot collapse into one slot.
+        let name = resolved
+            .as_ref()
+            .map(|tex| tex.name.clone())
+            .unwrap_or_else(|| format!("{}_{slot}", sanitize_texture_name(&label)));
+        let mut mat = translate_legacy_to_pbr(&name, resolved.clone(), None, None, 0, false);
+        mat.source_name = fallback_name;
+        if let Some((owner, surface)) = ue3_material_surface(ctx, mat_ref, map, search) {
+            apply_ue3_surface(
+                &mut mat,
+                &mut resolved,
+                owner.as_deref(),
+                surface,
+                map,
+                search,
+            );
+        }
         self.status.push((label, resolved.is_some()));
         self.materials.push(Some(mat));
         self.textures.push(resolved);
@@ -670,6 +757,155 @@ impl Ue3SlotTable {
         self.textures.push(Some(texture));
         slot
     }
+}
+
+fn ue3_material_surface(
+    ctx: Option<&str>,
+    mut reference: ObjectRef,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<(Option<String>, crate::assets::ue3::material::Surface)> {
+    use crate::assets::ue3::material::{surface_source, SurfaceSource};
+
+    let mut ctx = ctx.map(str::to_string);
+    for _ in 0..8 {
+        let (owner, index) = locate(ctx.as_deref(), reference, map, search)?;
+        let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+        match surface_source(pkg, data, index as i32 + 1)? {
+            SurfaceSource::Material(surface) => return Some((owner, surface)),
+            SurfaceSource::Parent(parent) => {
+                ctx = owner;
+                reference = ObjectRef::from_raw(parent);
+            }
+        }
+    }
+    None
+}
+
+fn apply_ue3_surface(
+    material: &mut IrMaterial,
+    color: &mut Option<IrTexture>,
+    ctx: Option<&str>,
+    surface: crate::assets::ue3::material::Surface,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) {
+    use crate::assets::ue3::material::OpacityInput;
+    use crate::ir::material::BlendMode;
+
+    material.blend_mode = surface.blend;
+    material.two_sided = surface.two_sided;
+    material.unlit = surface.unlit;
+    if material.blend_mode == BlendMode::Masked {
+        material.opacity_mask = true;
+        material.alpha_cutoff = Some(surface.alpha_cutoff.unwrap_or(0.3333));
+    }
+    if !matches!(
+        surface.blend,
+        BlendMode::Masked | BlendMode::Translucent | BlendMode::Additive
+    ) {
+        return;
+    }
+
+    match surface.opacity {
+        Some(OpacityInput::Constant(alpha)) => {
+            if let Some(texture) = color.as_mut() {
+                for mip in &mut texture.mips {
+                    for pixel in mip.pixels.chunks_exact_mut(4) {
+                        pixel[3] = 255;
+                    }
+                }
+            }
+            material.base_color_tint[3] = alpha;
+            return;
+        }
+        Some(OpacityInput::Texture { reference, channel }) => {
+            let texture = ue3_texture_in(
+                ctx,
+                ObjectRef::from_raw(reference),
+                map,
+                search,
+                Channel::Diffuse,
+            )
+            .texture;
+            if let Some(mask) = texture.as_ref().and_then(IrTexture::base) {
+                if let Some(base) = color.as_mut().and_then(|texture| texture.mips.first_mut()) {
+                    for (i, pixel) in base.pixels.chunks_exact_mut(4).enumerate() {
+                        let x =
+                            (i % base.width as usize) * mask.width as usize / base.width as usize;
+                        let y =
+                            (i / base.width as usize) * mask.height as usize / base.height as usize;
+                        let value = mask.pixels[(y * mask.width as usize + x) * 4 + channel];
+                        pixel[3] = if channel < 3
+                            && texture.as_ref().is_some_and(|texture| texture.srgb)
+                        {
+                            (255.0 * decode_srgb(value)).round() as u8
+                        } else {
+                            value
+                        };
+                    }
+                    return;
+                }
+            }
+        }
+        None => {}
+    }
+
+    if let Some(texture) = color.as_mut() {
+        let falloff = texture.name.to_ascii_lowercase();
+        let is_falloff = falloff.starts_with("t_ev_") && falloff.contains("falloff");
+        let has_alpha = texture
+            .base()
+            .is_some_and(|base| base.pixels.chunks_exact(4).any(|p| p[3] != 255));
+        if !has_alpha && (surface.blend == BlendMode::Additive || is_falloff) {
+            for mip in &mut texture.mips {
+                for pixel in mip.pixels.chunks_exact_mut(4) {
+                    let rgb = [pixel[0], pixel[1], pixel[2]].map(decode_srgb);
+                    let coverage = rgb.into_iter().fold(0.0, f32::max);
+                    pixel[3] = (coverage * 255.0).round() as u8;
+                    if surface.blend == BlendMode::Additive && pixel[3] != 0 {
+                        // Keep the emitted color when UE restores additive blending.
+                        let quantized = f32::from(pixel[3]) / 255.0;
+                        for (dst, linear) in pixel[..3].iter_mut().zip(rgb) {
+                            *dst = encode_srgb(linear / quantized);
+                        }
+                    }
+                }
+            }
+            if is_falloff && surface.blend == BlendMode::Translucent {
+                material.base_color_tint[3] = 0.4;
+            }
+            material.note("approximated opacity from the texture falloff");
+            return;
+        }
+        if has_alpha {
+            material.note("used the base texture alpha for the unresolved opacity graph");
+            return;
+        }
+    }
+    if surface.blend == BlendMode::Translucent {
+        material.base_color_tint[3] = 0.35;
+        material.note("approximated unresolved opacity with a constant");
+    }
+}
+
+fn decode_srgb(value: u8) -> f32 {
+    let x = f32::from(value) / 255.0;
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn encode_srgb(value: f32) -> u8 {
+    let x = value.clamp(0.0, 1.0);
+    let encoded = if x <= 0.0031308 {
+        x * 12.92
+    } else {
+        1.055 * x.powf(1.0 / 2.4) - 0.055
+    };
+    (encoded * 255.0).round() as u8
 }
 
 /// Fan-triangulate a convex BSP polygon into `run`, reversing winding when

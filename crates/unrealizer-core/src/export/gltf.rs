@@ -529,9 +529,9 @@ fn rotator_to_gltf_quat(rotation: [i32; 3]) -> [f32; 4] {
 
 fn alpha_mode_for(blend_mode: BlendMode) -> &'static str {
     match blend_mode {
-        BlendMode::Translucent => "BLEND",
+        BlendMode::Translucent | BlendMode::Additive => "BLEND",
         BlendMode::Masked => "MASK",
-        BlendMode::Opaque | BlendMode::Additive | BlendMode::Modulate => "OPAQUE",
+        BlendMode::Opaque | BlendMode::Modulate => "OPAQUE",
     }
 }
 
@@ -660,6 +660,12 @@ struct GltfMaterial {
     normal_texture: Option<GltfTextureRef>,
     #[serde(rename = "alphaMode")]
     alpha_mode: &'static str,
+    #[serde(rename = "alphaCutoff", skip_serializing_if = "Option::is_none")]
+    alpha_cutoff: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extensions: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    extras: Option<serde_json::Value>,
     #[serde(rename = "doubleSided")]
     double_sided: bool,
 }
@@ -1242,6 +1248,25 @@ impl Document {
                 .and_then(Option::as_ref)
                 .map(&mut texture_ref);
 
+            let extensions = material.as_ref().filter(|m| m.unlit).map(|_| {
+                let name = "KHR_materials_unlit";
+                if !self
+                    .extensions_used
+                    .iter()
+                    .any(|extension| extension == name)
+                {
+                    self.extensions_used.push(name.to_string());
+                }
+                serde_json::json!({ name: {} })
+            });
+            let extras = material
+                .as_ref()
+                .filter(|m| m.blend_mode == BlendMode::Additive)
+                .map(|_| serde_json::json!({ "unrealizer_ue3_blend": "additive" }));
+            let alpha_cutoff = material
+                .as_ref()
+                .and_then(|m| m.alpha_cutoff)
+                .filter(|_| alpha_mode == "MASK");
             self.materials.push(GltfMaterial {
                 name,
                 pbr_metallic_roughness: GltfPbrMetallicRoughness {
@@ -1252,6 +1277,9 @@ impl Document {
                 },
                 normal_texture,
                 alpha_mode,
+                alpha_cutoff,
+                extensions,
+                extras,
                 double_sided,
             });
         }
@@ -1372,6 +1400,27 @@ mod tests {
         closure.materials = vec![Some(IrMaterial::new("Mat0")), None];
         closure.textures = vec![Some(one_pixel_texture("Tex0")), None];
         closure
+    }
+
+    #[test]
+    fn unlit_blend_keeps_the_native_mode_and_mask_cutoff() {
+        let mut closure = two_slot_closure();
+        let mut additive = IrMaterial::new("Beam");
+        additive.blend_mode = BlendMode::Additive;
+        additive.unlit = true;
+        let mut masked = IrMaterial::new("Fence");
+        masked.blend_mode = BlendMode::Masked;
+        masked.alpha_cutoff = Some(0.35);
+        closure.materials = vec![Some(additive), Some(masked)];
+        let doc = export_closure(&closure, "char.bin", "textures").unwrap();
+        let root: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let mats = &root["materials"];
+        assert_eq!(mats[0]["alphaMode"], "BLEND");
+        assert!(mats[0]["extensions"]["KHR_materials_unlit"].is_object());
+        assert_eq!(mats[0]["extras"]["unrealizer_ue3_blend"], "additive");
+        assert_eq!(root["extensionsUsed"][0], "KHR_materials_unlit");
+        assert_eq!(mats[1]["alphaMode"], "MASK");
+        assert_eq!(mats[1]["alphaCutoff"], 0.35);
     }
 
     #[test]

@@ -34,8 +34,38 @@ def _convex_shapes(hulls):
     return shapes
 
 
+def _additive_materials(assets, gltf):
+    native_key = 'unrealizer_ue3_blend'
+    used = {primitive['material'] for index in assets for primitive in gltf['meshes'][index]['primitives']
+            if 'material' in primitive}
+    expected = {index for index in used
+                if gltf['materials'][index].get('extras', {}).get(native_key) == 'additive'}
+    if not expected:
+        return []
+
+    additive = {}
+    inspected = set()
+    for mesh in assets.values():
+        for entry in mesh.get_editor_property('static_materials'):
+            mat = entry.get_editor_property('material_interface')
+            if not isinstance(mat, unreal.MaterialInstanceConstant) or mat.get_path_name() in inspected:
+                continue
+            inspected.add(mat.get_path_name())
+            data = mat.get_editor_property('asset_import_data')
+            if not isinstance(data, unreal.InterchangeAssetImportData):
+                continue
+            # The factory UID keeps the original glTF material index despite renamed assets.
+            match = re.search(r'_material_(\d+)$', data.get_editor_property('node_unique_id'))
+            if match and (index := int(match.group(1))) in expected:
+                if additive.setdefault(index, mat) != mat:
+                    raise RuntimeError(f'Interchange split glTF material {index} across imported assets')
+    if additive.keys() != expected:
+        raise RuntimeError(f'Could not locate imported additive material slots {sorted(expected - additive.keys())}')
+    return list(additive.values())
+
+
 def import_map(gltf_path, destination, *, save=False):
-    """Import into the open level and apply the matching collision in map.json."""
+    """Import into the open level and apply the source collision and material modes."""
     gltf_path = Path(gltf_path).resolve()
     gltf = json.loads(gltf_path.read_text(encoding='utf-8'))
     sidecar = json.loads(gltf_path.with_name('map.json').read_text(encoding='utf-8'))
@@ -86,6 +116,8 @@ def import_map(gltf_path, destination, *, save=False):
     if by_node.keys() != nodes.keys():
         raise RuntimeError('Interchange did not import every glTF mesh node as a Static Mesh Actor')
 
+    additive_materials = _additive_materials(assets, gltf)
+
     bodies = {}
     for index, mesh in assets.items():
         if modes[index]['mode'] in {'convex', 'triangles'}:
@@ -113,6 +145,13 @@ def import_map(gltf_path, destination, *, save=False):
             component.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
             component.set_collision_enabled(state)
 
+    for mat in additive_materials:
+        overrides = mat.get_editor_property('base_property_overrides')
+        overrides.set_editor_property('override_blend_mode', True)
+        overrides.set_editor_property('blend_mode', unreal.BlendMode.BLEND_ADDITIVE)
+        mat.set_editor_property('base_property_overrides', overrides)
+        unreal.MaterialEditingLibrary.update_material_instance(mat)
+
     if save:
         levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
         if not unreal.EditorAssetLibrary.save_directory(destination, only_if_is_dirty=False, recursive=True):
@@ -122,7 +161,7 @@ def import_map(gltf_path, destination, *, save=False):
     return {'mesh_assets': len(assets), 'mesh_actors': len(by_node),
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),
-            'disabled_actors': disabled_count,
+            'disabled_actors': disabled_count, 'additive_materials': len(additive_materials),
             'unavailable_meshes': sum(modes[index]['mode'] == 'unavailable' for index in assets)}
 
 

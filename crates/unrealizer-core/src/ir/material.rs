@@ -9,10 +9,11 @@
 use crate::ir::texture::IrTexture;
 
 /// How a material blends its final color with what's behind it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BlendMode {
     /// Opaque.
+    #[default]
     Opaque,
     /// Alpha-blended (translucent).
     Translucent,
@@ -83,6 +84,14 @@ pub struct IrMaterial {
     #[serde(default)]
     pub two_sided: bool,
 
+    /// Retain the source material's unlit shading.
+    #[serde(default)]
+    pub unlit: bool,
+
+    /// Cutout threshold when the source provides it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_cutoff: Option<f32>,
+
     /// Source asset name / object name this material was derived from.
     pub source_name: String,
 
@@ -108,6 +117,8 @@ impl IrMaterial {
             opacity_map: None,
             opacity_mask: false,
             two_sided: false,
+            unlit: false,
+            alpha_cutoff: None,
             source_name: String::new(),
             fidelity_note: None,
         }

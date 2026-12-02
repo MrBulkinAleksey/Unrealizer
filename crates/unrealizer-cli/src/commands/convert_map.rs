@@ -67,6 +67,20 @@ pub fn run(
 
     let world_mesh_count = usize::from(!closure.world.vertices.is_empty()) + closure.terrains.len();
     let collision = map_collision(&closure, world_mesh_count, &map_name);
+    let transparent_materials: Vec<_> = closure
+        .materials
+        .iter()
+        .enumerate()
+        .filter_map(|(slot, mat)| {
+            let mat = mat.as_ref()?;
+            (mat.blend_mode != unrealizer_core::ir::material::BlendMode::Opaque).then(|| {
+                serde_json::json!({
+                    "slot": slot, "name": mat.name, "source": mat.source_name, "blend": mat.blend_mode,
+                    "unlit": mat.unlit, "note": mat.fidelity_note,
+                })
+            })
+        })
+        .collect();
     let bsp_triangles = closure.world.indices.len() / 3;
     let terrain_triangles: usize = closure.terrains.iter().map(|t| t.indices.len() / 3).sum();
     let mut world_meshes = Vec::with_capacity(1 + closure.terrains.len());
@@ -205,6 +219,7 @@ pub fn run(
     });
     if let Some(collision) = collision {
         manifest["collision"] = collision;
+        manifest["transparent_materials"] = serde_json::json!(transparent_materials);
         std::fs::write(
             output_dir.join("import_ue_map.py"),
             include_str!("../../../../scripts/import_ue_map.py"),
