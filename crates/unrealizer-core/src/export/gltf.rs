@@ -975,6 +975,14 @@ impl Document {
 
         let position_accessor = self.add_f32_vec_accessor(&positions, 3, "VEC3");
         let normal_accessor = self.add_f32_vec_accessor(&normals, 3, "VEC3");
+        let tangent_accessor = mesh
+            .vertices
+            .iter()
+            .zip(normals.chunks_exact(3))
+            .map(|(vertex, normal)| transform_tangent(vertex.tangent?, normal))
+            .collect::<Option<Vec<_>>>()
+            .filter(|tangents| !tangents.is_empty())
+            .map(|tangents| self.add_f32_vec_accessor(tangents.as_flattened(), 4, "VEC4"));
         let uv_accessor = self.add_f32_vec_accessor(&uvs, 2, "VEC2");
         let skinned = mesh.vertices.iter().any(|v| !v.influences.is_empty());
         let (joints_accessor, weights_accessor) = if skinned {
@@ -1028,6 +1036,9 @@ impl Document {
             let mut attributes = HashMap::new();
             attributes.insert("POSITION".to_string(), position_accessor);
             attributes.insert("NORMAL".to_string(), normal_accessor);
+            if let Some(tangent) = tangent_accessor {
+                attributes.insert("TANGENT".to_string(), tangent);
+            }
             attributes.insert("TEXCOORD_0".to_string(), uv_accessor);
             if let (Some(j), Some(w)) = (joints_accessor, weights_accessor) {
                 attributes.insert("JOINTS_0".to_string(), j);
@@ -1290,6 +1301,20 @@ impl Document {
     }
 }
 
+// Swapping Y and Z reflects the basis. The exported normal map also flips
+// its green channel, so we keep the authored bitangent sign in glTF.
+fn transform_tangent([x, y, z, sign]: [f32; 4], normal: &[f32]) -> Option<[f32; 4]> {
+    let [nx, ny, nz] = [normal[0], normal[1], normal[2]];
+    let projection = x * nx + z * ny + y * nz;
+    let [tx, ty, tz] = [
+        x - nx * projection,
+        z - ny * projection,
+        y - nz * projection,
+    ];
+    let length = (tx * tx + ty * ty + tz * tz).sqrt();
+    (length.is_finite() && length > 1e-6).then(|| [tx / length, ty / length, tz / length, sign])
+}
+
 /// glTF requires unit-length normals. Source meshes sometimes carry zero
 /// or unnormalized ones (degenerate UE2 static mesh triangles); those get
 /// normalized, and a zero normal falls back to +Y.
@@ -1376,6 +1401,36 @@ mod tests {
     fn normals_are_written_unit_length() {
         assert_eq!(unit_normal([0.0, 0.0, 0.0]), [0.0, 1.0, 0.0]);
         assert_eq!(unit_normal([0.0, 2.0, 0.0]), [0.0, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn exports_authored_tangents_as_unit_vectors_with_sign() {
+        use crate::ir::IrVertex;
+
+        let mut mesh = IrSkeletalMesh::new("Tangent");
+        let mut vertex = IrVertex::new([0.0; 3], [0.0; 2]);
+        vertex.tangent = Some([0.0, 0.8, 0.02, -1.0]);
+        mesh.add_vertex(vertex);
+        mesh.indices = vec![0, 0, 0];
+        mesh.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 3,
+        });
+
+        let doc = export_mesh(&mesh, "tangent.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let attributes = &json["meshes"][0]["primitives"][0]["attributes"];
+        let index = attributes["TANGENT"].as_u64().unwrap() as usize;
+        let accessor = &json["accessors"][index];
+        assert_eq!(accessor["type"], "VEC4");
+        let view = &json["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
+        let offset = view["byteOffset"].as_u64().unwrap() as usize;
+        let tangent: Vec<_> = doc.bin[offset..offset + 16]
+            .chunks_exact(4)
+            .map(|component| f32::from_le_bytes(component.try_into().unwrap()))
+            .collect();
+        assert_eq!(tangent, [0.0, 0.0, 1.0, -1.0]);
     }
 
     #[test]

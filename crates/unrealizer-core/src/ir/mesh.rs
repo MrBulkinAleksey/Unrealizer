@@ -19,6 +19,8 @@ pub struct IrInfluence {
 pub struct IrVertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
+    /// Authored tangent direction and bitangent sign in Unreal space.
+    pub tangent: Option<[f32; 4]>,
     pub uv: [f32; 2],
     /// Up to 8 influences, highest weight first.
     pub influences: Vec<IrInfluence>,
@@ -29,6 +31,7 @@ impl IrVertex {
         IrVertex {
             position,
             normal: [0.0, 0.0, 1.0],
+            tangent: None,
             uv,
             influences: Vec::new(),
         }

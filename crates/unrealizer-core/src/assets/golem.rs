@@ -513,6 +513,7 @@ pub fn read_golem_character(
         vertices.push(IrVertex {
             position: g2u_vec3(finite_vec3(pt.pos, [0.0, 0.0, 0.0])),
             normal: g2u_vec3(finite_vec3(nrm, [0.0, 1.0, 0.0])),
+            tangent: None,
             uv: [
                 if uv[0].is_finite() { uv[0] } else { 0.0 },
                 if uv[1].is_finite() { uv[1] } else { 0.0 },

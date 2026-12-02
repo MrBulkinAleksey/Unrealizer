@@ -404,6 +404,7 @@ impl Retargeter {
         IrVertex {
             position: add(pos, self.tgt_origin),
             normal: normalize(nrm).unwrap_or(v.normal),
+            tangent: None,
             uv: v.uv,
             influences,
         }

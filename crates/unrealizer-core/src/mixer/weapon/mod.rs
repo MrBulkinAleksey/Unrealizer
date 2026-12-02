@@ -486,6 +486,7 @@ pub fn mix_weapon(
             append_triangles(&mut out, &src.closure, &tris, &mut by_slot, |v| IrVertex {
                 position: place.apply(v.position),
                 normal: mul(&rot, v.normal),
+                tangent: None,
                 uv: v.uv,
                 influences: vec![IrInfluence { bone, weight: 1.0 }],
             });

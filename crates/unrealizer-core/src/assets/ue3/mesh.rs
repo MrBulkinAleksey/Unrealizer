@@ -240,6 +240,7 @@ struct LodModel {
 struct LodVertex {
     position: [f32; 3],
     normal: [f32; 3],
+    tangent: Option<[f32; 4]>,
     uv: [f32; 2],
     /// `(local_bone_index, weight)` slots; local indices are remapped through
     /// the owning chunk's bone map when building IR.
@@ -439,11 +440,15 @@ fn read_gpu_skin(r: &mut PkgReader<'_>) -> Result<Vec<LodVertex>> {
             pos = Some(r.read_fvector()?);
         }
         // FGPUVert3Common: Normal[0], (Normal[1] below 494), Normal[2].
-        let _tangent = r.read_u32()?;
-        if version < 494 {
-            let _binormal = r.read_u32()?;
-        }
-        let normal = r.read_u32()?;
+        let tangent = unpack_normal(r.read_u32()?);
+        let binormal = if version < 494 {
+            Some(unpack_normal(r.read_u32()?))
+        } else {
+            None
+        };
+        let packed_normal = r.read_u32()?;
+        let normal = unpack_normal(packed_normal);
+        let tangent = tangent_with_sign(tangent, binormal, normal, packed_normal);
         let mut bone_indices = [0u8; 4];
         let mut bone_weights = [0u8; 4];
         for b in &mut bone_indices {
@@ -474,7 +479,8 @@ fn read_gpu_skin(r: &mut PkgReader<'_>) -> Result<Vec<LodVertex>> {
             .collect();
         vertices.push(LodVertex {
             position: [pos.x, pos.y, pos.z],
-            normal: unpack_normal(normal),
+            normal,
+            tangent,
             uv,
             influences,
         });
@@ -509,6 +515,26 @@ fn unpack_normal(data: u32) -> [f32; 3] {
     ]
 }
 
+fn tangent_with_sign(
+    tangent: [f32; 3],
+    binormal: Option<[f32; 3]>,
+    normal: [f32; 3],
+    packed_normal: u32,
+) -> Option<[f32; 4]> {
+    let [tx, ty, tz] = tangent;
+    if tx * tx + ty * ty + tz * tz < 0.25 {
+        return None;
+    }
+    let negative = if let Some([bx, by, bz]) = binormal {
+        let [nx, ny, nz] = normal;
+        (ny * tz - nz * ty) * bx + (nz * tx - nx * tz) * by + (nx * ty - ny * tx) * bz < 0.0
+    } else {
+        // Newer UE3 GPU vertices store the determinant sign in TangentZ.W.
+        packed_normal >> 24 < 128
+    };
+    Some([tx, ty, tz, if negative { -1.0 } else { 1.0 }])
+}
+
 // ---------------------------------------------------------------------------
 // IR geometry building
 // ---------------------------------------------------------------------------
@@ -532,6 +558,7 @@ fn build_geometry(mesh: &mut IrSkeletalMesh, lod: &LodModel) -> Result<()> {
     for (vi, vertex) in lod.vertices.iter().enumerate() {
         let mut out = IrVertex::new(vertex.position, vertex.uv);
         out.normal = vertex.normal;
+        out.tangent = vertex.tangent;
 
         let chunk_index = chunk_for_vertex.get(vi).copied().unwrap_or(-1);
         let bone_map = if chunk_index >= 0 {
