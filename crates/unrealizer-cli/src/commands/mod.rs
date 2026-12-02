@@ -24,10 +24,15 @@ pub mod ue45;
 pub mod unpack;
 
 /// Open a package for a command, explaining in plain words why it can't be
-/// read (community packages fail in many ways; see `diagnose`).
+/// read (community packages fail in many ways; see `diagnose`). When `--game`
+/// is set, reads the package from the mounted UE4/UE5 archives instead.
 pub fn open_package(
     path: &std::path::Path,
 ) -> anyhow::Result<(unrealizer_core::package::Package, Vec<u8>)> {
+    if ue45::using_game() {
+        let loaded = ue45::load(path)?;
+        return Ok((loaded.package, loaded.data));
+    }
     unrealizer_core::diagnose::open_package(path)
         .map_err(|problem| anyhow::anyhow!("can't open {}: {problem}", path.display()))
 }

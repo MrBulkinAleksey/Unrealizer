@@ -25,6 +25,12 @@ pub enum CharacterSource {
         package_name: String,
         object_name: Option<String>,
     },
+    /// A UE4 / UE5 package (loose `.uasset` or inside `--game` archives).
+    Ue45Package {
+        path: String,
+        package_name: String,
+        object_name: Option<String>,
+    },
     /// A character assembled by the part mixer from several sources.
     Mixed {
         name: String,
@@ -128,6 +134,7 @@ fn source_description(source: &CharacterSource) -> String {
         CharacterSource::Ue1Package { path, .. } => format!("ue1: {}", redact_home_path(path)),
         CharacterSource::Ue2Package { path, .. } => format!("ue2: {}", redact_home_path(path)),
         CharacterSource::Ue3Package { path, .. } => format!("ue3: {}", redact_home_path(path)),
+        CharacterSource::Ue45Package { path, .. } => format!("ue45: {}", redact_home_path(path)),
         CharacterSource::Mixed { name, sources } => {
             let redacted: Vec<String> = sources.iter().map(|s| redact_home_path(s)).collect();
             format!("mix {name}: {}", redacted.join(" + "))

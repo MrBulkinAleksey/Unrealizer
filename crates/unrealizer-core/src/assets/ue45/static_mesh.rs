@@ -49,14 +49,56 @@ pub fn read_static_mesh(
     };
     let lods = r.read_i32()?;
     let lods = count(&r, lods, 8)?;
+    let need_tail_mats =
+        ctx.at_least(4, 14) && !ctx.at_least(4, 23) && !props_have_materials(&props);
     let mut found = None;
+    let mut tail_ok = need_tail_mats;
     for _ in 0..lods {
-        let (sections, buffers) = read_lod(&mut r, &ctx, &files)?;
-        if let Some(b) = buffers.filter(|b| !b.positions.is_empty()) {
-            found = Some((sections, b));
-            break;
+        let (sections, buffers, strip) = match read_lod_with_strip(&mut r, &ctx, &files) {
+            Ok(v) => v,
+            Err(e) => {
+                if found.is_some() {
+                    tail_ok = false;
+                    break;
+                }
+                return Err(e);
+            }
+        };
+        let sec_len = sections.len();
+        let has_geo = buffers.as_ref().is_some_and(|b| !b.positions.is_empty());
+        let has_buffers = buffers.is_some();
+        if found.is_none() {
+            if let Some(b) = buffers.filter(|b| !b.positions.is_empty()) {
+                found = Some((sections, b));
+                if !need_tail_mats {
+                    break;
+                }
+            }
+        }
+        if tail_ok {
+            if !has_buffers || !has_geo {
+                // Stripped or empty pre-4.23 LODs omit index buffers; stop tail scanning safely.
+                tail_ok = false;
+                if found.is_some() {
+                    break;
+                }
+            } else if skip_legacy_lod_tail(&mut r, &ctx, strip, sec_len).is_err() {
+                tail_ok = false;
+                if found.is_some() {
+                    break;
+                }
+            }
         }
     }
+    let tail_mats = if tail_ok && found.is_some() {
+        read_post_lod_materials(&mut r, &ctx, lods, cooked)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|&mref| mref == 0 || (mref < 0 && ((-mref - 1) as usize) < pkg.imports.len()))
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (sections, b) = found.ok_or_else(|| {
         ParseError::Unsupported(
             "no LOD of this StaticMesh has geometry here (streamed LODs need the package's .ubulk)"
@@ -82,7 +124,148 @@ pub fn read_static_mesh(
         });
     }
     mesh.materials = material_slots(&props, &mesh.sections);
+    if !tail_mats.is_empty() && mesh.materials.iter().all(|m| m.texture_ref == 0) {
+        if mesh.materials.len() < tail_mats.len() {
+            for i in mesh.materials.len()..tail_mats.len() {
+                mesh.materials.push(IrMeshMaterial {
+                    skin_index: i as i32,
+                    ..Default::default()
+                });
+            }
+        }
+        for (slot, &mref) in mesh.materials.iter_mut().zip(&tail_mats) {
+            slot.texture_ref = mref;
+        }
+    }
     Ok(mesh)
+}
+
+fn props_have_materials(props: &Props) -> bool {
+    props
+        .get("StaticMaterials")
+        .or_else(|| props.get("Materials"))
+        .map(|p| {
+            p.as_array().iter().any(|m| match m {
+                Prop::Struct(_, s) => {
+                    s.get("MaterialInterface")
+                        .and_then(Prop::as_object)
+                        .unwrap_or(0)
+                        != 0
+                }
+                other => other.as_object().unwrap_or(0) != 0,
+            })
+        })
+        .unwrap_or(false)
+}
+
+fn skip_weighted_sampler(r: &mut BinaryReader) -> Result<()> {
+    let prob = r.read_i32()?;
+    r.skip(count(r, prob, 4)? * 4)?;
+    let alias = r.read_i32()?;
+    r.skip(count(r, alias, 4)? * 4)?;
+    r.skip(4) // TotalWeight
+}
+
+fn skip_legacy_lod_tail(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    strip: [u8; 2],
+    section_count: usize,
+) -> Result<()> {
+    // VER_UE4_SOUND_CONCURRENCY_PACKAGE (489) / CDSF_ReversedIndexBuffer (0x04)
+    if ctx.ue4 >= 489 && strip[1] & 4 == 0 {
+        read_indices(r, ctx)?; // ReversedIndexBuffer
+        read_indices(r, ctx)?; // DepthOnlyIndexBuffer
+        read_indices(r, ctx)?; // ReversedDepthOnlyIndexBuffer
+    } else {
+        read_indices(r, ctx)?; // DepthOnlyIndexBuffer
+    }
+    if strip[0] & 1 == 0 {
+        read_indices(r, ctx)?; // WireframeIndexBuffer
+    }
+    if strip[1] & 8 == 0 {
+        read_indices(r, ctx)?; // AdjacencyIndexBuffer
+    }
+    if ctx.at_least(4, 16) && !ctx.ver.is_ut4() {
+        for _ in 0..section_count {
+            skip_weighted_sampler(r)?;
+        }
+        skip_weighted_sampler(r)?;
+    }
+    Ok(())
+}
+
+fn read_post_lod_materials(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    lods: usize,
+    cooked: bool,
+) -> Result<Vec<i32>> {
+    // UE4.5+ optional per-LOD DistanceFieldVolumeData before Bounds.
+    if cooked && ctx.ue4 >= 382 {
+        let mut df_stripped = false;
+        if ctx.ue4 >= 413 {
+            let strip2 = r.read_bytes(2)?;
+            df_stripped = strip2[0] & 2 != 0;
+            if ctx.at_least(4, 21) {
+                df_stripped |= strip2[1] & 1 != 0;
+            }
+        }
+        if !df_stripped {
+            for _ in 0..lods {
+                if r.read_bool32()? {
+                    let elem = if ctx.at_least(4, 16) { 1 } else { 2 };
+                    let cnt = r.read_i32()?;
+                    r.skip(count(r, cnt, elem)? * elem)?;
+                    r.skip(12)?; // Size (FIntVector)
+                    r.skip(if ctx.lwc() { 49 } else { 25 })?; // LocalBoundingBox (FBox)
+                    if ctx.at_least(4, 16) {
+                        r.skip(8)?; // DistanceMinMax
+                    }
+                    r.skip(12)?; // bMeshWasClosed, bBuiltAsIfTwoSided, bMeshWasPlane
+                }
+            }
+        }
+    }
+    // Bounds (Origin 3 + BoxExtent 3 + SphereRadius 1): 28 bytes (56 with LWC).
+    r.skip(if ctx.lwc() { 56 } else { 28 })?;
+    // bLODsShareStaticLighting: present in UE4 except vanilla UE4.15.
+    if ctx.ver.is_ut4() || !(ctx.at_least(4, 15) && !ctx.at_least(4, 16)) {
+        r.skip(4)?;
+    }
+    // ScreenSize[MAX_STATIC_LODS_UE4 = 8]
+    for _ in 0..8 {
+        if ctx.at_least(4, 20) {
+            r.skip(4)?; // bFloatCooked
+        }
+        r.skip(4)?;
+    }
+    if cooked && ctx.at_least(4, 20) {
+        let has_occluder = r.read_bool32()?;
+        if has_occluder {
+            bulk_array(r)?;
+            bulk_array(r)?;
+        }
+    }
+    let has_speedtree = r.read_bool32()?;
+    if has_speedtree {
+        return Ok(Vec::new());
+    }
+    let n = r.read_i32()?;
+    let n = count(r, n, 12)?;
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        let mat_ref = r.read_i32()?;
+        r.skip(8)?; // MaterialSlotName
+        if !cooked {
+            r.skip(8)?; // ImportedMaterialSlotName
+        }
+        if ctx.at_least(4, 14) {
+            r.skip(24)?; // FMeshUVChannelInfo
+        }
+        out.push(mat_ref);
+    }
+    Ok(out)
 }
 
 /// One `IrMeshMaterial` per material slot, pointing at the slot's material
@@ -129,12 +312,13 @@ pub(crate) fn count(r: &BinaryReader, n: i32, min_elem: usize) -> Result<usize> 
     Ok(n as usize)
 }
 
-fn read_lod<'a>(
+fn read_lod_with_strip<'a>(
     r: &mut BinaryReader<'a>,
     ctx: &Ctx,
     files: &BulkFiles<'a>,
-) -> Result<(Vec<IrMeshSection>, Option<Buffers>)> {
-    let strip = r.read_bytes(2)?;
+) -> Result<(Vec<IrMeshSection>, Option<Buffers>, [u8; 2])> {
+    let strip_bytes = r.read_bytes(2)?;
+    let strip = [strip_bytes[0], strip_bytes[1]];
     let av_stripped = strip[0] & 2 != 0;
     let min_lod_stripped = strip[1] & 2 != 0;
     let n = r.read_i32()?;
@@ -171,16 +355,16 @@ fn read_lod<'a>(
 
     if !ctx.at_least(4, 23) {
         if av_stripped || min_lod_stripped {
-            return Ok((sections, None));
+            return Ok((sections, None, strip));
         }
-        return Ok((sections, Some(read_buffers(r, ctx)?)));
+        return Ok((sections, Some(read_buffers(r, ctx)?), strip));
     }
 
     let cooked_out = r.read_bool32()?;
     let inlined = r.read_bool32()?;
     if av_stripped || cooked_out {
         r.skip(12)?; // FStaticMeshBuffersSize
-        return Ok((sections, None));
+        return Ok((sections, None, strip));
     }
     if ctx.at_least(5, 5) {
         r.skip(4)?; // bHasRayTracingGeometry
@@ -188,7 +372,7 @@ fn read_lod<'a>(
     if inlined {
         let b = read_buffers_inlined(r, ctx)?;
         // The rest of an inlined LOD is not needed once it has geometry.
-        return Ok((sections, Some(b)));
+        return Ok((sections, Some(b), strip));
     }
     let payload = read_bulk(r, files)?;
     r.skip(8)?; // DepthOnlyNumTriangles + packed flags
@@ -207,7 +391,7 @@ fn read_lod<'a>(
         }
         None => None,
     };
-    Ok((sections, buffers))
+    Ok((sections, buffers, strip))
 }
 
 /// `SerializeBuffers` (UE4.23+): strip flags, then the four buffers.

@@ -241,6 +241,8 @@ pub fn mix(
                     .push(src.materials.get(src_slot).cloned().flatten());
                 out.textures
                     .push(src.textures.get(src_slot).cloned().flatten());
+                out.normal_textures
+                    .push(src.normal_textures.get(src_slot).cloned().flatten());
                 new
             });
             let start = section.first_index as usize;
@@ -400,9 +402,17 @@ pub fn load_source(id: &str, source: &SourceRef) -> Result<CharacterClosure> {
                 ch,
             ))
         }
-        other => Err(ParseError::Unsupported(format!(
-            "mixer cannot load {other} skeletal meshes yet ({path})"
-        ))),
+        EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
+            crate::convert::character::load_ue45_closure(
+                CharacterSource::Ue45Package {
+                    path,
+                    package_name,
+                    object_name,
+                },
+                &source.package,
+                source.asset.as_deref(),
+            )
+        }
     }
 }
 
@@ -541,5 +551,35 @@ mod tests {
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("\"left_arm\""));
         assert_eq!(serde_json::from_str::<MixRecipe>(&json).unwrap(), r);
+    }
+
+    #[test]
+    fn loads_ue4_skeletal_mesh_source() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-assets/ue4/cooked/CodeVein/SK_Inner_Female1.uasset");
+        if !path.exists() {
+            return;
+        }
+        struct VerGuard(Option<crate::package::ue_version::UeVersion>);
+        impl Drop for VerGuard {
+            fn drop(&mut self) {
+                crate::package::ue_version::set_default(self.0);
+            }
+        }
+        let _guard = VerGuard(crate::package::ue_version::default_version());
+        crate::package::ue_version::set_default(Some(crate::package::ue_version::ue(4, 18)));
+        let src = SourceRef {
+            package: path,
+            skins: Vec::new(),
+            asset: None,
+            bone_overrides: HashMap::new(),
+        };
+        let closure = load_source("cv", &src).unwrap();
+        assert!(matches!(
+            closure.source,
+            CharacterSource::Ue45Package { .. }
+        ));
+        assert!(!closure.character.mesh.vertices.is_empty());
+        assert!(!closure.character.skeleton.bones.is_empty());
     }
 }

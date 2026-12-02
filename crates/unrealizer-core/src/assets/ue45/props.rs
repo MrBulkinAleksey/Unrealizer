@@ -143,6 +143,15 @@ impl<'a> Ctx<'a> {
         self.ver >= ue(major, minor)
     }
 
+    pub fn custom_version(&self, a: u32, b: u32, c: u32, d: u32) -> Option<i32> {
+        self.pkg
+            .header
+            .custom_versions
+            .iter()
+            .find(|cv| cv.key.a == a && cv.key.b == b && cv.key.c == c && cv.key.d == d)
+            .map(|cv| cv.version)
+    }
+
     pub fn name(&self, r: &mut BinaryReader) -> Result<String> {
         let at = r.position();
         let index = r.read_i32()?;

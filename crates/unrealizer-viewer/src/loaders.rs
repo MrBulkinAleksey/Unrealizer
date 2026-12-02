@@ -25,23 +25,228 @@ use crate::scene::{
 
 /// File extensions the content browser lists.
 pub const BROWSABLE_EXTENSIONS: &[&str] = &[
-    "u", "ukx", "usx", "utx", "unr", "ut2", "un2", "upk", "udk", "ut3", "uasset", "umap", "gltf",
-    "glb", "3d",
+    // Unreal packages & archives
+    "u", "ukx", "usx", "utx", "uax", "umx", "unr", "ut2", "un2", "upk", "udk", "ut3", "xxx",
+    "uasset", "umap", "pak", "utoc", "uz", "uz2", "gem", // 3D
+    "gltf", "glb", "3d", // Images
+    "png", "tga", "jpg", "jpeg", "hdr", "exr", // Audio
+    "wav", "ogg", "mp3", "flac", "opus", // Scripts & configs
+    "uc", "uci", "ini", "int", "upl", "t3d", "json",
 ];
 
 /// Export classes the viewer can open from inside a package.
-const VIEWABLE_CLASSES: &[&str] = &["SkeletalMesh", "StaticMesh", "LodMesh", "Mesh"];
+const VIEWABLE_CLASSES: &[&str] = &[
+    "SkeletalMesh",
+    "StaticMesh",
+    "LodMesh",
+    "Mesh",
+    "Level",
+    "Texture",
+    "Texture2D",
+    "TextureCube",
+    "Cubemap",
+    "Material",
+    "MaterialInstanceConstant",
+    "Shader",
+    "FinalBlend",
+    "Combiner",
+    "Sound",
+    "SoundNodeWave",
+    "SoundWave",
+    "Music",
+    "Class",
+];
 
 /// Which game family a file most likely belongs to, from its extension alone.
 pub fn guess_family(path: &Path) -> &'static str {
     match extension(path).as_str() {
         "unr" | "3d" => "UT99",
         "ukx" | "usx" | "ut2" | "un2" => "UT2004 / UC2",
-        "upk" | "udk" | "ut3" => "UT3",
-        "uasset" | "umap" => "UE4 / UE5",
+        "upk" | "udk" | "ut3" | "xxx" => "UT3",
+        "uasset" | "umap" | "pak" | "utoc" => "UE4 / UE5",
+        "gem" => "Unreal II",
         "gltf" | "glb" => "Converted",
+        "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr" => "Image",
+        "wav" | "ogg" | "mp3" | "flac" | "opus" | "uax" | "umx" => "Audio",
+        "uc" | "uci" => "Script",
+        "ini" | "int" | "upl" | "t3d" | "json" => "Config",
         _ => "Unreal",
     }
+}
+
+/// True when `path` is a multi-export Unreal package (expandable in the tree).
+pub fn is_expandable_package(path: &Path) -> bool {
+    matches!(
+        extension(path).as_str(),
+        "u" | "ukx"
+            | "usx"
+            | "utx"
+            | "uax"
+            | "umx"
+            | "unr"
+            | "ut2"
+            | "un2"
+            | "upk"
+            | "udk"
+            | "ut3"
+            | "xxx"
+            | "uasset"
+            | "umap"
+            | "uz"
+            | "uz2"
+    )
+}
+
+/// A decoded texture ready for the 2D texture viewer.
+#[derive(Debug, Clone)]
+pub struct ViewTexture {
+    pub name: String,
+    pub source: String,
+    pub width: u32,
+    pub height: u32,
+    pub format: String,
+    pub mips: Vec<ViewImage>,
+}
+
+/// Decoded/extracted audio payload ready for waveform display & playback.
+#[derive(Debug, Clone)]
+pub struct ViewAudio {
+    pub name: String,
+    pub source: String,
+    pub format: String,
+    pub extension: String,
+    pub bytes: Vec<u8>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u16>,
+    pub duration_secs: Option<f32>,
+    pub waveform: Vec<f32>,
+}
+
+/// Text / config / script content for the lightweight viewer/editor tab.
+#[derive(Debug, Clone)]
+pub struct ViewText {
+    pub name: String,
+    pub source: String,
+    pub path: Option<PathBuf>,
+    pub text: String,
+    pub saved: String,
+    pub language: String,
+}
+
+/// Any double-clicked or opened asset in the viewer.
+#[derive(Debug, Clone)]
+pub enum LoadedAsset {
+    Mesh(ViewMesh),
+    Texture(ViewTexture),
+    Audio(ViewAudio),
+    Text(ViewText),
+    Script {
+        path: PathBuf,
+        class: Option<String>,
+    },
+}
+
+/// True when `path` is a UE4/UE5 `.pak` or IoStore `.utoc` archive.
+pub fn is_archive(path: &Path) -> bool {
+    unrealizer_core::archive::vfs::is_archive(path)
+}
+
+static AES_KEY: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Configure the AES-256 key used when browsing encrypted `.pak`/`.utoc` archives.
+pub fn set_aes_key(key: Option<String>) {
+    let clean = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+    *AES_KEY.lock().unwrap_or_else(|e| e.into_inner()) = clean;
+}
+
+/// Active AES-256 key string (GUI setting or `UNREALIZER_AES_KEY`).
+pub fn aes_key() -> Option<String> {
+    AES_KEY
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(|| {
+            std::env::var("UNREALIZER_AES_KEY")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+}
+
+fn parsed_aes_key() -> anyhow::Result<Option<unrealizer_core::archive::AesKey>> {
+    match aes_key() {
+        Some(raw) => Ok(Some(
+            unrealizer_core::archive::AesKey::parse(&raw).map_err(|e| anyhow!("{e}"))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Summary of `.uasset`/`.umap` entries inside a `.pak`/`.utoc` archive.
+#[derive(Debug, Clone)]
+pub struct ArchiveListing {
+    pub archive_count: usize,
+    pub ut4_detected: bool,
+    pub entries: Vec<String>,
+    pub entries_lower: Vec<String>,
+}
+
+static ARCHIVE_LOAD_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct UeVersionGuard {
+    prev: Option<unrealizer_core::package::ue_version::UeVersion>,
+    applied: unrealizer_core::package::ue_version::UeVersion,
+}
+
+impl Drop for UeVersionGuard {
+    fn drop(&mut self) {
+        if unrealizer_core::package::ue_version::default_version() == Some(self.applied) {
+            unrealizer_core::package::ue_version::set_default(self.prev);
+        }
+    }
+}
+
+/// List `.uasset` and `.umap` assets inside a `.pak` or `.utoc` container.
+pub fn list_archive(path: &Path) -> anyhow::Result<ArchiveListing> {
+    let key = parsed_aes_key()?;
+    let vfs = unrealizer_core::archive::GameFiles::open(&[path.to_path_buf()], key)
+        .map_err(|e| anyhow!("{e}"))?;
+    let mut entries: Vec<String> = vfs.packages().into_iter().map(str::to_string).collect();
+    entries.sort_by_key(|a| a.to_ascii_lowercase());
+    let entries_lower = entries.iter().map(|s| s.to_ascii_lowercase()).collect();
+    Ok(ArchiveListing {
+        archive_count: vfs.archive_count(),
+        ut4_detected: vfs.detect_ut4(),
+        entries,
+        entries_lower,
+    })
+}
+
+/// Load a `.uasset` or `.umap` from inside a `.pak`/`.utoc` archive, resolving
+/// referenced meshes, materials, and textures from sibling archives in the same container.
+pub fn load_from_archive(archive_path: &Path, entry_path: &str) -> anyhow::Result<ViewMesh> {
+    use unrealizer_core::package::ue_version;
+
+    let _serial = ARCHIVE_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key = parsed_aes_key()?;
+    let vfs = unrealizer_core::archive::GameFiles::open(&[archive_path.to_path_buf()], key)
+        .map_err(|e| anyhow!("{e}"))?;
+
+    let prev = ue_version::default_version();
+    let _guard = if vfs.detect_ut4() && prev.is_none() {
+        ue_version::set_default(Some(ue_version::UT4));
+        Some(UeVersionGuard {
+            prev,
+            applied: ue_version::UT4,
+        })
+    } else {
+        None
+    };
+    let lp = vfs
+        .load_package(entry_path)
+        .map_err(|e| anyhow!("failed to open {entry_path}: {e}"))?;
+    let source = format!("{} · {entry_path}", file_label(archive_path));
+    load_ue45_loaded(&lp, None, source, |rel| vfs.load_package(rel))
 }
 
 fn extension(path: &Path) -> String {
@@ -91,11 +296,558 @@ pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
     })
 }
 
-/// Load a file (optionally one named object inside a package) for display.
+/// Load any file or archive asset into the right viewer representation
+/// (3D mesh/map, 2D texture, audio clip, text/config, or UnrealScript editor).
+pub fn load_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<LoadedAsset> {
+    let ext = extension(path);
+    match ext.as_str() {
+        "uc" | "uci" | "int" | "upl" | "ini" => Ok(LoadedAsset::Script {
+            path: path.to_path_buf(),
+            class: None,
+        }),
+        "t3d" | "json" => {
+            let bytes = std::fs::read(path)
+                .with_context(|| format!("failed to read {}", path.display()))?;
+            let (text, writable_path) = match std::str::from_utf8(&bytes) {
+                Ok(s) => (s.to_owned(), Some(path.to_path_buf())),
+                Err(_) => (String::from_utf8_lossy(&bytes).into_owned(), None),
+            };
+            Ok(LoadedAsset::Text(ViewText {
+                name: file_label(path),
+                source: format!("{} · {}", guess_family(path), file_label(path)),
+                path: writable_path,
+                saved: text.clone(),
+                text,
+                language: ext.to_ascii_uppercase(),
+            }))
+        }
+        "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr" => load_image_asset(path, &ext),
+        "wav" | "ogg" | "mp3" | "flac" | "opus" => load_audio_file_asset(path, &ext),
+        "gltf" | "glb" => Ok(LoadedAsset::Mesh(load_gltf(path)?)),
+        "3d" => Ok(LoadedAsset::Mesh(load_vertex_mesh(path)?)),
+        "gem" => Ok(LoadedAsset::Mesh(load_golem(
+            path,
+            object.map(|o| o.name.as_str()),
+        )?)),
+        _ => load_package_asset(path, object),
+    }
+}
+
+/// Load a `.uasset` or `.umap` from inside a `.pak`/`.utoc` archive into the
+/// right viewer representation (mesh/map, texture, material, or sound).
+pub fn load_asset_from_archive(
+    archive_path: &Path,
+    entry_path: &str,
+) -> anyhow::Result<LoadedAsset> {
+    use unrealizer_core::package::ue_version;
+
+    let _serial = ARCHIVE_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let key = parsed_aes_key()?;
+    let vfs = unrealizer_core::archive::GameFiles::open(&[archive_path.to_path_buf()], key)
+        .map_err(|e| anyhow!("{e}"))?;
+
+    let prev = ue_version::default_version();
+    let _guard = if vfs.detect_ut4() && prev.is_none() {
+        ue_version::set_default(Some(ue_version::UT4));
+        Some(UeVersionGuard {
+            prev,
+            applied: ue_version::UT4,
+        })
+    } else {
+        None
+    };
+    let lp = vfs
+        .load_package(entry_path)
+        .map_err(|e| anyhow!("failed to open {entry_path}: {e}"))?;
+    let source = format!("{} · {entry_path}", file_label(archive_path));
+    load_ue45_asset_from_loaded(&lp, None, source, |rel| vfs.load_package(rel))
+}
+
+fn view_texture_from_ir(
+    tex: &unrealizer_core::ir::IrTexture,
+    source: String,
+    format: String,
+) -> anyhow::Result<ViewTexture> {
+    let mips: Vec<ViewImage> = tex
+        .mips
+        .iter()
+        .map(|m| ViewImage {
+            name: tex.name.clone(),
+            width: m.width,
+            height: m.height,
+            pixels: m.pixels.clone(),
+        })
+        .collect();
+    let first = mips
+        .first()
+        .ok_or_else(|| anyhow!("texture {} has no decoded image mips", tex.name))?;
+    Ok(ViewTexture {
+        name: tex.name.clone(),
+        source,
+        width: first.width,
+        height: first.height,
+        format,
+        mips,
+    })
+}
+
+fn parse_wav_info(bytes: &[u8]) -> (Option<u32>, Option<u16>, Option<f32>, Vec<f32>) {
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return (None, None, None, Vec::new());
+    }
+    let mut pos = 12usize;
+    let mut sample_rate = None;
+    let mut channels = None;
+    let mut bits_per_sample = 16u16;
+    let mut audio_format = 1u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let id = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size).min(bytes.len());
+        if id == b"fmt " && payload_end - payload_start >= 16 {
+            let p = &bytes[payload_start..payload_end];
+            audio_format = u16::from_le_bytes([p[0], p[1]]);
+            channels = Some(u16::from_le_bytes([p[2], p[3]]));
+            sample_rate = Some(u32::from_le_bytes([p[4], p[5], p[6], p[7]]));
+            bits_per_sample = u16::from_le_bytes([p[14], p[15]]);
+        } else if id == b"data" {
+            data_slice = Some(&bytes[payload_start..payload_end]);
+        }
+        let step = size + (size & 1);
+        pos = match payload_start.checked_add(step) {
+            Some(n) if n > pos => n,
+            _ => break,
+        };
+    }
+
+    let (Some(sr), Some(ch), Some(pcm)) = (sample_rate, channels, data_slice) else {
+        return (sample_rate, channels, None, Vec::new());
+    };
+    if sr == 0 || ch == 0 || audio_format != 1 || !matches!(bits_per_sample, 8 | 16) {
+        return (Some(sr), Some(ch), None, Vec::new());
+    }
+    let frame_bytes = (ch as usize) * (bits_per_sample as usize / 8);
+    if frame_bytes == 0 || pcm.len() < frame_bytes {
+        return (Some(sr), Some(ch), None, Vec::new());
+    }
+    let total_frames = pcm.len() / frame_bytes;
+    let duration = total_frames as f32 / sr as f32;
+
+    const BARS: usize = 160;
+    let mut waveform = Vec::with_capacity(BARS);
+    for bar in 0..BARS {
+        let f0 = bar * total_frames / BARS;
+        let f1 = ((bar + 1) * total_frames / BARS)
+            .max(f0 + 1)
+            .min(total_frames);
+        let stride = ((f1 - f0) / 64).max(1);
+        let mut peak = 0.0f32;
+        let mut f = f0;
+        while f < f1 {
+            let off = f * frame_bytes;
+            let amp = if bits_per_sample == 16 {
+                let s = i16::from_le_bytes([pcm[off], pcm[off + 1]]);
+                (s as f32 / 32768.0).abs()
+            } else {
+                ((pcm[off] as f32 - 128.0) / 128.0).abs()
+            };
+            if amp > peak {
+                peak = amp;
+            }
+            f += stride;
+        }
+        waveform.push(peak.clamp(0.0, 1.0));
+    }
+    (Some(sr), Some(ch), Some(duration), waveform)
+}
+
+fn view_audio_from_ir(sound: unrealizer_core::ir::sound::IrSound, source: String) -> ViewAudio {
+    let ext = sound.format.extension().to_string();
+    let format_label = format!("{:?}", sound.format).to_ascii_uppercase();
+    let (sample_rate, channels, duration_secs, waveform) = parse_wav_info(&sound.data);
+    ViewAudio {
+        name: sound.name,
+        source,
+        format: format_label,
+        extension: ext,
+        bytes: sound.data,
+        sample_rate,
+        channels,
+        duration_secs,
+        waveform,
+    }
+}
+
+fn load_image_asset(path: &Path, ext: &str) -> anyhow::Result<LoadedAsset> {
+    let dyn_img =
+        image::open(path).with_context(|| format!("failed to open image {}", path.display()))?;
+    let rgba = dyn_img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    let name = file_label(path);
+    Ok(LoadedAsset::Texture(ViewTexture {
+        name: name.clone(),
+        source: format!("Image · {name}"),
+        width,
+        height,
+        format: ext.to_ascii_uppercase(),
+        mips: vec![ViewImage {
+            name,
+            width,
+            height,
+            pixels: rgba.into_raw(),
+        }],
+    }))
+}
+
+fn load_audio_file_asset(path: &Path, ext: &str) -> anyhow::Result<LoadedAsset> {
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to read audio {}", path.display()))?;
+    let (sample_rate, channels, duration_secs, waveform) = parse_wav_info(&bytes);
+    let name = file_label(path);
+    Ok(LoadedAsset::Audio(ViewAudio {
+        name: name.clone(),
+        source: format!("Audio · {name}"),
+        format: ext.to_ascii_uppercase(),
+        extension: ext.to_string(),
+        bytes,
+        sample_rate,
+        channels,
+        duration_secs,
+        waveform,
+    }))
+}
+
+fn load_golem(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh> {
+    let raw = std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let search_dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
+    let closure = unrealizer_core::convert::character::load_golem_closure(
+        path,
+        &raw,
+        asset,
+        &[],
+        &[],
+        &search_dirs,
+    )
+    .map_err(|e| anyhow!("failed to decode {}: {e}", path.display()))?;
+    Ok(from_character(
+        &closure.character,
+        AssetKind::Character,
+        format!("Unreal II · {}", file_label(path)),
+        &closure.textures,
+    ))
+}
+
+fn load_ue45_material_asset<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    export_name: Option<&str>,
+    source: String,
+    mut load_pkg: F,
+) -> anyhow::Result<LoadedAsset>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    use unrealizer_core::assets::ue45;
+
+    let res = ue45::material::read_material(lp, export_name, &mut load_pkg)
+        .map_err(|e| anyhow!("failed to read material in {source}: {e}"))?;
+    if let Some(pkg_path) = &res.diffuse_package {
+        if let Ok(tp) = load_pkg(pkg_path) {
+            if let Some(exp) = tp.package.exports.iter().find(|e| {
+                let c = export_class_name(&tp.package, e);
+                c.eq_ignore_ascii_case("Texture2D")
+                    && res
+                        .material
+                        .base_color_map
+                        .as_deref()
+                        .is_none_or(|o| e.object_name.eq_ignore_ascii_case(o))
+            }) {
+                if let Ok(tex) =
+                    ue45::texture::read_texture(&tp.package, exp, &tp.data, tp.bulk.as_deref())
+                {
+                    return Ok(LoadedAsset::Texture(view_texture_from_ir(
+                        &tex,
+                        format!("{source} › {}", res.material.name),
+                        "UE4 Texture2D".into(),
+                    )?));
+                }
+            }
+        }
+    }
+    let m = &res.material;
+    let summary = format!(
+        "Material: {}\nSource: {}\nBlendMode: {:?}\nTwoSided: {}\nBaseColorTint: [{:.3}, {:.3}, {:.3}, {:.3}]\nRoughness: {:.3}\nMetallic: {:.3}\nBaseColorMap: {}\nNormalMap: {}\nEmissiveMap: {}\nOpacityMap: {}\nDiffusePackage: {}\nNormalPackage: {}\n",
+        m.name,
+        m.source_name,
+        m.blend_mode,
+        m.two_sided,
+        m.base_color_tint[0],
+        m.base_color_tint[1],
+        m.base_color_tint[2],
+        m.base_color_tint[3],
+        m.roughness,
+        m.metallic,
+        m.base_color_map.as_deref().unwrap_or("(none)"),
+        m.normal_map.as_deref().unwrap_or("(none)"),
+        m.emissive_map.as_deref().unwrap_or("(none)"),
+        m.opacity_map.as_deref().unwrap_or("(none)"),
+        res.diffuse_package.as_deref().unwrap_or("(none)"),
+        res.normal_package.as_deref().unwrap_or("(none)"),
+    );
+    Ok(LoadedAsset::Text(ViewText {
+        name: m.name.clone(),
+        source,
+        path: None,
+        saved: summary.clone(),
+        text: summary,
+        language: "Material".into(),
+    }))
+}
+
+fn load_ue45_asset_from_loaded<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    source: String,
+    load_pkg: F,
+) -> anyhow::Result<LoadedAsset>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    use unrealizer_core::assets::ue45;
+
+    let find_by_class = |want_classes: &[&str]| {
+        lp.package.exports.iter().find(|e| {
+            let class = export_class_name(&lp.package, e);
+            want_classes.iter().any(|w| class.eq_ignore_ascii_case(w))
+                && object.is_none_or(|o| e.object_name.eq_ignore_ascii_case(&o.name))
+        })
+    };
+
+    if let Some(obj) = object {
+        if obj.class.eq_ignore_ascii_case("Class") {
+            return Err(anyhow!(
+                "cooked UE4/UE5 packages do not contain UnrealScript source"
+            ));
+        }
+        if matches!(
+            obj.class.to_ascii_lowercase().as_str(),
+            "texture" | "texture2d" | "texturecube" | "cubemap"
+        ) {
+            let exp = find_by_class(&["Texture2D", "TextureCube", "Cubemap", "Texture"])
+                .with_context(|| format!("texture {} not found in {source}", obj.name))?;
+            let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+            return Ok(LoadedAsset::Texture(view_texture_from_ir(
+                &tex,
+                source,
+                "UE4 Texture2D".into(),
+            )?));
+        }
+        if matches!(
+            obj.class.to_ascii_lowercase().as_str(),
+            "material" | "materialinstanceconstant"
+        ) {
+            return load_ue45_material_asset(lp, Some(&obj.name), source, load_pkg);
+        }
+        if obj.class.eq_ignore_ascii_case("SoundWave") {
+            let exp = find_by_class(&["SoundWave"])
+                .with_context(|| format!("SoundWave {} not found in {source}", obj.name))?;
+            let snd = ue45::sound::read_sound_wave(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+            return Ok(LoadedAsset::Audio(view_audio_from_ir(snd, source)));
+        }
+        return Ok(LoadedAsset::Mesh(load_ue45_loaded(
+            lp,
+            Some(obj),
+            source,
+            load_pkg,
+        )?));
+    }
+
+    let has_mesh_or_map = lp.package.exports.iter().any(|e| {
+        let c = export_class_name(&lp.package, e);
+        c.eq_ignore_ascii_case("Level")
+            || c.eq_ignore_ascii_case("SkeletalMesh")
+            || c.eq_ignore_ascii_case("StaticMesh")
+    });
+    if has_mesh_or_map {
+        return Ok(LoadedAsset::Mesh(load_ue45_loaded(
+            lp, None, source, load_pkg,
+        )?));
+    }
+    if let Some(exp) = find_by_class(&["Texture2D", "TextureCube", "Cubemap", "Texture"]) {
+        let tex = ue45::texture::read_texture(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+        return Ok(LoadedAsset::Texture(view_texture_from_ir(
+            &tex,
+            source,
+            "UE4 Texture2D".into(),
+        )?));
+    }
+    if let Some(exp) = find_by_class(&["Material", "MaterialInstanceConstant"]) {
+        return load_ue45_material_asset(lp, Some(&exp.object_name), source, load_pkg);
+    }
+    if let Some(exp) = find_by_class(&["SoundWave"]) {
+        let snd = ue45::sound::read_sound_wave(&lp.package, exp, &lp.data, lp.bulk.as_deref())?;
+        return Ok(LoadedAsset::Audio(view_audio_from_ir(snd, source)));
+    }
+    bail!(
+        "{source} has {} exports, none of them a supported mesh, map, texture, material, or sound",
+        lp.package.exports.len()
+    )
+}
+
+fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<LoadedAsset> {
+    let (pkg, data) =
+        Package::open(path).with_context(|| format!("failed to open {}", path.display()))?;
+    let generation = pkg.header.generation;
+    let source = format!("{generation} · {}", file_label(path));
+    if matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5) {
+        let _serial = ARCHIVE_LOAD_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lp = unrealizer_core::archive::LoadedPackage::open(path)
+            .with_context(|| format!("failed to open {}", path.display()))?;
+        let content_root = path.ancestors().find(|a| {
+            a.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.eq_ignore_ascii_case("content"))
+        });
+        return load_ue45_asset_from_loaded(&lp, object, source, |rel| {
+            unrealizer_core::convert::character::open_relative_content_package(content_root, rel)
+        });
+    }
+
+    if let Some(obj) = object {
+        let lower = obj.class.to_ascii_lowercase();
+        match lower.as_str() {
+            "class" => {
+                return Ok(LoadedAsset::Script {
+                    path: path.to_path_buf(),
+                    class: Some(obj.name.clone()),
+                });
+            }
+            "texture" | "texture2d" | "texturecube" | "cubemap" => {
+                let idx = pkg
+                    .exports
+                    .iter()
+                    .position(|e| {
+                        e.object_name.eq_ignore_ascii_case(&obj.name)
+                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
+                    })
+                    .with_context(|| format!("texture {} not found in {source}", obj.name))?;
+                let tex = unrealizer_core::assets::read_texture(&data, &pkg, idx)?;
+                return Ok(LoadedAsset::Texture(view_texture_from_ir(
+                    &tex,
+                    format!("{source} › {}", obj.name),
+                    format!("{generation} {}", obj.class),
+                )?));
+            }
+            "sound" | "soundnodewave" | "soundwave" | "music" => {
+                let idx = pkg
+                    .exports
+                    .iter()
+                    .position(|e| {
+                        e.object_name.eq_ignore_ascii_case(&obj.name)
+                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
+                    })
+                    .with_context(|| format!("sound {} not found in {source}", obj.name))?;
+                let snd =
+                    unrealizer_core::assets::sound::read_sound_export(&pkg, idx, &data, None)?;
+                return Ok(LoadedAsset::Audio(view_audio_from_ir(
+                    snd,
+                    format!("{source} › {}", obj.name),
+                )));
+            }
+            "material" | "shader" | "finalblend" | "combiner" => {
+                if let Ok(tex) = pkg.texture_by_name(&obj.name, &data) {
+                    return Ok(LoadedAsset::Texture(view_texture_from_ir(
+                        &tex,
+                        format!("{source} › {}", obj.name),
+                        format!("{generation} {}", obj.class),
+                    )?));
+                }
+                let summary = format!(
+                    "Material: {}\nClass: {}\nPackage: {}\n",
+                    obj.name,
+                    obj.class,
+                    path.display()
+                );
+                return Ok(LoadedAsset::Text(ViewText {
+                    name: obj.name.clone(),
+                    source,
+                    path: None,
+                    saved: summary.clone(),
+                    text: summary,
+                    language: obj.class.clone(),
+                }));
+            }
+            _ => return Ok(LoadedAsset::Mesh(load_package(path, Some(obj))?)),
+        }
+    }
+
+    // Default double-click on a UE1–UE3 package: pick the richest viewer automatically.
+    let has_mesh_or_map = pkg.exports.iter().any(|e| {
+        let c = export_class_name(&pkg, e).to_ascii_lowercase();
+        matches!(
+            c.as_str(),
+            "level" | "skeletalmesh" | "staticmesh" | "lodmesh" | "mesh"
+        )
+    });
+    if has_mesh_or_map {
+        return Ok(LoadedAsset::Mesh(load_package(path, None)?));
+    }
+    if let Some((idx, class, name)) = pkg.exports.iter().enumerate().find_map(|(i, e)| {
+        let c = export_class_name(&pkg, e);
+        matches!(
+            c.to_ascii_lowercase().as_str(),
+            "texture" | "texture2d" | "texturecube" | "cubemap"
+        )
+        .then(|| (i, c, e.object_name.clone()))
+    }) {
+        let tex = unrealizer_core::assets::read_texture(&data, &pkg, idx)?;
+        return Ok(LoadedAsset::Texture(view_texture_from_ir(
+            &tex,
+            format!("{source} › {name}"),
+            format!("{generation} {class}"),
+        )?));
+    }
+    if let Some(idx) = pkg
+        .exports
+        .iter()
+        .position(|e| unrealizer_core::assets::sound::is_sound_export(&pkg, e))
+    {
+        let name = pkg.exports[idx].object_name.clone();
+        let snd = unrealizer_core::assets::sound::read_sound_export(&pkg, idx, &data, None)?;
+        return Ok(LoadedAsset::Audio(view_audio_from_ir(
+            snd,
+            format!("{source} › {name}"),
+        )));
+    }
+    if pkg
+        .exports
+        .iter()
+        .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Class"))
+    {
+        return Ok(LoadedAsset::Script {
+            path: path.to_path_buf(),
+            class: None,
+        });
+    }
+    bail!(
+        "{source} has {} exports, none of them a viewable mesh, texture, sound, or script class",
+        pkg.exports.len()
+    )
+}
+
+/// Load a file (optionally one named object inside a package) for 3D mesh display.
 pub fn load(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<ViewMesh> {
     match extension(path).as_str() {
         "gltf" | "glb" => load_gltf(path),
         "3d" => load_vertex_mesh(path),
+        "gem" => load_golem(path, object.map(|o| o.name.as_str())),
         _ => load_package(path, object),
     }
 }
@@ -155,19 +907,37 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
 
     match generation {
         EngineGeneration::Ue1 => {
-            let character = ue1::read_character(&pkg, &data)
-                .with_context(|| format!("no readable mesh in {}", path.display()))?;
+            use unrealizer_core::convert::character::{
+                load_ue1_skeletal_closure, load_ue1_vertex_closure,
+            };
+
+            let skins: Vec<(Package, Vec<u8>)> = imported_texture_packages(path, &pkg)
+                .iter()
+                .filter_map(|p| Package::open(p).ok())
+                .collect();
+            let mut skin_refs: Vec<(&Package, &[u8])> = vec![(&pkg, data.as_slice())];
+            skin_refs.extend(skins.iter().map(|(p, d)| (p, d.as_slice())));
+            let src = CharacterSource::Ue1Package {
+                path: path.display().to_string(),
+                package_name: file_label(path),
+                object_name: object.map(|o| o.name.clone()),
+            };
+            let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
+            let obj_name = object.map(|o| o.name.as_str());
+            let closure = if ue1::has_skeletal_mesh(&pkg, obj_name) {
+                load_ue1_skeletal_closure(src, &pkg, &data, obj_name, &skin_refs, &dirs)
+            } else {
+                load_ue1_vertex_closure(src, &pkg, &data, obj_name, &skin_refs, &dirs)
+            }
+            .with_context(|| format!("no readable mesh in {}", path.display()))?;
             Ok(from_character(
-                &character,
+                &closure.character,
                 AssetKind::Character,
                 source,
-                &[],
+                &closure.textures,
             ))
         }
-        EngineGeneration::Ue2 if wants_static => {
-            let mesh = ue2::read_static_mesh(&pkg, &data)?;
-            Ok(ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &[]))
-        }
+        EngineGeneration::Ue2 if wants_static => load_ue2_static(path, &pkg, &data, object, source),
         EngineGeneration::Ue2 => {
             // Characters first, with skins resolved from the package itself and
             // from imported texture packages found next to it (the CLI's
@@ -197,9 +967,9 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                     &c.textures,
                 )),
                 Err(char_err) => {
-                    let mesh = ue2::read_static_mesh(&pkg, &data)
-                        .map_err(|_| anyhow!("no readable skeletal or static mesh: {char_err}"))?;
-                    Ok(ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &[]))
+                    load_ue2_static(path, &pkg, &data, object, source).map_err(|sm_err| {
+                        anyhow!("no readable skeletal or static mesh: {char_err}; {sm_err}")
+                    })
                 }
             }
         }
@@ -212,23 +982,7 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                         .iter()
                         .any(|export| export_class_name(&pkg, export) == "SkeletalMesh"))
             {
-                let name = mesh_name
-                    .or_else(|| {
-                        pkg.exports
-                            .iter()
-                            .find(|export| export_class_name(&pkg, export) == "StaticMesh")
-                            .map(|export| export.object_name.as_str())
-                    })
-                    .with_context(|| format!("no readable mesh in {}", path.display()))?;
-                let mut search = PackageSearch::new(default_search_dirs(path, &[]));
-                let closure = load_ue3_static_mesh(&pkg, &data, name, &mut search)?;
-                return Ok(ViewMesh::from_ir(
-                    &closure.mesh,
-                    AssetKind::StaticMesh,
-                    source,
-                    &closure.textures,
-                )
-                .with_normal_maps(&closure.normal_textures));
+                return load_ue3_static(path, &pkg, &data, object, source);
             }
             let closure = load_ue3_closure(
                 CharacterSource::Ue3Package {
@@ -239,12 +993,341 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 &pkg,
                 &data,
                 mesh_name,
-            )
-            .with_context(|| format!("no readable skeletal mesh in {}", path.display()))?;
-            Ok(view_closure(&closure, source))
+            );
+            match closure {
+                Ok(closure) => Ok(view_closure(&closure, source)),
+                Err(char_err) if object.is_none() => {
+                    load_ue3_static(path, &pkg, &data, object, source).map_err(|sm_err| {
+                        anyhow!(
+                            "no readable mesh in {}: {char_err}; {sm_err}",
+                            path.display()
+                        )
+                    })
+                }
+                Err(error) => Err(error)
+                    .with_context(|| format!("no readable skeletal mesh in {}", path.display())),
+            }
         }
         EngineGeneration::Ue4 | EngineGeneration::Ue5 => load_ue45(path, object, source),
     }
+}
+
+fn load_ue2_static(
+    path: &Path,
+    pkg: &Package,
+    data: &[u8],
+    object: Option<&PackageEntry>,
+    source: String,
+) -> anyhow::Result<ViewMesh> {
+    use unrealizer_core::assets::common::find_static_mesh_export;
+
+    let sm_export = find_static_mesh_export(pkg, object.map(|o| o.name.as_str()))
+        .ok_or_else(|| anyhow!("no StaticMesh export in {}", path.display()))?;
+    let mesh = ue2::read_static_mesh_export(pkg, sm_export, data)?;
+    Ok(ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &[]))
+}
+
+fn load_ue3_static(
+    path: &Path,
+    pkg: &Package,
+    data: &[u8],
+    object: Option<&PackageEntry>,
+    source: String,
+) -> anyhow::Result<ViewMesh> {
+    use unrealizer_core::assets::common::find_static_mesh_export;
+
+    let sm_export = find_static_mesh_export(pkg, object.map(|o| o.name.as_str()))
+        .ok_or_else(|| anyhow!("no StaticMesh export in {}", path.display()))?;
+    let sm_name = sm_export.object_name.clone();
+    let mut search = PackageSearch::new(default_search_dirs(path, &[]));
+    let closure = load_ue3_static_mesh(pkg, data, &sm_name, &mut search)
+        .with_context(|| format!("failed to read StaticMesh {sm_name} in {}", path.display()))?;
+    Ok(ViewMesh::from_ir(
+        &closure.mesh,
+        AssetKind::StaticMesh,
+        source,
+        &closure.textures,
+    )
+    .with_normal_maps(&closure.normal_textures))
+}
+
+/// A cooked UE4/UE5 map, static mesh, or skeletal mesh from an already-loaded
+/// package, resolving materials and referenced assets through `load_pkg`.
+pub fn load_ue45_loaded<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    source: String,
+    mut load_pkg: F,
+) -> anyhow::Result<ViewMesh>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    use unrealizer_core::assets::ue45;
+
+    let is_map = object.is_none()
+        && lp
+            .package
+            .exports
+            .iter()
+            .any(|e| export_class_name(&lp.package, e).eq_ignore_ascii_case("Level"));
+    if is_map {
+        return load_ue45_map(lp, source, &mut load_pkg);
+    }
+
+    let export = lp
+        .package
+        .exports
+        .iter()
+        .find(|e| {
+            let class = export_class_name(&lp.package, e);
+            let is_mesh = class.eq_ignore_ascii_case("StaticMesh")
+                || class.eq_ignore_ascii_case("SkeletalMesh");
+            is_mesh
+                && object.is_none_or(|o| {
+                    e.object_name.eq_ignore_ascii_case(&o.name)
+                        && (o.class.is_empty() || class.eq_ignore_ascii_case(&o.class))
+                })
+        })
+        .with_context(|| format!("no static or skeletal mesh in {source}"))?;
+
+    let is_skeletal = export_class_name(&lp.package, export).eq_ignore_ascii_case("SkeletalMesh");
+    let mesh = if is_skeletal {
+        ue45::skeletal_mesh::read_skeletal_mesh(&lp.package, export, &lp.data, lp.bulk.as_deref())?
+    } else {
+        ue45::static_mesh::read_static_mesh(&lp.package, export, &lp.data, lp.bulk.as_deref())?
+    };
+
+    let mut mat_cache = ue45::material::MaterialCache::default();
+    let res =
+        ue45::material::resolve_mesh_materials_cached(lp, &mesh, &mut mat_cache, &mut load_pkg);
+
+    let mut view = if is_skeletal {
+        let mut character = IrCharacter::new(mesh.name.clone());
+        character.skeleton = mesh.skeleton.clone();
+        character.mesh = mesh;
+        from_character(
+            &character,
+            AssetKind::Character,
+            source,
+            &res.diffuse_textures,
+        )
+    } else {
+        ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &res.diffuse_textures)
+    };
+    apply_ue45_materials(&mut view, &res.materials);
+    Ok(view)
+}
+
+fn apply_ue45_materials(
+    view: &mut ViewMesh,
+    materials: &[unrealizer_core::ir::material::IrMaterial],
+) {
+    use unrealizer_core::ir::material::BlendMode;
+    for (slot, ir_mat) in materials.iter().enumerate() {
+        if let Some(vm) = view.materials.get_mut(slot) {
+            if !ir_mat.name.is_empty() {
+                vm.name = ir_mat.name.clone();
+            }
+            vm.base_color = ir_mat.base_color_tint;
+            vm.masked = matches!(ir_mat.blend_mode, BlendMode::Masked);
+        }
+    }
+}
+
+fn load_ue45_map<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    source: String,
+    load_pkg: &mut F,
+) -> anyhow::Result<ViewMesh>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    use unrealizer_core::assets::ue45;
+    use unrealizer_core::ir::material::IrMaterial;
+    use unrealizer_core::ir::math::rotator_axes;
+    use unrealizer_core::ir::{IrSkeletalMesh, IrTexture};
+
+    let level = ue45::level::read_level(&lp.package, &lp.data)
+        .with_context(|| format!("failed to read level {source}"))?;
+    let map_name = Path::new(&lp.path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "Map".into());
+    let mut merged = IrSkeletalMesh::new(map_name);
+    let mut merged_materials: Vec<IrMaterial> = Vec::new();
+    let mut merged_textures: Vec<Option<IrTexture>> = Vec::new();
+    let mut mat_cache = ue45::material::MaterialCache::default();
+
+    for tile in &level.landscapes {
+        let hm = if let Some(exp_idx) = tile.heightmap_export {
+            lp.package.exports.get(exp_idx).and_then(|e| {
+                ue45::texture::read_texture(&lp.package, e, &lp.data, lp.bulk.as_deref()).ok()
+            })
+        } else if let Some((ref pkg_path, ref obj_name)) = tile.heightmap_package {
+            load_pkg(pkg_path).ok().and_then(|hp| {
+                let exp = hp.package.exports.iter().find(|e| {
+                    export_class_name(&hp.package, e).eq_ignore_ascii_case("Texture2D")
+                        && e.object_name.eq_ignore_ascii_case(obj_name)
+                })?;
+                ue45::texture::read_texture(&hp.package, exp, &hp.data, hp.bulk.as_deref()).ok()
+            })
+        } else {
+            None
+        };
+        if let Some(tex) = hm {
+            if let Some(mut lmesh) = ue45::level::build_landscape_mesh(tile, &tex) {
+                let base = merged_textures.len();
+                merged_materials.push(IrMaterial::new(tile.name.clone()));
+                merged_textures.push(None);
+                for s in &mut lmesh.sections {
+                    s.material_index = base as i32;
+                }
+                append_mesh(&mut merged, &lmesh, Mat4::IDENTITY);
+            }
+        }
+    }
+
+    const MAX_VIEWER_MAP_VERTS: usize = 4_000_000;
+    #[derive(Hash, PartialEq, Eq)]
+    struct MapSlotKey {
+        name: String,
+        base_map: Option<String>,
+        tint: [u32; 4],
+        blend: u8,
+    }
+    let mut slot_dedup: HashMap<MapSlotKey, usize> = HashMap::new();
+    let mut mesh_cache: HashMap<(String, String), Option<IrSkeletalMesh>> = HashMap::new();
+    for p in &level.placements {
+        if p.actor.hidden {
+            continue;
+        }
+        let key = (
+            p.mesh_package.to_ascii_lowercase(),
+            p.mesh_name.to_ascii_lowercase(),
+        );
+        if !mesh_cache.contains_key(&key) {
+            let decoded = load_pkg(&p.mesh_package).ok().and_then(|mlp| {
+                let export = mlp
+                    .package
+                    .exports
+                    .iter()
+                    .find(|e| {
+                        let class = export_class_name(&mlp.package, e);
+                        let is_mesh = class.eq_ignore_ascii_case("StaticMesh")
+                            || class.eq_ignore_ascii_case("SkeletalMesh");
+                        is_mesh
+                            && (p.mesh_name.is_empty()
+                                || e.object_name.eq_ignore_ascii_case(&p.mesh_name))
+                    })
+                    .or_else(|| {
+                        if p.mesh_name.is_empty() {
+                            mlp.package.exports.iter().find(|e| {
+                                let class = export_class_name(&mlp.package, e);
+                                class.eq_ignore_ascii_case("StaticMesh")
+                                    || class.eq_ignore_ascii_case("SkeletalMesh")
+                            })
+                        } else {
+                            None
+                        }
+                    })?;
+                let mut m = if export_class_name(&mlp.package, export)
+                    .eq_ignore_ascii_case("SkeletalMesh")
+                {
+                    ue45::skeletal_mesh::read_skeletal_mesh(
+                        &mlp.package,
+                        export,
+                        &mlp.data,
+                        mlp.bulk.as_deref(),
+                    )
+                    .ok()?
+                } else {
+                    ue45::static_mesh::read_static_mesh(
+                        &mlp.package,
+                        export,
+                        &mlp.data,
+                        mlp.bulk.as_deref(),
+                    )
+                    .ok()?
+                };
+                let mut res = ue45::material::resolve_mesh_materials_cached(
+                    &mlp,
+                    &m,
+                    &mut mat_cache,
+                    load_pkg,
+                );
+                let needed = m
+                    .sections
+                    .iter()
+                    .filter_map(|s| usize::try_from(s.material_index).ok())
+                    .max()
+                    .map_or(0, |idx| idx + 1)
+                    .max(res.materials.len())
+                    .max(1);
+                while res.materials.len() < needed {
+                    res.materials
+                        .push(IrMaterial::new(format!("Slot{}", res.materials.len())));
+                    res.diffuse_textures.push(None);
+                }
+                let mut slot_remap = Vec::with_capacity(res.materials.len());
+                for (mat, dtex) in res.materials.into_iter().zip(res.diffuse_textures) {
+                    let skey = MapSlotKey {
+                        name: mat.name.clone(),
+                        base_map: mat.base_color_map.clone(),
+                        tint: mat.base_color_tint.map(f32::to_bits),
+                        blend: mat.blend_mode as u8,
+                    };
+                    let global_idx = *slot_dedup.entry(skey).or_insert_with(|| {
+                        let idx = merged_textures.len();
+                        merged_materials.push(mat);
+                        merged_textures.push(dtex);
+                        idx
+                    });
+                    slot_remap.push(global_idx);
+                }
+                for s in &mut m.sections {
+                    let local = usize::try_from(s.material_index).unwrap_or(0);
+                    let mapped = slot_remap.get(local).copied().unwrap_or(local);
+                    s.material_index = mapped as i32;
+                }
+                m.materials.clear();
+                Some(m)
+            });
+            mesh_cache.insert(key.clone(), decoded);
+        }
+        if let Some(Some(mesh)) = mesh_cache.get(&key) {
+            if merged.vertices.len().saturating_add(mesh.vertices.len()) > MAX_VIEWER_MAP_VERTS {
+                tracing::warn!(
+                    "viewer map {source} hit vertex cap ({MAX_VIEWER_MAP_VERTS}); stopping remaining placements"
+                );
+                break;
+            }
+            let [x, y, z] = rotator_axes(
+                p.actor.rotation[0],
+                p.actor.rotation[1],
+                p.actor.rotation[2],
+            );
+            let scale = Vec3::from(p.actor.draw_scale3d) * p.actor.draw_scale;
+            let xf = Mat4::from_translation(Vec3::from(p.actor.location))
+                * Mat4::from_cols(
+                    Vec3::from(x).extend(0.0),
+                    Vec3::from(y).extend(0.0),
+                    Vec3::from(z).extend(0.0),
+                    glam::Vec4::W,
+                )
+                * Mat4::from_scale(scale);
+            append_mesh(&mut merged, mesh, xf);
+        }
+    }
+    for v in &mut merged.vertices {
+        v.influences.clear();
+    }
+    if merged.vertices.is_empty() {
+        bail!("no placed meshes decoded from {source}");
+    }
+    merged.materials.clear();
+    let mut view = ViewMesh::from_ir(&merged, AssetKind::Map, source, &merged_textures);
+    apply_ue45_materials(&mut view, &merged_materials);
+    Ok(view)
 }
 
 /// A cooked UE4/UE5 static or skeletal mesh (the named export, else the
@@ -255,40 +1338,16 @@ fn load_ue45(
     object: Option<&PackageEntry>,
     source: String,
 ) -> anyhow::Result<ViewMesh> {
-    use unrealizer_core::assets::ue45;
-    let p = unrealizer_core::archive::LoadedPackage::open(path)
+    let lp = unrealizer_core::archive::LoadedPackage::open(path)
         .with_context(|| format!("failed to open {}", path.display()))?;
-    let export = p
-        .package
-        .exports
-        .iter()
-        .find(|e| {
-            let class = export_class_name(&p.package, e);
-            let mesh = class == "StaticMesh" || class == "SkeletalMesh";
-            mesh && object.is_none_or(|o| o.name == e.object_name)
-        })
-        .with_context(|| format!("no static or skeletal mesh in {}", path.display()))?;
-    if export_class_name(&p.package, export) == "SkeletalMesh" {
-        let mesh = ue45::skeletal_mesh::read_skeletal_mesh(
-            &p.package,
-            export,
-            &p.data,
-            p.bulk.as_deref(),
-        )?;
-        let mut character = IrCharacter::new(mesh.name.clone());
-        character.skeleton = mesh.skeleton.clone();
-        character.mesh = mesh;
-        Ok(from_character(
-            &character,
-            AssetKind::Character,
-            source,
-            &[],
-        ))
-    } else {
-        let mesh =
-            ue45::static_mesh::read_static_mesh(&p.package, export, &p.data, p.bulk.as_deref())?;
-        Ok(ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &[]))
-    }
+    let content_root = path.ancestors().find(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("content"))
+    });
+    load_ue45_loaded(&lp, object, source, |rel| {
+        unrealizer_core::convert::character::open_relative_content_package(content_root, rel)
+    })
 }
 
 /// `.utx` files for the packages `pkg` imports, looked up in the package's
@@ -693,6 +1752,24 @@ mod tests {
         assert_eq!(guess_family(Path::new("DM-Deck16.unr")), "UT99");
         assert_eq!(guess_family(Path::new("HumanFemaleA.ukx")), "UT2004 / UC2");
         assert_eq!(guess_family(Path::new("Foo.UPK")), "UT3");
+        assert_eq!(guess_family(Path::new("Game.pak")), "UE4 / UE5");
+        assert_eq!(
+            guess_family(Path::new("pakchunk0-Windows.utoc")),
+            "UE4 / UE5"
+        );
+        assert!(is_archive(Path::new("Game.PAK")));
+        assert!(is_archive(Path::new("Game.utoc")));
+        assert!(!is_archive(Path::new("Mesh.uasset")));
+    }
+
+    #[test]
+    fn list_archive_rejects_invalid_pak() {
+        let tmp =
+            std::env::temp_dir().join(format!("unrealizer-bad-pak-{}.pak", std::process::id()));
+        std::fs::write(&tmp, b"not a pak archive").unwrap();
+        let err = list_archive(&tmp).unwrap_err();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(!err.to_string().is_empty());
     }
 
     #[test]
@@ -769,5 +1846,48 @@ mod tests {
         let (lo_a, hi_a) = direct.bounds().unwrap();
         let (lo_b, hi_b) = back.bounds().unwrap();
         assert!((lo_a - lo_b).length() < 0.1 && (hi_a - hi_b).length() < 0.1);
+    }
+
+    #[test]
+    fn load_asset_routes_loose_files_to_matching_viewers() {
+        let dir = std::env::temp_dir().join(format!("unrealizer-assets-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let uc = dir.join("Sample.uc");
+        std::fs::write(&uc, b"class Sample extends Actor;").unwrap();
+        assert!(matches!(
+            load_asset(&uc, None).unwrap(),
+            LoadedAsset::Script { .. }
+        ));
+
+        let json = dir.join("recipe.json");
+        std::fs::write(&json, b"{\"name\":\"ok\"}").unwrap();
+        match load_asset(&json, None).unwrap() {
+            LoadedAsset::Text(t) => {
+                assert!(t.text.contains("\"ok\""));
+                assert_eq!(t.path.as_deref(), Some(json.as_path()));
+            }
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        let t3d = dir.join("legacy.t3d");
+        std::fs::write(&t3d, b"Begin Actor Name=Test\xFF\nEnd Actor\n").unwrap();
+        match load_asset(&t3d, None).unwrap() {
+            LoadedAsset::Text(t) => assert!(t.path.is_none()),
+            other => panic!("expected Text, got {other:?}"),
+        }
+
+        let png = dir.join("tex.png");
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]));
+        img.save(&png).unwrap();
+        match load_asset(&png, None).unwrap() {
+            LoadedAsset::Texture(t) => {
+                assert_eq!((t.width, t.height), (4, 4));
+                assert_eq!(t.mips.len(), 1);
+            }
+            other => panic!("expected Texture, got {other:?}"),
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

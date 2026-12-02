@@ -103,6 +103,14 @@ pub struct GolemMaterialSlot {
     pub two_sided: bool,
 }
 
+/// Static mesh attached to a skeleton bone node by a `GemBlueprint`
+/// (`AttachStaticMesh[i]` + `AttachStaticMeshNode[i]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GolemStaticMeshAttachment {
+    pub static_mesh_path: String,
+    pub node_name: String,
+}
+
 /// Character IR plus Golem material/import metadata for closure resolution.
 #[derive(Debug, Clone)]
 pub struct GolemCharacterData {
@@ -111,6 +119,8 @@ pub struct GolemCharacterData {
     pub imported_scripts: Vec<String>,
     pub imported_hierarchy: Option<String>,
     pub skeleton_warning: Option<String>,
+    pub static_mesh_attachments: Vec<GolemStaticMeshAttachment>,
+    pub bone_bind_world_pos: Vec<[f32; 3]>,
 }
 
 #[inline]
@@ -461,6 +471,8 @@ pub fn read_golem_character(
     let (points, weights, normals, bone_count_hint, hier_ref) = read_bone_points(bp_file, bp_obj)?;
     let (hierarchy, raw_bind_poses, imported_hierarchy, skeleton_warning) =
         resolve_hierarchy(bp_file, file, extra_files, hier_ref, bone_count_hint)?;
+    let bone_bind_world_pos = compute_bind_world_positions(&hierarchy, &raw_bind_poses);
+    let static_mesh_attachments = read_static_mesh_attachments(file, blueprint, common_bp);
 
     let uvs = match uv_child {
         Some((uf, uo)) => read_uvs(uf, uo)?,
@@ -634,7 +646,96 @@ pub fn read_golem_character(
         imported_scripts,
         imported_hierarchy,
         skeleton_warning,
+        static_mesh_attachments,
+        bone_bind_world_pos,
     })
+}
+
+fn indexed_string_props<'a>(
+    file: &'a GolemFile<'a>,
+    obj: &GolemObject,
+    name: &str,
+) -> BTreeMap<u16, &'a str> {
+    let mut map = BTreeMap::new();
+    for (k, p) in file.obj_props(obj) {
+        if k == name && p.val_type == PROP_STRING {
+            map.insert(p.array_index, file.str_at(p.val_u32));
+        }
+    }
+    map
+}
+
+fn read_static_mesh_attachments(
+    file: &GolemFile<'_>,
+    blueprint: Option<&GolemObject>,
+    common_bp: Option<&GolemObject>,
+) -> Vec<GolemStaticMeshAttachment> {
+    let Some(bp) = blueprint else {
+        return Vec::new();
+    };
+    let mut meshes = indexed_string_props(file, bp, "AttachStaticMesh");
+    let mut nodes = indexed_string_props(file, bp, "AttachStaticMeshNode");
+    if meshes.is_empty() {
+        if let Some(cbp) = common_bp {
+            meshes = indexed_string_props(file, cbp, "AttachStaticMesh");
+            nodes = indexed_string_props(file, cbp, "AttachStaticMeshNode");
+        }
+    }
+    meshes
+        .into_iter()
+        .filter_map(|(idx, mesh_path)| {
+            let node = nodes.get(&idx).copied().unwrap_or("").trim();
+            let mesh_path = mesh_path.trim();
+            (!mesh_path.is_empty() && !node.is_empty()).then(|| GolemStaticMeshAttachment {
+                static_mesh_path: mesh_path.to_string(),
+                node_name: node.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn compute_bind_world_positions(skel: &IrSkeleton, raw: &[RawBindBone]) -> Vec<[f32; 3]> {
+    fn resolve(
+        i: usize,
+        skel: &IrSkeleton,
+        raw: &[RawBindBone],
+        cache: &mut [Option<([f32; 3], [f32; 4])>],
+        visiting: &mut [bool],
+    ) -> ([f32; 3], [f32; 4]) {
+        if let Some(v) = cache[i] {
+            return v;
+        }
+        let pose = raw.get(i).copied().unwrap_or(RawBindBone {
+            translation: [0.0, 0.0, 0.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        });
+        let parent = skel
+            .bones
+            .get(i)
+            .map(|b| b.parent)
+            .filter(|&p| p >= 0 && (p as usize) < raw.len() && !visiting[p as usize]);
+        let res = if let Some(p) = parent {
+            visiting[i] = true;
+            let (pt, pr) = resolve(p as usize, skel, raw, cache, visiting);
+            visiting[i] = false;
+            let rt = quat_rotate(pr, pose.translation);
+            (
+                [pt[0] + rt[0], pt[1] + rt[1], pt[2] + rt[2]],
+                quat_normalize(quat_mul(pr, pose.rotation)),
+            )
+        } else {
+            (pose.translation, quat_normalize(pose.rotation))
+        };
+        cache[i] = Some(res);
+        res
+    }
+
+    let n = raw.len();
+    let mut cache = vec![None; n];
+    let mut visiting = vec![false; n];
+    (0..n)
+        .map(|i| g2u_vec3(resolve(i, skel, raw, &mut cache, &mut visiting).0))
+        .collect()
 }
 
 fn select_target<'a>(
@@ -1860,6 +1961,73 @@ mod tests {
         assert_eq!(json["skins"].as_array().unwrap().len(), 1);
         assert!(json["accessors"][0]["min"].is_array());
         assert!(json["accessors"][0]["max"].is_array());
+        assert!(data.static_mesh_attachments.is_empty());
+        assert_eq!(data.bone_bind_world_pos.len(), 2);
+        assert_eq!(data.bone_bind_world_pos[1], [0.0, 0.0, 10.0]);
+    }
+
+    #[test]
+    fn reads_static_mesh_attachments_and_bind_world_pos() {
+        let mut b = LgemBuilder::new();
+        let mut hb = Vec::new();
+        // Root bone at (10, 0, 0) rotated 90 deg around Z; child at local (0, 5, 0)
+        // => world in Golem space = (10 - 5, 0, 0) = (5, 0, 0), g2u -> (5, 0, 0)
+        // Simpler: root rotated 90 deg around Y (q = [0, sin(45), 0, cos(45)]):
+        // local (0, 0, 10) -> (10, 0, 0)
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let append_bone = |buf: &mut Vec<u8>, name: u32, parent: i32, t: [f32; 3], q: [f32; 4]| {
+            buf.extend_from_slice(&name.to_le_bytes());
+            buf.extend_from_slice(&parent.to_le_bytes());
+            for v in t {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in q {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            for v in [1.0f32, 1.0, 1.0] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            buf.extend_from_slice(&vec![0u8; BONE_RECORD_SIZE - 48]);
+        };
+        let rn = b.intern("Root");
+        let cn = b.intern("Gun");
+        append_bone(&mut hb, rn, -1, [1.0, 2.0, 3.0], [0.0, s, 0.0, s]);
+        append_bone(&mut hb, cn, 0, [0.0, 0.0, 10.0], [0.0, 0.0, 0.0, 1.0]);
+        let hier = b.add_obj(
+            "H",
+            "GemBoneHierarchy",
+            hb,
+            vec![("BoneCount", 2, PROP_INT, 0)],
+        );
+        let mesh_s = b.intern("MalekythM.Weapons.AR_Gun");
+        let node_s = b.intern("Gun");
+        let _bp_idx = b.add_obj(
+            "Wep",
+            "GemBlueprint",
+            Vec::new(),
+            vec![
+                ("AttachStaticMesh", mesh_s, PROP_STRING, 2),
+                ("AttachStaticMeshNode", node_s, PROP_STRING, 2),
+            ],
+        );
+        let raw_file = b.build();
+        let gf = GolemFile::parse(&raw_file).unwrap();
+
+        let mut skel = IrSkeleton::new();
+        skel.add_bone(IrBone::new("Root", -1));
+        skel.add_bone(IrBone::new("Gun", 0));
+        let (_, raw) = read_bone_hierarchy(&gf, &gf.objects[0]).unwrap();
+        let world = compute_bind_world_positions(&skel, &raw);
+        assert!((world[1][0] - 11.0).abs() < 1e-4);
+        assert!((world[1][1] - 3.0).abs() < 1e-4);
+        assert!((world[1][2] - 2.0).abs() < 1e-4);
+        let _ = hier;
+
+        let bp = gf.objects.iter().find(|o| o.name == "Wep");
+        let atts = read_static_mesh_attachments(&gf, bp, None);
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0].static_mesh_path, "MalekythM.Weapons.AR_Gun");
+        assert_eq!(atts[0].node_name, "Gun");
     }
 
     #[test]

@@ -26,15 +26,44 @@ use unrealizer_core::script::Dialect;
 
 use crate::theme;
 
-const KEYWORD: Color32 = Color32::from_rgb(0x5C, 0x9C, 0xE6);
-const MODIFIER: Color32 = Color32::from_rgb(0xC5, 0x86, 0xC0);
-const TYPE: Color32 = Color32::from_rgb(0x4E, 0xC9, 0xB0);
-const NUMBER: Color32 = Color32::from_rgb(0xB5, 0xCE, 0xA8);
-const STRING: Color32 = Color32::from_rgb(0xCE, 0x91, 0x78);
-const NAME: Color32 = Color32::from_rgb(0xD7, 0xBA, 0x7D);
-const COMMENT: Color32 = Color32::from_rgb(0x6A, 0x99, 0x55);
-const PUNCT: Color32 = Color32::from_rgb(0xA8, 0xA8, 0xA8);
-const ERROR_BG: Color32 = Color32::from_rgb(0x52, 0x1C, 0x1C);
+struct SyntaxColors {
+    keyword: Color32,
+    modifier: Color32,
+    type_name: Color32,
+    number: Color32,
+    string: Color32,
+    name: Color32,
+    comment: Color32,
+    punct: Color32,
+}
+
+impl SyntaxColors {
+    fn for_theme(kind: theme::ThemeKind) -> Self {
+        if kind.palette().dark_mode {
+            SyntaxColors {
+                keyword: Color32::from_rgb(0x5C, 0x9C, 0xE6),
+                modifier: Color32::from_rgb(0xC5, 0x86, 0xC0),
+                type_name: Color32::from_rgb(0x4E, 0xC9, 0xB0),
+                number: Color32::from_rgb(0xB5, 0xCE, 0xA8),
+                string: Color32::from_rgb(0xCE, 0x91, 0x78),
+                name: Color32::from_rgb(0xD7, 0xBA, 0x7D),
+                comment: Color32::from_rgb(0x6A, 0x99, 0x55),
+                punct: Color32::from_rgb(0xA8, 0xA8, 0xA8),
+            }
+        } else {
+            SyntaxColors {
+                keyword: Color32::from_rgb(0x00, 0x52, 0xB3),
+                modifier: Color32::from_rgb(0x88, 0x26, 0x8F),
+                type_name: Color32::from_rgb(0x0B, 0x72, 0x62),
+                number: Color32::from_rgb(0x16, 0x6E, 0x35),
+                string: Color32::from_rgb(0xA3, 0x34, 0x1A),
+                name: Color32::from_rgb(0x8B, 0x52, 0x05),
+                comment: Color32::from_rgb(0x3E, 0x73, 0x33),
+                punct: Color32::from_rgb(0x4C, 0x55, 0x64),
+            }
+        }
+    }
+}
 const FONT_SIZE: f32 = 13.0;
 
 struct Buffer {
@@ -46,6 +75,8 @@ struct Buffer {
     text: String,
     saved: String,
     crlf: bool,
+    /// True when original disk bytes were valid UTF-8 (preserve UTF-8 on save).
+    utf8: bool,
     dialect: Dialect,
     /// Where the text came from, for the tab tooltip.
     origin: String,
@@ -69,6 +100,7 @@ enum Job {
         label: String,
         sources: Vec<ClassSource>,
         notes: Vec<String>,
+        auto_open: Option<String>,
     },
     Compiled(Result<CompileResult, String>),
 }
@@ -205,7 +237,7 @@ impl ScriptEditor {
         };
         if inst.game == Game::Ut3 {
             self.note(
-                theme::WARN,
+                theme::warn(),
                 "UT3 shipped its script packages without source. Download Epic's UT3 script source \
                  release and open its folder here to browse and jump through the stock classes.",
             );
@@ -240,6 +272,16 @@ impl ScriptEditor {
         label: String,
         work: impl FnOnce() -> (Vec<ClassSource>, Vec<String>) + Send + 'static,
     ) {
+        self.spawn_load_with_open(ctx, label, None, work);
+    }
+
+    fn spawn_load_with_open(
+        &mut self,
+        ctx: &egui::Context,
+        label: String,
+        auto_open: Option<String>,
+        work: impl FnOnce() -> (Vec<ClassSource>, Vec<String>) + Send + 'static,
+    ) {
         self.busy = Some(format!("Reading {label}…"));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -249,8 +291,44 @@ impl ScriptEditor {
                 label,
                 sources,
                 notes,
+                auto_open,
             });
             ctx.request_repaint();
+        });
+    }
+
+    /// Open a `.uc` / config file or extract scripts from a package and open `class_name`
+    /// (or the first class when `class_name` is `None`).
+    pub fn open_package_class(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        class_name: Option<String>,
+    ) {
+        let ext = path
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(ext.as_str(), "uc" | "uci" | "int" | "upl" | "ini") || path.is_dir() {
+            self.open_path(ctx, path);
+            return;
+        }
+        let p = path.to_path_buf();
+        let target = class_name.unwrap_or_default();
+        self.spawn_load_with_open(ctx, file_name(path), Some(target), move || {
+            match read_package_scripts(&p) {
+                Ok(s) => {
+                    let mut notes = Vec::new();
+                    if s.sources.is_empty() {
+                        notes.push(format!(
+                            "{} has no script source (stripped when cooked).",
+                            s.package
+                        ));
+                    }
+                    (s.sources, notes)
+                }
+                Err(e) => (Vec::new(), vec![e.to_string()]),
+            }
         });
     }
 
@@ -302,11 +380,10 @@ impl ScriptEditor {
                         }
                         self.index.insert(src.clone());
                     }
-                    let crlf =
-                        std::fs::read(path).is_ok_and(|b| b.windows(2).any(|w| w == b"\r\n"));
-                    self.open_buffer(src, Some(path.to_path_buf()), crlf);
+                    let (crlf, utf8) = file_encoding_flags(path);
+                    self.open_buffer(src, Some(path.to_path_buf()), crlf, utf8);
                 }
-                Err(e) => self.note(theme::ERROR, format!("{}: {e}", path.display())),
+                Err(e) => self.note(theme::error(), format!("{}: {e}", path.display())),
             },
             _ => {
                 let p = path.to_path_buf();
@@ -336,9 +413,11 @@ impl ScriptEditor {
                     label,
                     sources,
                     notes,
+                    auto_open,
                 } => {
                     self.busy = None;
                     let n = sources.len();
+                    let first_class = sources.first().map(|s| s.class.clone());
                     let packages: HashSet<String> =
                         sources.iter().map(|s| s.package.clone()).collect();
                     if let Some(first) = sources.first() {
@@ -347,9 +426,19 @@ impl ScriptEditor {
                     self.index.extend(sources);
                     self.help = None;
                     for note in notes.iter().take(5) {
-                        self.note(theme::WARN, note.clone());
+                        self.note(theme::warn(), note.clone());
                     }
-                    let color = if n > 0 { theme::OK } else { theme::WARN };
+                    if let Some(want) = auto_open {
+                        let pick = if want.is_empty() {
+                            first_class.as_deref()
+                        } else {
+                            Some(want.as_str())
+                        };
+                        if let Some(idx) = pick.and_then(|c| self.index.find(c)) {
+                            self.open_class(idx, 1);
+                        }
+                    }
+                    let color = if n > 0 { theme::ok() } else { theme::warn() };
                     self.note(
                         color,
                         format!(
@@ -373,7 +462,7 @@ impl ScriptEditor {
                                 .count();
                             if r.success {
                                 self.note(
-                                    theme::OK,
+                                    theme::ok(),
                                     format!(
                                         "Compiled with {} warning(s).",
                                         self.diagnostics.len() - errors
@@ -381,7 +470,7 @@ impl ScriptEditor {
                                 );
                                 self.bottom = BottomTab::Problems;
                             } else {
-                                self.note(theme::ERROR, format!("Compile failed: {errors} error(s). See Problems and the compiler log."));
+                                self.note(theme::error(), format!("Compile failed: {errors} error(s). See Problems and the compiler log."));
                                 self.bottom = if self.diagnostics.is_empty() {
                                     BottomTab::Log
                                 } else {
@@ -390,7 +479,7 @@ impl ScriptEditor {
                             }
                             self.highlight.key = 0;
                         }
-                        Err(e) => self.note(theme::ERROR, e),
+                        Err(e) => self.note(theme::error(), e),
                     }
                 }
             }
@@ -399,13 +488,19 @@ impl ScriptEditor {
 
     // ---- buffers -------------------------------------------------------
 
-    fn open_buffer(&mut self, src: ClassSource, path: Option<PathBuf>, crlf: bool) -> usize {
+    fn open_buffer(
+        &mut self,
+        src: ClassSource,
+        path: Option<PathBuf>,
+        crlf: bool,
+        utf8: bool,
+    ) -> usize {
         if let Some(i) = self.buffers.iter().position(|b| {
             (path.is_some() && b.path == path)
                 || (path.is_none()
                     && b.path.is_none()
                     && b.class.eq_ignore_ascii_case(&src.class)
-                    && b.package == src.package)
+                    && b.package.eq_ignore_ascii_case(&src.package))
         }) {
             self.active = Some(i);
             return i;
@@ -420,6 +515,7 @@ impl ScriptEditor {
             saved: src.text.clone(),
             text: src.text,
             crlf,
+            utf8,
             dialect: src.dialect,
             goto_line: None,
             cursor: 0,
@@ -438,15 +534,17 @@ impl ScriptEditor {
         // An open, edited buffer is newer than the index; reuse it.
         let existing = self.buffers.iter().position(|b| match &path {
             Some(p) => b.path.as_ref() == Some(p),
-            None => b.path.is_none() && b.class.eq_ignore_ascii_case(&src.class),
+            None => {
+                b.path.is_none()
+                    && b.class.eq_ignore_ascii_case(&src.class)
+                    && b.package.eq_ignore_ascii_case(&src.package)
+            }
         });
         let i = match existing {
             Some(i) => i,
             None => {
-                let crlf = path.as_ref().is_some_and(|p| {
-                    std::fs::read(p).is_ok_and(|b| b.windows(2).any(|w| w == b"\r\n"))
-                });
-                self.open_buffer(src, path, crlf)
+                let (crlf, utf8) = path.as_deref().map_or((false, true), file_encoding_flags);
+                self.open_buffer(src, path, crlf, utf8)
             }
         };
         self.active = Some(i);
@@ -475,26 +573,21 @@ impl ScriptEditor {
         } else {
             b.text.clone()
         };
-        // The compilers read 8-bit text; keep Latin-1 when possible.
-        let bytes: Vec<u8> = if text.chars().all(|c| (c as u32) < 256) {
-            text.chars().map(|c| c as u8).collect()
-        } else {
-            text.into_bytes()
-        };
+        let bytes = encode_script_bytes(text, b.utf8);
         let result = path
             .parent()
             .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|_| std::fs::write(&path, bytes));
+            .and_then(|_| write_atomic_file(&path, &bytes));
         match result {
             Ok(()) => {
                 b.saved = b.text.clone();
                 let msg = format!("Saved {}", path.display());
-                self.note(theme::OK, msg);
+                self.note(theme::ok(), msg);
                 true
             }
             Err(e) => {
                 self.note(
-                    theme::ERROR,
+                    theme::error(),
                     format!("Couldn't save {}: {e}", path.display()),
                 );
                 false
@@ -566,7 +659,7 @@ impl ScriptEditor {
             let path = dir.join(&f.name);
             if path.exists() {
                 self.note(
-                    theme::WARN,
+                    theme::warn(),
                     format!("{} already exists; left it unchanged.", path.display()),
                 );
             } else {
@@ -575,12 +668,12 @@ impl ScriptEditor {
                     std::fs::create_dir_all(dir).and_then(|_| std::fs::write(&path, text))
                 {
                     self.note(
-                        theme::ERROR,
+                        theme::error(),
                         format!("Couldn't write {}: {e}", path.display()),
                     );
                     continue;
                 }
-                self.note(theme::OK, format!("Created {}", path.display()));
+                self.note(theme::ok(), format!("Created {}", path.display()));
             }
             let class = f
                 .name
@@ -599,7 +692,12 @@ impl ScriptEditor {
             if f.place == Place::Classes {
                 self.index.insert(src.clone());
             }
-            self.open_buffer(src, Some(path), true);
+            let (crlf, utf8) = if path.exists() {
+                file_encoding_flags(&path)
+            } else {
+                (true, true)
+            };
+            self.open_buffer(src, Some(path), crlf, utf8);
             opened += 1;
         }
         self.mod_dir = Some(classes);
@@ -643,7 +741,7 @@ impl ScriptEditor {
             self.open_path(&egui::Context::default(), &path);
             return;
         }
-        let i = self.open_buffer(src, Some(path), true);
+        let i = self.open_buffer(src, Some(path), true, true);
         self.buffers[i].saved.clear(); // unsaved until the user saves
         self.reindex(i);
     }
@@ -668,22 +766,22 @@ impl ScriptEditor {
 
     fn compile(&mut self, ctx: &egui::Context) {
         let Some(inst) = self.current_install().cloned() else {
-            self.note(theme::WARN, "Pick a game install to compile with.");
+            self.note(theme::warn(), "Pick a game install to compile with.");
             return;
         };
         let Some(package) = self.compile_package() else {
             self.note(
-                theme::WARN,
+                theme::warn(),
                 "Open or create a mod first (New mod…). Stock classes can't be recompiled.",
             );
             return;
         };
         let plan = match compile::plan(&inst, &package) {
             Ok(p) => p,
-            Err(e) => return self.note(theme::ERROR, e),
+            Err(e) => return self.note(theme::error(), e),
         };
         for p in &plan.problems {
-            self.note(theme::ERROR, p.clone());
+            self.note(theme::error(), p.clone());
         }
         if !plan.can_run() {
             return;
@@ -694,7 +792,7 @@ impl ScriptEditor {
             .is_some_and(|d| same_dir(d, &plan.classes_dir));
         if !in_place {
             self.note(
-                theme::WARN,
+                theme::warn(),
                 format!(
                     "{} compiles sources from {}. Create the mod with a game selected, or move your Classes folder there.",
                     inst.game.display_name(),
@@ -712,7 +810,7 @@ impl ScriptEditor {
                 self.save(i);
             }
         }
-        self.note(theme::TEXT, format!("Running {}", plan.command_line()));
+        self.note(theme::text(), format!("Running {}", plan.command_line()));
         self.busy = Some(format!("Compiling {package}…"));
         let tx = self.tx.clone();
         let ctx = ctx.clone();
@@ -762,7 +860,7 @@ impl ScriptEditor {
         let from = self.index.find(&b.class);
         match self.index.definition(&word, from) {
             Some(def) => self.open_class(def.class, def.line),
-            None => self.note(theme::WARN, format!("No definition found for '{word}'. Load the game's stock classes to search them.")),
+            None => self.note(theme::warn(), format!("No definition found for '{word}'. Load the game's stock classes to search them.")),
         }
     }
 
@@ -778,7 +876,7 @@ impl ScriptEditor {
         self.helper_panel(ui);
         self.bottom_panel(ui);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(theme::BG_DEEP))
+            .frame(egui::Frame::new().fill(theme::bg_deep()))
             .show(ui, |ui| self.editor_area(ui));
         self.new_mod_window(&ctx);
         self.register_window(&ctx);
@@ -900,12 +998,12 @@ impl ScriptEditor {
                         if p.exists() {
                             self.open_path(&ctx, &p);
                         } else {
-                            self.note(theme::ERROR, format!("{} doesn't exist", p.display()));
+                            self.note(theme::error(), format!("{} doesn't exist", p.display()));
                         }
                     }
                     if let Some(b) = &self.busy {
                         ui.spinner();
-                        ui.label(RichText::new(b).color(theme::TEXT_DIM));
+                        ui.label(RichText::new(b).color(theme::text_dim()));
                     }
                 });
             });
@@ -953,7 +1051,7 @@ impl ScriptEditor {
                                 "No classes yet.\n\nPick your game above and press Load stock classes, \
                                  or open a mod's Classes folder.",
                             )
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                         );
                         return;
                     }
@@ -1024,12 +1122,12 @@ impl ScriptEditor {
             let active = self
                 .active
                 .is_some_and(|i| self.buffers[i].class.eq_ignore_ascii_case(&name));
-            let r = ui.selectable_label(active, RichText::new(&name).color(theme::TEXT_BRIGHT));
+            let r = ui.selectable_label(active, RichText::new(&name).color(theme::text_bright()));
             let r = r.on_hover_text(format!("{package} · {} subclasses", children.len()));
             if r.clicked() {
                 *open = Some((class, line));
             }
-            ui.label(RichText::new(package).size(10.5).color(theme::TEXT_DIM));
+            ui.label(RichText::new(package).size(10.5).color(theme::text_dim()));
         });
         if expanded {
             for c in children {
@@ -1053,7 +1151,7 @@ impl ScriptEditor {
                     egui::Frame::new().inner_margin(egui::Margin::same(8)).show(ui, |ui| {
                         // A selected compiler problem comes first.
                         if let Some(d) = self.selected_diag.and_then(|d| self.diagnostics.get(d)) {
-                            ui.label(RichText::new("Compiler says").strong().color(theme::ERROR));
+                            ui.label(RichText::new("Compiler says").strong().color(theme::error()));
                             ui.label(RichText::new(&d.message).monospace());
                             match explain_error(&d.message) {
                                 Some(h) => {
@@ -1064,7 +1162,7 @@ impl ScriptEditor {
                                     ui.label(h.fix);
                                 }
                                 None => {
-                                    ui.label(RichText::new("No plain-language note for this one yet; the line it points at is highlighted.").color(theme::TEXT_DIM));
+                                    ui.label(RichText::new("No plain-language note for this one yet; the line it points at is highlighted.").color(theme::text_dim()));
                                 }
                             }
                             ui.separator();
@@ -1073,7 +1171,7 @@ impl ScriptEditor {
                             ui.label(RichText::new(
                                 "Put the cursor on any word to see what it is.\n\n\
                                  F12 or Ctrl+click jumps to where it's defined.\nCtrl+S saves.",
-                            ).color(theme::TEXT_DIM));
+                            ).color(theme::text_dim()));
                             return;
                         };
                         let b = &self.buffers[i];
@@ -1086,12 +1184,12 @@ impl ScriptEditor {
                         }
                         if let Some((_, Some(h))) = &self.help {
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(&h.title).size(16.0).strong().color(theme::TEXT_BRIGHT));
-                                theme::badge(ui, &h.kind, theme::ACCENT_WARM);
+                                ui.label(RichText::new(&h.title).size(16.0).strong().color(theme::text_bright()));
+                                theme::badge(ui, &h.kind, theme::accent_warm());
                             });
                             ui.label(&h.summary);
                             for d in &h.details {
-                                ui.label(RichText::new(d).size(11.5).color(theme::TEXT_DIM));
+                                ui.label(RichText::new(d).size(11.5).color(theme::text_dim()));
                             }
                             if h.kind == "Class" {
                                 let tip = if self.mod_dir.is_some() {
@@ -1122,7 +1220,7 @@ impl ScriptEditor {
                         let o = outline(&b.text, b.dialect);
                         ui.label(RichText::new(format!("In {}", o.name.as_deref().unwrap_or(&b.class))).strong());
                         if let Some(p) = &o.parent {
-                            ui.label(RichText::new(format!("extends {p}")).size(11.5).color(theme::TEXT_DIM));
+                            ui.label(RichText::new(format!("extends {p}")).size(11.5).color(theme::text_dim()));
                         }
                         let current_line = line_of(&b.text, b.cursor);
                         for m in &o.members {
@@ -1134,7 +1232,7 @@ impl ScriptEditor {
                                 None => format!("{} {}", m.kind.icon(), m.name),
                             };
                             let here = current_line >= m.line;
-                            let r = ui.selectable_label(false, RichText::new(label).size(12.0).color(if here { theme::TEXT } else { theme::TEXT_DIM }));
+                            let r = ui.selectable_label(false, RichText::new(label).size(12.0).color(if here { theme::text() } else { theme::text_dim() }));
                             if r.on_hover_text(&m.signature).clicked() {
                                 jump = Some(m.line);
                             }
@@ -1208,14 +1306,14 @@ impl ScriptEditor {
                                                 RichText::new(
                                                     "No problems. Compile to check your mod.",
                                                 )
-                                                .color(theme::TEXT_DIM),
+                                                .color(theme::text_dim()),
                                             );
                                         }
                                     }
                                     for (i, d) in self.diagnostics.iter().enumerate() {
                                         let (icon, color) = match d.severity {
-                                            Severity::Error => ("⛔", theme::ERROR),
-                                            Severity::Warning => ("⚠", theme::WARN),
+                                            Severity::Error => ("⛔", theme::error()),
+                                            Severity::Warning => ("⚠", theme::warn()),
                                         };
                                         let text = RichText::new(format!(
                                             "{icon} {}.uc:{}  {}",
@@ -1311,8 +1409,8 @@ impl ScriptEditor {
     fn welcome(&mut self, ui: &mut egui::Ui) {
         ui.add_space(40.0);
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new("UnrealScript").size(26.0).strong().color(theme::TEXT_BRIGHT));
-            ui.label(RichText::new("UT99 · UT2004 · UC2 · UT3").color(theme::TEXT_DIM));
+            ui.label(RichText::new("UnrealScript").size(26.0).strong().color(theme::text_bright()));
+            ui.label(RichText::new("UT99 · UT2004 · UC2 · UT3").color(theme::text_dim()));
             ui.add_space(16.0);
             ui.label("1. Pick your game at the top left and press 📚 Load stock classes.");
             ui.label("2. Browse classes on the left. Click a word and the Helper explains it.");
@@ -1363,6 +1461,7 @@ impl ScriptEditor {
             b.uid.hash(&mut h);
             b.text.hash(&mut h);
             index.len().hash(&mut h);
+            (theme::active() as u8).hash(&mut h);
             let mut el: Vec<_> = error_lines.iter().collect();
             el.sort();
             el.hash(&mut h);
@@ -1390,7 +1489,7 @@ impl ScriptEditor {
                 ui.label(
                     RichText::new(gutter)
                         .font(font.clone())
-                        .color(theme::TEXT_DIM)
+                        .color(theme::text_dim())
                         .line_height(Some(row_h)),
                 );
                 let mut ro_text: &str = &b.text;
@@ -1401,7 +1500,7 @@ impl ScriptEditor {
                     .code_editor()
                     .font(font.clone())
                     .frame(egui::Frame::NONE)
-                    .background_color(theme::BG_DEEP)
+                    .background_color(theme::bg_deep())
                     .desired_width(f32::INFINITY)
                     .desired_rows(lines.max(30))
                     .layouter(&mut layouter)
@@ -1451,7 +1550,7 @@ impl ScriptEditor {
                         m.name = default_class_name(k).to_string();
                     }
                 }
-                ui.label(RichText::new(m.kind.blurb()).color(theme::TEXT_DIM));
+                ui.label(RichText::new(m.kind.blurb()).color(theme::text_dim()));
                 ui.add_space(6.0);
                 egui::Grid::new("new_mod_grid").num_columns(2).show(ui, |ui| {
                     ui.label("Game");
@@ -1479,14 +1578,14 @@ impl ScriptEditor {
                         Place::System => &system,
                         Place::Config => &config,
                     };
-                    ui.label(RichText::new(dir.join(&f.name).display().to_string()).size(11.0).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(dir.join(&f.name).display().to_string()).size(11.0).color(theme::text_dim()));
                 }
                 if self.install.is_none() {
-                    ui.label(RichText::new("No game selected: files go in your UnrealizerMods folder and can't be compiled until moved into a game.").size(11.0).color(theme::WARN));
+                    ui.label(RichText::new("No game selected: files go in your UnrealizerMods folder and can't be compiled until moved into a game.").size(11.0).color(theme::warn()));
                 }
                 let valid = is_ident(m.package.trim()) && is_ident(m.name.trim());
                 if !valid {
-                    ui.label(RichText::new("Names must start with a letter and use only letters, digits and _.").color(theme::ERROR));
+                    ui.label(RichText::new("Names must start with a letter and use only letters, digits and _.").color(theme::error()));
                 }
                 if ui.add_enabled(valid, egui::Button::new("Create")).clicked() {
                     create = true;
@@ -1516,8 +1615,8 @@ impl ScriptEditor {
                     file_name(&plan.ini),
                     plan.ini_section
                 ));
-                ui.label(RichText::new(&plan.ini_line).monospace().color(theme::TEXT_BRIGHT));
-                ui.label(RichText::new(format!("A backup is saved as {}.bak first.", file_name(&plan.ini))).size(11.0).color(theme::TEXT_DIM));
+                ui.label(RichText::new(&plan.ini_line).monospace().color(theme::text_bright()));
+                ui.label(RichText::new(format!("A backup is saved as {}.bak first.", file_name(&plan.ini))).size(11.0).color(theme::text_dim()));
                 ui.horizontal(|ui| {
                     if ui.button("Add it and compile").clicked() {
                         decided = Some(true);
@@ -1533,13 +1632,13 @@ impl ScriptEditor {
                 match compile::register(&plan) {
                     Ok(_) => {
                         self.note(
-                            theme::OK,
+                            theme::ok(),
                             format!("Added {} to {}", plan.ini_line, plan.ini.display()),
                         );
                         self.compile(ctx);
                     }
                     Err(e) => self.note(
-                        theme::ERROR,
+                        theme::error(),
                         format!("Couldn't update {}: {e}", plan.ini.display()),
                     ),
                 }
@@ -1571,13 +1670,26 @@ pub fn is_script_path(path: &Path) -> bool {
     })
 }
 
-/// Syntax-highlight `src` into a layout job.
+/// Syntax-highlight `src` into a layout job for the given UI theme.
 fn highlight(
     src: &str,
     dialect: Dialect,
     index: &ClassIndex,
     error_lines: &HashSet<usize>,
 ) -> LayoutJob {
+    highlight_for(src, dialect, index, error_lines, theme::active())
+}
+
+fn highlight_for(
+    src: &str,
+    dialect: Dialect,
+    index: &ClassIndex,
+    error_lines: &HashSet<usize>,
+    kind: theme::ThemeKind,
+) -> LayoutJob {
+    let syn = SyntaxColors::for_theme(kind);
+    let pal = kind.palette();
+    let error_bg = pal.error_bg;
     let font = FontId::monospace(FONT_SIZE);
     let mut job = LayoutJob {
         text: String::new(),
@@ -1588,17 +1700,17 @@ fn highlight(
     for t in tokenize(src, dialect) {
         let text = t.text(src);
         let color = match t.kind {
-            TokenKind::Keyword => KEYWORD,
-            TokenKind::Modifier => MODIFIER,
-            TokenKind::Type => TYPE,
-            TokenKind::Ident if index.find(text).is_some() => TYPE,
-            TokenKind::Ident | TokenKind::Whitespace => theme::TEXT,
-            TokenKind::Number => NUMBER,
-            TokenKind::String => STRING,
-            TokenKind::Name => NAME,
-            TokenKind::Comment => COMMENT,
-            TokenKind::Directive => theme::ACCENT_WARM,
-            TokenKind::Punct => PUNCT,
+            TokenKind::Keyword => syn.keyword,
+            TokenKind::Modifier => syn.modifier,
+            TokenKind::Type => syn.type_name,
+            TokenKind::Ident if index.find(text).is_some() => syn.type_name,
+            TokenKind::Ident | TokenKind::Whitespace => pal.text,
+            TokenKind::Number => syn.number,
+            TokenKind::String => syn.string,
+            TokenKind::Name => syn.name,
+            TokenKind::Comment => syn.comment,
+            TokenKind::Directive => pal.accent_warm,
+            TokenKind::Punct => syn.punct,
         };
         if error_lines.is_empty() {
             job.append(text, 0.0, TextFormat::simple(font.clone(), color));
@@ -1610,7 +1722,7 @@ fn highlight(
                 }
                 let mut fmt = TextFormat::simple(font.clone(), color);
                 if error_lines.contains(&line) {
-                    fmt.background = ERROR_BG;
+                    fmt.background = error_bg;
                 }
                 job.append(part, 0.0, fmt);
             }
@@ -1653,6 +1765,42 @@ fn same_dir(a: &Path, b: &Path) -> bool {
             .eq_ignore_ascii_case(&b.to_string_lossy())
 }
 
+fn file_encoding_flags(path: &Path) -> (bool, bool) {
+    match std::fs::read(path) {
+        Ok(b) => (
+            b.windows(2).any(|w| w == b"\r\n"),
+            std::str::from_utf8(&b).is_ok(),
+        ),
+        Err(_) => (false, true),
+    }
+}
+
+fn encode_script_bytes(text: String, utf8: bool) -> Vec<u8> {
+    if utf8 {
+        return text.into_bytes();
+    }
+    if text.chars().all(|c| (c as u32) < 256) {
+        text.chars().map(|c| c as u8).collect()
+    } else {
+        text.into_bytes()
+    }
+}
+
+fn write_atomic_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unrealizer");
+    let tmp = parent.join(format!(".{stem}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1667,15 +1815,16 @@ mod tests {
     fn highlight_keeps_text_and_marks_errors() {
         let src = "class A extends B;\nvar int X;\n// c\n";
         let idx = ClassIndex::default();
-        let job = highlight(src, Dialect::Ue2, &idx, &HashSet::new());
+        let kind = theme::ThemeKind::Slate;
+        let job = highlight_for(src, Dialect::Ue2, &idx, &HashSet::new(), kind);
         assert_eq!(job.text, src);
         let errors: HashSet<usize> = [2].into();
-        let job = highlight(src, Dialect::Ue2, &idx, &errors);
+        let job = highlight_for(src, Dialect::Ue2, &idx, &errors, kind);
         assert_eq!(job.text, src);
         let marked: String = job
             .sections
             .iter()
-            .filter(|s| s.format.background == ERROR_BG)
+            .filter(|s| s.format.background == kind.palette().error_bg)
             .map(|s| &job.text[s.byte_range.start.0..s.byte_range.end.0])
             .collect();
         assert_eq!(marked, "var int X;\n");
@@ -1693,13 +1842,14 @@ mod tests {
             from_package: true,
         });
         let src = "class A extends Mutator;";
-        let job = highlight(src, Dialect::Ue2, &idx, &HashSet::new());
+        let kind = theme::ThemeKind::Slate;
+        let job = highlight_for(src, Dialect::Ue2, &idx, &HashSet::new(), kind);
         let s = job
             .sections
             .iter()
             .find(|s| &src[s.byte_range.start.0..s.byte_range.end.0] == "Mutator")
             .unwrap();
-        assert_eq!(s.format.color, TYPE);
+        assert_eq!(s.format.color, SyntaxColors::for_theme(kind).type_name);
     }
 
     #[test]
@@ -1708,5 +1858,11 @@ mod tests {
         assert_eq!(line_start_byte(t, 1), 0);
         assert_eq!(line_start_byte(t, 3), 5);
         assert_eq!(line_start_byte(t, 9), t.len());
+    }
+
+    #[test]
+    fn encode_script_bytes_preserves_original_encoding() {
+        assert_eq!(encode_script_bytes("café".into(), true), "café".as_bytes());
+        assert_eq!(encode_script_bytes("café".into(), false), b"caf\xe9");
     }
 }

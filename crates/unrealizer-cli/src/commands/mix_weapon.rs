@@ -108,11 +108,27 @@ pub fn info(
         view,
         ..Default::default()
     };
-    let w = load_weapon("weapon", &r)
-        .with_context(|| format!("failed to load a weapon from {}", package.display()))?;
-    let a = analyze(&w.closure, &r);
+    let is_gem = package
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gem"));
+    let (closure, class_info) = if is_gem {
+        (load_golem_weapon_closure(package, asset)?, None)
+    } else if super::ue45::using_game()
+        || package
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
+    {
+        (load_ue45_weapon_closure(package, asset)?, None)
+    } else {
+        let w = load_weapon("weapon", &r)
+            .with_context(|| format!("failed to load a weapon from {}", package.display()))?;
+        (w.closure, w.class_info)
+    };
+    let a = analyze(&closure, &r);
     if json {
-        let out = serde_json::json!({ "analysis": a, "class": w.class_info });
+        let out = serde_json::json!({ "analysis": a, "class": class_info });
         serde_json::to_writer_pretty(std::io::stdout(), &out)?;
         std::io::stdout().write_all(b"\n")?;
         return Ok(());
@@ -137,7 +153,7 @@ pub fn info(
     for (part, tris) in &a.part_triangles {
         println!("  {:<9} {tris} triangles", part.label());
     }
-    if let Some(info) = &w.class_info {
+    if let Some(info) = &class_info {
         println!("  class {}", info.class);
         for m in &info.fire_modes {
             println!(
@@ -150,4 +166,75 @@ pub fn info(
         }
     }
     Ok(())
+}
+
+fn load_ue45_weapon_closure(
+    package: &Path,
+    asset: Option<&str>,
+) -> anyhow::Result<unrealizer_core::ir::closure::CharacterClosure> {
+    use unrealizer_core::ir::closure::{CharacterClosure, CharacterSource};
+    use unrealizer_core::ir::{IrBone, IrCharacter, IrInfluence, IrMeshMaterial};
+
+    let lp = super::ue45::load(package)?;
+    let (mut mesh, _) = super::ue45::read_mesh_named(&lp, asset)?;
+    let res = super::ue45::resolve_materials_for(
+        &lp,
+        &mesh,
+        super::ue45::content_root_for(package).as_deref(),
+    );
+    let mut ch = IrCharacter::new(mesh.name.clone());
+    if mesh.skeleton.bones.is_empty() {
+        mesh.skeleton.add_bone(IrBone::new("root", -1));
+        for v in &mut mesh.vertices {
+            if v.influences.is_empty() {
+                v.influences = vec![IrInfluence {
+                    bone: 0,
+                    weight: 1.0,
+                }];
+            }
+        }
+    }
+    while mesh.materials.len() < res.diffuse_textures.len() {
+        let i = mesh.materials.len() as i32;
+        mesh.materials.push(IrMeshMaterial {
+            skin_index: i,
+            ..Default::default()
+        });
+    }
+    ch.skeleton = mesh.skeleton.clone();
+    ch.mesh = mesh;
+    ch.sync_mesh_skeleton();
+
+    let mut closure = CharacterClosure::new(
+        CharacterSource::Ue45Package {
+            path: package.display().to_string(),
+            package_name: package
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Package")
+                .to_string(),
+            object_name: asset.map(String::from),
+        },
+        ch,
+    );
+    closure.textures = res.diffuse_textures;
+    closure.materials = res.materials.into_iter().map(Some).collect();
+    closure
+        .textures
+        .resize(closure.character.mesh.materials.len(), None);
+    closure
+        .materials
+        .resize(closure.character.mesh.materials.len(), None);
+    Ok(closure)
+}
+
+fn load_golem_weapon_closure(
+    package: &Path,
+    asset: Option<&str>,
+) -> anyhow::Result<unrealizer_core::ir::closure::CharacterClosure> {
+    let bytes =
+        std::fs::read(package).with_context(|| format!("failed to read {}", package.display()))?;
+    let dirs = unrealizer_core::convert::map::default_search_dirs(package, &[]);
+    unrealizer_core::convert::character::load_golem_closure(package, &bytes, asset, &[], &[], &dirs)
+        .with_context(|| format!("failed to load Golem weapon from {}", package.display()))
 }

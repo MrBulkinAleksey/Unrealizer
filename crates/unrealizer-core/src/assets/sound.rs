@@ -14,11 +14,9 @@
 //! the export end, for v61) matches exactly.
 //!
 //! UE3 follows UEViewer's `USoundNodeWave::Serialize` (four bulk payloads
-//! after the properties). UE4/5 cooked layouts vary by engine version and
-//! platform, so the payload is located by its signature inside the export
-//! (or the sibling `.ubulk`), which works for PCM, ADPCM and Ogg data. Any
-//! generation falls back to that signature scan when the structured read
-//! fails.
+//! after the properties). UE4/5 uses [`crate::assets::ue45::sound::read_sound_wave`]
+//! (cooked `FFormatContainer`, raw bulk data, and `FStreamedAudioChunk`
+//! reassembly), falling back to signature scan when structured read fails.
 
 use crate::assets::common::{
     export_class_name, export_reader, read_fname_text, skip_property_list, skip_state_frame,
@@ -64,9 +62,24 @@ pub fn read_sound_export(
     let structured = match pkg.header.generation {
         EngineGeneration::Ue1 | EngineGeneration::Ue2 => read_ue12(pkg, export, data),
         EngineGeneration::Ue3 => read_ue3(pkg, export, data),
-        EngineGeneration::Ue4 | EngineGeneration::Ue5 => Err(ParseError::Unsupported(
-            "UE4/5 SoundWave is located by signature".into(),
-        )),
+        EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
+            return match crate::assets::ue45::sound::read_sound_wave(pkg, export, data, ubulk) {
+                Ok(s) => Ok(s),
+                Err(err) => {
+                    let payload = find_payload(bytes)
+                        .or_else(|| ubulk.and_then(find_payload))
+                        .map(<[u8]>::to_vec)
+                        .ok_or_else(|| ParseError::InvalidData {
+                            offset: export.serial_offset.max(0) as u64,
+                            message: format!(
+                                "{class} {}: {err}; no signature fallback found",
+                                export.object_name
+                            ),
+                        })?;
+                    Ok(IrSound::new(export.object_name.clone(), class, payload))
+                }
+            };
+        }
     };
     let payload = match structured {
         Ok(p) => p,
@@ -98,15 +111,24 @@ pub fn read_sound_by_name(
     read_sound_export(pkg, index, data, ubulk)
 }
 
-/// The first sound/music export that yields a payload.
-pub fn read_first_sound(pkg: &Package, data: &[u8]) -> Result<IrSound> {
+/// The first sound/music export that yields a payload (with optional `.ubulk`).
+pub fn read_first_sound_with_bulk(
+    pkg: &Package,
+    data: &[u8],
+    ubulk: Option<&[u8]>,
+) -> Result<IrSound> {
     sound_exports(pkg)
         .into_iter()
-        .find_map(|i| read_sound_export(pkg, i, data, None).ok())
+        .find_map(|i| read_sound_export(pkg, i, data, ubulk).ok())
         .ok_or(ParseError::InvalidData {
             offset: 0,
             message: "no Sound/Music export with a readable payload".into(),
         })
+}
+
+/// The first sound/music export that yields a payload.
+pub fn read_first_sound(pkg: &Package, data: &[u8]) -> Result<IrSound> {
+    read_first_sound_with_bulk(pkg, data, None)
 }
 
 fn export_bytes<'a>(export: &ExportEntry, data: &'a [u8]) -> Result<&'a [u8]> {

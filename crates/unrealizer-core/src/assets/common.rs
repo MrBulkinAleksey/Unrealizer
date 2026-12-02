@@ -314,6 +314,18 @@ pub fn export_class_name(pkg: &Package, export: &ExportEntry) -> String {
     object_name(pkg, export.class)
 }
 
+/// Find the named `StaticMesh` export (case-insensitive), or the package's first
+/// `StaticMesh` export when `name` is `None`.
+pub fn find_static_mesh_export<'a>(
+    pkg: &'a Package,
+    name: Option<&str>,
+) -> Option<&'a ExportEntry> {
+    pkg.exports
+        .iter()
+        .filter(|e| export_class_name(pkg, e).eq_ignore_ascii_case("StaticMesh"))
+        .find(|e| name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n)))
+}
+
 /// Resolve an FName reference to its name-table text.
 pub fn read_fname_text(r: &mut PkgReader<'_>, pkg: &Package) -> Result<String> {
     let idx = r.read_fname_index()?;

@@ -3,9 +3,9 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.1.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.1.0"></a>
+  <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.2.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.2.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
-  <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 + Consoles"></a>
+  <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 + Consoles"></a>
   <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
 </p>
 
@@ -26,7 +26,7 @@ My favorite part is the **Character and Weapon Mixer**. You can take a head from
 
 New here? Start with the [quick start](docs/quick-start.md), check the [wiki](docs/wiki/README.md), or jump into the [3D viewer guide](docs/viewer/README.md).
 
-**Watch & Download:** [YouTube Walkthrough (3:28)](https://youtu.be/vZRP-dSqHpI) · [GitHub Releases](https://github.com/urpackage/Unrealizer/releases/tag/v0.1.0) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
+**Watch & Download:** [YouTube Walkthrough (3:28)](https://youtu.be/vZRP-dSqHpI) · [GitHub Releases](https://github.com/urpackage/Unrealizer/releases/tag/v0.2.0) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
 
 ---
 
@@ -82,9 +82,11 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 | **UE1** | Unreal Gold, UT99 PC, UT99 PS2 (`.umd`, `.lin`, AICA audio), UT99 Dreamcast (`.u`, `.unr`, `.utx`, `.pvr`, `.adx`, `.dat`) | Vertex & LOD meshes, BSP maps, textures, sounds/music, `.umod`/`.umd` unpacking |
 | **UE2** | Unreal Championship 1, UT2003, UT2004, Unreal II (`.un2`, Golem `.gem`), Unreal Championship 2 (Xbox) | Rigged characters & animations, static meshes (glTF / FBX), maps, mixer, `.usx` export |
 | **UE3** | Unreal Tournament 3 PC, UT3 PS3 (big-endian `.xxx`, zlib, RSX textures, `.msf` audio), UT3 Xbox 360 (big-endian `.xxx`, LZX, tiled textures, `.xma` audio) | Skeletal meshes, animations, static meshes + collision hulls, BSP/terrain maps, audio, `--to ut2004` |
-| **UE4 / UE5** | Status: **paused** | Early `.pak`, `.utoc`, and `.uasset` readers exist ([docs/ue4-ue5.md](docs/ue4-ue5.md)); active work is paused while classic UE1–UE3 tools ship |
+| **UE4 / UE5** | Status: **UE4 supported** (early UE5 readers) | `.pak` v1–v11 & IoStore (`.utoc`/`.ucas`) browsing, AES & `.usmap` support, UT4 auto-detection, static & skeletal meshes, animations, PBR materials & batch textures, `.umap` scenes + lights, Blender & 3D-print ready ([docs/ue4-ue5.md](docs/ue4-ue5.md)) |
 
 ## Extra tools included
+
+- **Customizable 3D viewer & quick asset inspector:** Switch between 5 UI themes (`Slate`, `Light`, `Warm Paper`, `High Contrast`, `Unreal Dark`), 7 viewport backdrops + custom color picker, studio lighting presets, brightness slider, and Clay shading mode, plus double-click image, audio, UnrealScript, and text viewers right inside the browser.
 
 - **Blender add-on:** Imports packages directly into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
 - **3D printing:** `unrealizer print` builds watertight STL, 3MF, and OBJ meshes ready for slicers ([docs/3d-printing.md](docs/3d-printing.md)).

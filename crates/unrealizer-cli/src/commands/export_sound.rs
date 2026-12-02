@@ -19,7 +19,9 @@ pub fn run(
     all: bool,
     wav: bool,
 ) -> anyhow::Result<()> {
-    if sniff_header(package_path, 64).is_some_and(|h| audio::is_adx(&h)) {
+    if !super::ue45::using_game()
+        && sniff_header(package_path, 64).is_some_and(|h| audio::is_adx(&h))
+    {
         if all {
             bail!("--all applies to packages, not standalone .adx streams");
         }
@@ -34,10 +36,21 @@ pub fn run(
         let s = IrSound::new(stem, "ADX", wav_bytes);
         return write_sound(&s, output, true);
     }
-    let (pkg, raw) = Package::open(package_path)
-        .with_context(|| format!("failed to open {}", package_path.display()))?;
-    let ubulk = std::fs::read(package_path.with_extension("ubulk")).ok();
-    let ubulk = ubulk.as_deref();
+    let loaded;
+    let (pkg, raw, ubulk_owned);
+    let ubulk: Option<&[u8]> = if super::ue45::using_game() {
+        loaded = super::ue45::load(package_path)?;
+        pkg = loaded.package;
+        raw = loaded.data;
+        loaded.bulk.as_deref()
+    } else {
+        (pkg, raw) = Package::open(package_path)
+            .with_context(|| format!("failed to open {}", package_path.display()))?;
+        ubulk_owned = std::fs::read(package_path.with_extension("ubulk"))
+            .or_else(|_| std::fs::read(package_path.with_extension("uptnl")))
+            .ok();
+        ubulk_owned.as_deref()
+    };
 
     if all {
         std::fs::create_dir_all(output)
@@ -80,7 +93,8 @@ pub fn run(
 
     let s = match object {
         Some(name) => sound::read_sound_by_name(&pkg, name, &raw, ubulk)?,
-        None => sound::read_first_sound(&pkg, &raw).context("no sound or music export found")?,
+        None => sound::read_first_sound_with_bulk(&pkg, &raw, ubulk)
+            .context("no sound or music export found")?,
     };
     let to_wav = wav || has_ext(output, "wav");
     write_sound(&s, output, to_wav)

@@ -257,7 +257,7 @@ impl MapBuilder {
                  pieces of maps from any game, then place starts, pickups and lights.",
             )
             .size(11.0)
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
         );
         ui.add_space(4.0);
         self.map_ui(ui, &mut events);
@@ -662,7 +662,7 @@ impl MapBuilder {
                 for problem in self.project.check() {
                     ui.label(
                         RichText::new(format!("⚠ {problem}"))
-                            .color(theme::WARN)
+                            .color(theme::warn())
                             .size(11.0),
                     );
                 }
@@ -674,8 +674,8 @@ impl MapBuilder {
                     );
                 });
                 let label = format!("🗺 Export {} map (.t3d + glTF)", self.project.game.label());
-                let button = egui::Button::new(RichText::new(label).color(theme::TEXT_BRIGHT))
-                    .fill(theme::ACCENT);
+                let button = egui::Button::new(RichText::new(label).color(theme::text_bright()))
+                    .fill(theme::accent());
                 if ui.add(button).clicked() {
                     match self.export() {
                         Ok((dir, steps, warnings)) => {
@@ -691,13 +691,13 @@ impl MapBuilder {
                     }
                 }
                 if let Some(steps) = &self.last_steps {
-                    ui.label(RichText::new("To play it:").color(theme::TEXT_BRIGHT));
+                    ui.label(RichText::new("To play it:").color(theme::text_bright()));
                     ui.label(RichText::new(steps).size(11.0));
                 }
                 for w in &self.last_warnings {
                     ui.label(
                         RichText::new(format!("⚠ {w}"))
-                            .color(theme::WARN)
+                            .color(theme::warn())
                             .size(11.0),
                     );
                 }

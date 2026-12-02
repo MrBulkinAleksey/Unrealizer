@@ -19,10 +19,11 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SAMPLES: u32 = 4;
 
 /// Viewport shading, matching the Unreal editor's view-mode menu.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 pub enum ViewMode {
     #[default]
     Lit,
+    Clay,
     Unlit,
     Wireframe,
     LitWireframe,
@@ -30,17 +31,19 @@ pub enum ViewMode {
 }
 
 impl ViewMode {
-    pub const ALL: [ViewMode; 5] = [
+    pub const ALL: [ViewMode; 6] = [
         ViewMode::Lit,
+        ViewMode::Clay,
         ViewMode::Unlit,
-        ViewMode::Wireframe,
         ViewMode::LitWireframe,
+        ViewMode::Wireframe,
         ViewMode::Normals,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             ViewMode::Lit => "Lit",
+            ViewMode::Clay => "Clay (No Texture)",
             ViewMode::Unlit => "Unlit",
             ViewMode::Wireframe => "Wireframe",
             ViewMode::LitWireframe => "Lit Wireframe",
@@ -52,6 +55,7 @@ impl ViewMode {
         match self {
             ViewMode::Unlit => 1.0,
             ViewMode::Normals => 2.0,
+            ViewMode::Clay => 3.0,
             _ => 0.0,
         }
     }
@@ -65,6 +69,148 @@ impl ViewMode {
     }
 }
 
+/// Convert an sRGB byte triple (as chosen in a UI color picker) to linear RGB
+/// for the `Rgba8UnormSrgb` swapchain / offscreen target.
+pub fn srgb_to_linear(rgb: [u8; 3]) -> [f32; 3] {
+    rgb.map(|c| {
+        let s = c as f32 / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    })
+}
+
+/// Relative luminance in linear RGB (used to adapt grid and overlay ink).
+pub fn linear_luma(rgb: [f32; 3]) -> f32 {
+    0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+}
+
+/// Default sRGB backdrop color shared with `ViewerPrefs::default()`.
+pub const DEFAULT_STUDIO_BG_SRGB: [u8; 3] = [126, 132, 142];
+
+pub fn is_light_background(rgb: [f32; 3]) -> bool {
+    linear_luma(rgb) > 0.175
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum BackdropPreset {
+    #[default]
+    StudioGrey,
+    LightStudio,
+    WarmStudio,
+    SlateBlue,
+    Charcoal,
+    Midnight,
+    Custom,
+}
+
+impl BackdropPreset {
+    pub const ALL: [BackdropPreset; 7] = [
+        BackdropPreset::StudioGrey,
+        BackdropPreset::LightStudio,
+        BackdropPreset::WarmStudio,
+        BackdropPreset::SlateBlue,
+        BackdropPreset::Charcoal,
+        BackdropPreset::Midnight,
+        BackdropPreset::Custom,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            BackdropPreset::StudioGrey => "Studio Grey (Default)",
+            BackdropPreset::LightStudio => "Light Studio",
+            BackdropPreset::WarmStudio => "Warm Neutral",
+            BackdropPreset::SlateBlue => "Slate Blue",
+            BackdropPreset::Charcoal => "Dark Charcoal",
+            BackdropPreset::Midnight => "Unreal Black",
+            BackdropPreset::Custom => "Custom Color",
+        }
+    }
+
+    pub fn linear_rgb(self, custom_srgb: [u8; 3]) -> [f32; 3] {
+        match self {
+            BackdropPreset::StudioGrey => srgb_to_linear(DEFAULT_STUDIO_BG_SRGB),
+            BackdropPreset::LightStudio => srgb_to_linear([216, 220, 226]),
+            BackdropPreset::WarmStudio => srgb_to_linear([212, 204, 192]),
+            BackdropPreset::SlateBlue => srgb_to_linear([74, 90, 114]),
+            BackdropPreset::Charcoal => srgb_to_linear([52, 54, 58]),
+            BackdropPreset::Midnight => [0.030, 0.032, 0.036],
+            BackdropPreset::Custom => srgb_to_linear(custom_srgb),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum LightingPreset {
+    #[default]
+    StudioBright,
+    SoftEven,
+    DramaticRim,
+    ClassicEditor,
+}
+
+impl LightingPreset {
+    pub const ALL: [LightingPreset; 4] = [
+        LightingPreset::StudioBright,
+        LightingPreset::SoftEven,
+        LightingPreset::DramaticRim,
+        LightingPreset::ClassicEditor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            LightingPreset::StudioBright => "Studio Bright (Default)",
+            LightingPreset::SoftEven => "Soft Inspection",
+            LightingPreset::DramaticRim => "Dramatic Rim",
+            LightingPreset::ClassicEditor => "Classic UE",
+        }
+    }
+
+    pub fn rig(self) -> Lighting {
+        match self {
+            LightingPreset::StudioBright => Lighting {
+                key_yaw: 0.55,
+                key_height: 0.75,
+                key_world: None,
+                key_color: [1.02, 0.99, 0.95],
+                sky: [0.60, 0.63, 0.70],
+                ground: [0.34, 0.33, 0.31],
+                rim: [0.18, 0.20, 0.24],
+                specular: 0.22,
+                toon_bands: 0.0,
+                headlight: 0.32,
+            },
+            LightingPreset::SoftEven => Lighting {
+                key_yaw: 0.35,
+                key_height: 0.50,
+                key_world: None,
+                key_color: [0.68, 0.68, 0.68],
+                sky: [0.76, 0.77, 0.79],
+                ground: [0.58, 0.58, 0.58],
+                rim: [0.10; 3],
+                specular: 0.12,
+                toon_bands: 0.0,
+                headlight: 0.45,
+            },
+            LightingPreset::DramaticRim => Lighting {
+                key_yaw: 1.25,
+                key_height: 0.65,
+                key_world: None,
+                key_color: [1.20, 1.12, 1.00],
+                sky: [0.28, 0.32, 0.40],
+                ground: [0.14, 0.13, 0.14],
+                rim: [0.42, 0.48, 0.60],
+                specular: 0.32,
+                toon_bands: 0.0,
+                headlight: 0.18,
+            },
+            LightingPreset::ClassicEditor => Lighting::default(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RenderOptions {
     pub mode: ViewMode,
@@ -72,6 +218,7 @@ pub struct RenderOptions {
     pub show_bones: bool,
     pub background: [f32; 3],
     pub lighting: Lighting,
+    pub exposure: f32,
 }
 
 impl Default for RenderOptions {
@@ -80,8 +227,9 @@ impl Default for RenderOptions {
             mode: ViewMode::Lit,
             show_grid: true,
             show_bones: false,
-            background: [0.030, 0.032, 0.036],
-            lighting: Lighting::default(),
+            background: BackdropPreset::default().linear_rgb(DEFAULT_STUDIO_BG_SRGB),
+            lighting: LightingPreset::default().rig(),
+            exposure: 1.15,
         }
     }
 }
@@ -107,6 +255,9 @@ pub struct Lighting {
     pub specular: f32,
     /// Cel shading: quantise diffuse into this many bands (0 = smooth).
     pub toon_bands: f32,
+    /// Soft fill light along the camera view direction so crevices and
+    /// undersides stay readable while orbiting.
+    pub headlight: f32,
 }
 
 impl Default for Lighting {
@@ -121,6 +272,7 @@ impl Default for Lighting {
             rim: [0.12; 3],
             specular: 0.18,
             toon_bands: 0.0,
+            headlight: 0.0,
         }
     }
 }
@@ -235,7 +387,7 @@ pub struct ViewportRenderer {
     line_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     models: Vec<GpuModel>,
-    grid: Option<(wgpu::Buffer, u32, f32)>,
+    grid: Option<(wgpu::Buffer, u32, f32, bool)>,
     bones: Option<(wgpu::Buffer, u32)>,
     scene_revision: Option<u64>,
     pose_revision: Option<u64>,
@@ -474,14 +626,22 @@ impl ViewportRenderer {
             .map(|m| self.upload_model(device, queue, &m.mesh, m.transform, m.pose.as_deref()))
             .collect();
         self.rebuild_bones(device, scene);
+    }
 
+    fn ensure_grid(&mut self, device: &wgpu::Device, scene: &Scene, light_bg: bool) {
         let extent = scene
             .bounds()
             .map(|(lo, hi)| (hi - lo).truncate().length().max(hi.z - lo.z))
             .unwrap_or(500.0);
         let spacing = grid_spacing(extent);
-        if self.grid.as_ref().map(|g| g.2) != Some(spacing) {
-            let grid = grid_vertices(spacing);
+        let needs_rebuild = match &self.grid {
+            Some((_, _, prev_spacing, prev_light)) => {
+                *prev_spacing != spacing || *prev_light != light_bg
+            }
+            None => true,
+        };
+        if needs_rebuild {
+            let grid = grid_vertices(spacing, light_bg);
             self.grid = Some((
                 device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("grid"),
@@ -490,6 +650,7 @@ impl ViewportRenderer {
                 }),
                 grid.len() as u32,
                 spacing,
+                light_bg,
             ));
         }
     }
@@ -669,6 +830,7 @@ impl ViewportRenderer {
         let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
         self.sync_scene(device, queue, scene);
         self.sync_wire(device, scene, options.mode);
+        self.ensure_grid(device, scene, is_light_background(options.background));
         let resized = self.ensure_targets(device, size);
 
         let aspect = size[0] as f32 / size[1] as f32;
@@ -732,8 +894,13 @@ impl ViewportRenderer {
             eye: [eye.x, eye.y, eye.z, 1.0],
             key: [kr, kg, kb, rig.specular],
             sky: [rig.sky[0], rig.sky[1], rig.sky[2], rig.toon_bands],
-            ground: [rig.ground[0], rig.ground[1], rig.ground[2], 0.0],
-            rim: [rig.rim[0], rig.rim[1], rig.rim[2], 0.0],
+            ground: [rig.ground[0], rig.ground[1], rig.ground[2], rig.headlight],
+            rim: [
+                rig.rim[0],
+                rig.rim[1],
+                rig.rim[2],
+                options.exposure.clamp(0.25, 3.0),
+            ],
         };
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&frame));
 
@@ -787,7 +954,7 @@ impl ViewportRenderer {
                 }
             }
             if options.show_grid {
-                if let Some((buf, count, _)) = &self.grid {
+                if let Some((buf, count, _, _)) = &self.grid {
                     pass.set_pipeline(&self.line_pipeline);
                     pass.set_vertex_buffer(0, buf.slice(..));
                     pass.draw(0..*count, 0..1);
@@ -827,6 +994,7 @@ impl ViewportRenderer {
         let size = [size[0].max(1), size[1].max(1)];
         self.sync_scene(device, queue, scene);
         self.sync_wire(device, scene, options.mode);
+        self.ensure_grid(device, scene, is_light_background(options.background));
         let full = camera.view_proj(size[0] as f32 / size[1] as f32);
         let tile = CAPTURE_TILE.min(device.limits().max_texture_dimension_2d);
         let mut out = vec![0u8; size[0] as usize * size[1] as usize * 4];
@@ -1007,7 +1175,7 @@ pub(crate) fn grid_spacing(extent: f32) -> f32 {
         .max(1.0)
 }
 
-fn grid_vertices(spacing: f32) -> Vec<LineVertex> {
+fn grid_vertices(spacing: f32, light_bg: bool) -> Vec<LineVertex> {
     const HALF: i32 = 100;
     let size = spacing * HALF as f32;
     // Fade lines out with distance so the grid has no hard far edge.
@@ -1016,17 +1184,28 @@ fn grid_vertices(spacing: f32) -> Vec<LineVertex> {
             .clamp(0.0, 1.0)
             .powf(1.5)
     };
+    let (major, minor, axis_x, axis_y) = if light_bg {
+        (
+            [0.20, 0.21, 0.23],
+            [0.36, 0.37, 0.39],
+            [0.72, 0.16, 0.16],
+            [0.14, 0.50, 0.18],
+        )
+    } else {
+        (
+            [0.34, 0.35, 0.37],
+            [0.19, 0.20, 0.22],
+            [0.82, 0.26, 0.24],
+            [0.34, 0.72, 0.26],
+        )
+    };
     let mut out = Vec::new();
     for i in -HALF..=HALF {
         let t = i as f32 * spacing;
-        let base = if i % 10 == 0 {
-            [0.30, 0.30, 0.31]
-        } else {
-            [0.17, 0.17, 0.18]
-        };
+        let base = if i % 10 == 0 { major } else { minor };
         // Unreal axis colours: the X axis (y = 0) red, the Y axis (x = 0) green.
-        let along_x = if i == 0 { [0.80, 0.22, 0.20] } else { base };
-        let along_y = if i == 0 { [0.32, 0.68, 0.22] } else { base };
+        let along_x = if i == 0 { axis_x } else { base };
+        let along_y = if i == 0 { axis_y } else { base };
         for j in -HALF..HALF {
             let (a, b) = (j as f32 * spacing, (j + 1) as f32 * spacing);
             let rgba = |c: [f32; 3], alpha: f32| [c[0], c[1], c[2], alpha];
@@ -1186,5 +1365,24 @@ mod tests {
         assert_eq!(chain.len(), 4);
         assert_eq!((chain[3].0, chain[3].1), (1, 1));
         assert_eq!(chain[3].2[0], 200);
+    }
+
+    #[test]
+    fn backdrops_and_lighting_presets_stay_valid() {
+        for preset in BackdropPreset::ALL {
+            let rgb = preset.linear_rgb([10, 200, 30]);
+            assert!(rgb.iter().all(|c| (0.0..=1.0).contains(c)));
+        }
+        assert!(is_light_background(
+            BackdropPreset::LightStudio.linear_rgb([0; 3])
+        ));
+        assert!(!is_light_background(
+            BackdropPreset::Midnight.linear_rgb([0; 3])
+        ));
+        for lp in LightingPreset::ALL {
+            let rig = lp.rig();
+            assert!(rig.key_color.iter().all(|&c| c > 0.0));
+        }
+        assert_ne!(ViewMode::Clay.shader_mode(), ViewMode::Lit.shader_mode());
     }
 }

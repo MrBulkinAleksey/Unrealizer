@@ -13,7 +13,7 @@ use unrealizer_core::package::{EngineGeneration, Package};
 /// UE3 requires an explicit export name or index). UE4/UE5 mips stored in a
 /// sibling `.ubulk` are read from it. Standalone Dreamcast `.pvr` images are
 /// decoded directly. With `--all`, every texture export is written as
-/// `<name>.png` into the `output` directory (UE1/UE2 only). `--mip` selects
+/// `<name>.png` into the `output` directory (UE1-UE5). `--mip` selects
 /// which mip level to write (0 = base).
 pub fn run(
     package_path: &Path,
@@ -23,7 +23,11 @@ pub fn run(
     mip: usize,
 ) -> anyhow::Result<()> {
     if super::ue45::using_game() {
-        let texture = super::ue45::read_texture(&super::ue45::load(package_path)?, object)?;
+        let lp = super::ue45::load(package_path)?;
+        if all {
+            return export_all_ue45(&lp, output, mip);
+        }
+        let texture = super::ue45::read_texture(&lp, object)?;
         return write_mip(&texture, output, mip);
     }
     if sniff_header(package_path, 64).is_some_and(|h| pvr::is_pvr(&h)) {
@@ -52,10 +56,12 @@ pub fn run(
     if all {
         return match package.header.generation {
             // UE1 and UE2 share the `UTexture` reader.
-            EngineGeneration::Ue1 | EngineGeneration::Ue2 => export_all(&package, &raw, output),
-            EngineGeneration::Ue3 => export_all_ue3(&package, &raw, output),
-            other => {
-                bail!("batch texture export for {other} is not implemented yet (UE1-UE3 supported)")
+            EngineGeneration::Ue1 | EngineGeneration::Ue2 => {
+                export_all(&package, &raw, output, mip)
+            }
+            EngineGeneration::Ue3 => export_all_ue3(&package, &raw, output, mip),
+            EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
+                export_all_ue45(&super::ue45::load(package_path)?, output, mip)
             }
         };
     }
@@ -129,7 +135,7 @@ fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<(
     Ok(())
 }
 
-fn export_all(package: &Package, raw: &[u8], dir: &Path) -> anyhow::Result<()> {
+fn export_all(package: &Package, raw: &[u8], dir: &Path, mip: usize) -> anyhow::Result<()> {
     let textures =
         assets::texture::read_all_textures(package, raw).context("failed to read textures")?;
     if textures.is_empty() {
@@ -141,18 +147,58 @@ fn export_all(package: &Package, raw: &[u8], dir: &Path) -> anyhow::Result<()> {
 
     std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
 
+    let mut used_names = std::collections::HashSet::new();
     let mut count = 0;
     for (index, tex) in textures.iter().enumerate() {
-        let file_name = sanitize_name(&tex.name, index);
-        let path = dir.join(format!("{file_name}.png"));
-        write_png(tex, &path)?;
+        if tex.mips.is_empty() {
+            continue;
+        }
+        let stem = unique_stem(&tex.name, index, &mut used_names);
+        let path = dir.join(format!("{stem}.png"));
+        let target_mip = mip.min(tex.mips.len().saturating_sub(1));
+        write_mip(tex, &path, target_mip)?;
         count += 1;
     }
     println!("Exported {count} texture(s) to {}", dir.display());
     Ok(())
 }
 
-fn export_all_ue3(package: &Package, raw: &[u8], dir: &Path) -> anyhow::Result<()> {
+fn export_all_ue3(package: &Package, raw: &[u8], dir: &Path, mip: usize) -> anyhow::Result<()> {
+    export_all_texture2d(
+        package,
+        dir,
+        mip,
+        " (streamed in .tfc, empty, or unsupported format)",
+        |idx| assets::ue3::texture::read_texture(raw, package, idx).map_err(anyhow::Error::from),
+    )
+}
+
+fn export_all_ue45(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    dir: &Path,
+    mip: usize,
+) -> anyhow::Result<()> {
+    export_all_texture2d(&lp.package, dir, mip, "", |idx| {
+        assets::ue45::texture::read_texture(
+            &lp.package,
+            &lp.package.exports[idx],
+            &lp.data,
+            lp.bulk.as_deref(),
+        )
+        .map_err(anyhow::Error::from)
+    })
+}
+
+fn export_all_texture2d<F>(
+    package: &Package,
+    dir: &Path,
+    mip: usize,
+    skip_note: &str,
+    mut read_fn: F,
+) -> anyhow::Result<()>
+where
+    F: FnMut(usize) -> anyhow::Result<IrTexture>,
+{
     use std::collections::HashSet;
     use unrealizer_core::assets::common::export_class_name;
 
@@ -167,23 +213,33 @@ fn export_all_ue3(package: &Package, raw: &[u8], dir: &Path) -> anyhow::Result<(
         bail!("no Texture2D exports found in package");
     }
 
-    std::fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-
     let mut used_names = HashSet::new();
     let mut ok = 0usize;
     let mut skipped = 0usize;
+    let mut clamped = 0usize;
+    let mut dir_created = false;
     let mut last_err = None;
     for (seq, idx) in indices.into_iter().enumerate() {
         let name = &package.exports[idx].object_name;
-        match assets::ue3::texture::read_texture(raw, package, idx) {
+        match read_fn(idx) {
             Ok(tex) => {
-                let mut stem = sanitize_name(&tex.name, seq);
-                if !used_names.insert(stem.to_ascii_lowercase()) {
-                    stem = format!("{stem}_{seq}");
-                    used_names.insert(stem.to_ascii_lowercase());
+                if tex.mips.is_empty() {
+                    skipped += 1;
+                    last_err = Some(format!("{name}: no mip levels"));
+                    continue;
                 }
+                if !dir_created {
+                    std::fs::create_dir_all(dir)
+                        .with_context(|| format!("failed to create {}", dir.display()))?;
+                    dir_created = true;
+                }
+                let stem = unique_stem(&tex.name, seq, &mut used_names);
                 let path = dir.join(format!("{stem}.png"));
-                write_png(&tex, &path)?;
+                let target_mip = mip.min(tex.mips.len() - 1);
+                if target_mip != mip {
+                    clamped += 1;
+                }
+                write_mip(&tex, &path, target_mip)?;
                 ok += 1;
             }
             Err(e) => {
@@ -198,29 +254,17 @@ fn export_all_ue3(package: &Package, raw: &[u8], dir: &Path) -> anyhow::Result<(
         }
         bail!("no Texture2D could be exported");
     }
+    if clamped > 0 {
+        println!("Note: clamped --mip {mip} to lowest available mip on {clamped} texture(s)");
+    }
     if skipped > 0 {
         println!(
-            "Exported {ok} texture(s) to {} ({skipped} skipped — streamed in .tfc, empty, or unsupported format)",
+            "Exported {ok} texture(s) to {} ({skipped} skipped{skip_note})",
             dir.display()
         );
     } else {
         println!("Exported {ok} texture(s) to {}", dir.display());
     }
-    Ok(())
-}
-
-fn write_png(texture: &IrTexture, path: &Path) -> anyhow::Result<()> {
-    let bytes = unrealizer_core::export::png::encode_texture_png(texture)
-        .context("failed to encode PNG")?;
-    std::fs::write(path, &bytes).with_context(|| format!("failed to write {}", path.display()))?;
-
-    println!(
-        "Exported {}: {}x{} ({} mip level(s))",
-        path.display(),
-        texture.width,
-        texture.height,
-        texture.mips.len()
-    );
     Ok(())
 }
 
@@ -314,5 +358,32 @@ fn sanitize_name(name: &str, index: usize) -> String {
         format!("texture_{index}")
     } else {
         cleaned
+    }
+}
+
+fn unique_stem(name: &str, index: usize, used: &mut std::collections::HashSet<String>) -> String {
+    let base = sanitize_name(name, index);
+    let mut stem = base.clone();
+    let mut suffix = 1usize;
+    while !used.insert(stem.to_ascii_lowercase()) {
+        stem = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    stem
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unique_stem;
+    use std::collections::HashSet;
+
+    #[test]
+    fn unique_stem_avoids_overwriting_prebuilt_suffixed_names() {
+        let mut used = HashSet::new();
+        assert_eq!(unique_stem("Tex_1", 0, &mut used), "Tex_1");
+        assert_eq!(unique_stem("Tex", 1, &mut used), "Tex");
+        assert_eq!(unique_stem("tex", 2, &mut used), "tex_2");
+        assert_eq!(unique_stem("Tex", 3, &mut used), "Tex_3");
+        assert_eq!(used.len(), 4);
     }
 }

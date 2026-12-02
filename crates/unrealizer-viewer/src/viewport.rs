@@ -7,7 +7,10 @@ use eframe::egui::{self, Align2, Color32, FontId, Pos2, Sense, Stroke, Vec2};
 use glam::Vec3;
 
 use crate::camera::{unreal_to_render, OrbitCamera};
-use crate::render::{RenderOptions, ViewMode, ViewportRenderer};
+use crate::prefs::{LookUpdate, ViewerPrefs};
+use crate::render::{
+    is_light_background, BackdropPreset, RenderOptions, ViewMode, ViewportRenderer,
+};
 use crate::scene::Scene;
 use crate::theme;
 
@@ -32,18 +35,81 @@ impl Viewport {
 
     /// Toolbar strip shown above the viewport, UE-style.
     pub fn toolbar(&mut self, ui: &mut egui::Ui, scene: &Scene) {
-        ui.horizontal(|ui| {
+        let _ = self.toolbar_with_prefs(ui, scene, None);
+    }
+
+    /// Toolbar strip with optional saved look/lighting controls; returns
+    /// [`LookUpdate`] indicating whether options changed or should flush to disk.
+    pub fn toolbar_with_prefs(
+        &mut self,
+        ui: &mut egui::Ui,
+        scene: &Scene,
+        mut prefs: Option<&mut ViewerPrefs>,
+    ) -> LookUpdate {
+        let mut out = LookUpdate::default();
+        ui.horizontal_wrapped(|ui| {
+            let prev_mode = self.options.mode;
             egui::ComboBox::from_id_salt("view_mode")
                 .selected_text(format!("💡 {}", self.options.mode.label()))
-                .width(130.0)
+                .width(135.0)
                 .show_ui(ui, |ui| {
                     for mode in ViewMode::ALL {
                         ui.selectable_value(&mut self.options.mode, mode, mode.label());
                     }
                 });
+            if self.options.mode != prev_mode {
+                if let Some(p) = &mut prefs {
+                    p.view_mode = self.options.mode;
+                }
+                out.changed = true;
+                out.commit = true;
+            }
+
+            if let Some(p) = &mut prefs {
+                ui.separator();
+                let prev_bg = p.backdrop;
+                egui::ComboBox::from_id_salt("backdrop_preset")
+                    .selected_text(format!("🖼 {}", p.backdrop.label()))
+                    .width(145.0)
+                    .show_ui(ui, |ui| {
+                        for preset in BackdropPreset::ALL {
+                            ui.selectable_value(&mut p.backdrop, preset, preset.label());
+                        }
+                    });
+                if p.backdrop != prev_bg {
+                    out.changed = true;
+                    out.commit = true;
+                }
+
+                ui.menu_button(format!("☀ {:.0}%", p.exposure * 100.0), |ui| {
+                    ui.set_min_width(220.0);
+                    let sub = p.draw_look_controls(ui, p.theme);
+                    out.changed |= sub.changed;
+                    out.commit |= sub.commit;
+                });
+            }
+
             ui.separator();
-            ui.toggle_value(&mut self.options.show_grid, "⊞ Grid");
-            ui.toggle_value(&mut self.options.show_bones, "💀 Skeleton");
+            if ui
+                .toggle_value(&mut self.options.show_grid, "⊞ Grid")
+                .changed()
+            {
+                if let Some(p) = &mut prefs {
+                    p.show_grid = self.options.show_grid;
+                }
+                out.changed = true;
+                out.commit = true;
+            }
+            if ui
+                .toggle_value(&mut self.options.show_bones, "💀 Skeleton")
+                .changed()
+            {
+                if let Some(p) = &mut prefs {
+                    p.show_bones = self.options.show_bones;
+                }
+                out.changed = true;
+                out.commit = true;
+            }
             ui.separator();
             if ui
                 .button("⛶ Frame")
@@ -57,6 +123,7 @@ impl Viewport {
                 self.frame_scene(scene);
             }
         });
+        out
     }
 
     /// Draw the viewport filling the available space.
@@ -94,17 +161,22 @@ impl Viewport {
                 );
             }
             _ => {
-                painter.rect_filled(rect, 0.0, theme::BG_DEEP);
+                painter.rect_filled(rect, 0.0, theme::bg_deep());
             }
         }
 
+        let overlay_ink = if is_light_background(self.options.background) {
+            Color32::from_rgb(0x18, 0x1C, 0x24)
+        } else {
+            Color32::from_rgb(0xD8, 0xDF, 0xEB)
+        };
         if scene.models().is_empty() {
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 "Pick a mesh in the Content Browser, or drop a package / .gltf here",
                 FontId::proportional(14.0),
-                theme::TEXT_DIM,
+                overlay_ink,
             );
         }
         self.draw_axis_gizmo(&painter, rect);
@@ -113,7 +185,7 @@ impl Viewport {
             Align2::RIGHT_BOTTOM,
             "LMB orbit · RMB/MMB pan · RMB+WASD fly · wheel zoom · F frame",
             FontId::proportional(11.0),
-            theme::TEXT_DIM,
+            overlay_ink,
         );
     }
 

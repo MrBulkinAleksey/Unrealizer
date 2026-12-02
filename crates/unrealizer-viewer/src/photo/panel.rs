@@ -351,16 +351,16 @@ impl PhotoPanel {
         painter.rect_stroke(
             shown,
             0.0,
-            egui::Stroke::new(1.0, theme::BG_HOVER),
+            egui::Stroke::new(1.0, theme::bg_hover()),
             egui::StrokeKind::Outside,
         );
         let label = match &self.preview_error {
-            Some(e) => RichText::new(format!("⚠ {e}")).color(theme::ERROR),
+            Some(e) => RichText::new(format!("⚠ {e}")).color(theme::error()),
             None => RichText::new(format!(
                 "📷 Photo preview · {}×{} · drag to orbit, wheel to zoom",
                 self.settings.width, self.settings.height
             ))
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
         };
         painter.text(
             rect.left_top() + egui::vec2(10.0, 8.0),
@@ -368,9 +368,9 @@ impl PhotoPanel {
             label.text(),
             egui::FontId::proportional(11.5),
             if self.preview_error.is_some() {
-                theme::ERROR
+                theme::error()
             } else {
-                theme::TEXT_DIM
+                theme::text_dim()
             },
         );
     }
@@ -423,7 +423,7 @@ impl PhotoPanel {
                  Pause the animation bar on the pose you want.",
             )
             .size(11.0)
-            .color(theme::TEXT_DIM),
+            .color(theme::text_dim()),
         );
         ui.add_space(4.0);
 
@@ -520,11 +520,11 @@ impl PhotoPanel {
                     Some(a) => format!("{a} at {:.2}s", pose.time),
                     None => "Bind pose".into(),
                 };
-                ui.label(RichText::new(text).color(theme::TEXT_BRIGHT));
+                ui.label(RichText::new(text).color(theme::text_bright()));
                 ui.label(
                     RichText::new("Use the animation bar under the viewport: pick, pause, scrub.")
                         .size(10.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             });
 
@@ -608,7 +608,7 @@ impl PhotoPanel {
                         ui.label(
                             RichText::new("PNG keeps an alpha channel")
                                 .size(10.5)
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                     }
                 }
@@ -620,7 +620,7 @@ impl PhotoPanel {
                 ui.label(
                     RichText::new("Stand your character in a level (UT99 .unr) at a player start.")
                         .size(10.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
                 ui.horizontal(|ui| {
                     ui.add(

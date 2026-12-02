@@ -44,7 +44,9 @@ impl LoadedPackage {
     /// beside it), or a zen package extracted from an IoStore container
     /// (class names then need the game's `global.utoc`: use [`GameFiles`]).
     pub fn open(path: &Path) -> Result<Self> {
-        let bulk = std::fs::read(path.with_extension("ubulk")).ok();
+        let bulk = std::fs::read(path.with_extension("ubulk"))
+            .or_else(|_| std::fs::read(path.with_extension("uptnl")))
+            .ok();
         let head = std::fs::read(path)?;
         if is_zen_package(&head) {
             let z = parse_zen(&head, None)?;
@@ -118,15 +120,9 @@ impl GameFiles {
                 files.push(i.clone());
             }
         }
-        // Base archives first, patches (`_P`) last so they override.
-        files.sort_by_key(|p| {
-            let s = p
-                .file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .to_ascii_lowercase();
-            (s.ends_with("_p"), p.clone())
-        });
+        // Base archives first, patches (`_P`) last so they override, using
+        // natural numeric ordering on patch indices (_1_P < _2_P < _10_P).
+        files.sort_by_key(|p| archive_sort_key(p));
         let mut vfs = Self {
             archives: Vec::new(),
             entries: BTreeMap::new(),
@@ -203,24 +199,48 @@ impl GameFiles {
         self.entries.values()
     }
 
-    /// Finds a file by exact path, case-insensitively, or by `/Game/...`
-    /// package path, or by unique path suffix.
+    /// Finds a file by exact path, case-insensitively, or by `/Game/...`,
+    /// `/Engine/...`, or plugin mount paths, or by unique path suffix.
     pub fn find(&self, path: &str) -> Option<&VfsEntry> {
         let p = path
             .replace('\\', "/")
             .trim_start_matches('/')
             .to_ascii_lowercase();
+        if p.is_empty() {
+            return None;
+        }
         if let Some(e) = self.entries.get(&p) {
             return Some(e);
         }
-        let p = p
-            .strip_prefix("game/")
-            .map(|r| format!("content/{r}"))
-            .unwrap_or(p);
+        let is_game = p.starts_with("game/");
+        let candidates = virtual_mount_candidates(&p);
+        for cand in &candidates {
+            if let Some(e) = self.entries.get(cand) {
+                return Some(e);
+            }
+        }
+        for cand in &candidates {
+            let tail = format!("/{cand}");
+            if let Some((_, e)) = self
+                .entries
+                .iter()
+                .find(|(k, _)| k.ends_with(&tail) && !(is_game && k.starts_with("engine/")))
+            {
+                return Some(e);
+            }
+        }
         let tail = format!("/{p}");
-        let mut hits = self.entries.iter().filter(|(k, _)| k.ends_with(&tail));
-        let first = hits.next()?;
-        Some(first.1)
+        self.entries
+            .iter()
+            .find(|(k, _)| k.ends_with(&tail))
+            .map(|(_, e)| e)
+    }
+
+    /// True if the mounted archives appear to be Unreal Tournament 4 (`UnrealTournament/Content/...`).
+    pub fn detect_ut4(&self) -> bool {
+        self.entries
+            .keys()
+            .any(|k| k.starts_with("unrealtournament/content/"))
     }
 
     pub fn read(&self, path: &str) -> Result<Vec<u8>> {
@@ -262,7 +282,10 @@ impl GameFiles {
             .ok_or_else(|| ParseError::Unsupported(format!("no package {path} in the archives")))?
             .clone();
         let stem = &entry.path[..entry.path.rfind('.').unwrap_or(entry.path.len())];
-        let bulk = self.read(&format!("{stem}.ubulk")).ok();
+        let bulk = self
+            .read(&format!("{stem}.ubulk"))
+            .or_else(|_| self.read(&format!("{stem}.uptnl")))
+            .ok();
         let mut data = self.read(&entry.path)?;
         if is_zen_package(&data) {
             let z = parse_zen(&data, self.script_objects.as_ref())?;
@@ -290,9 +313,136 @@ impl GameFiles {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum NatSeg {
+    Text(String),
+    Num(u64),
+}
+
+fn natural_key(s: &str) -> Vec<NatSeg> {
+    let mut out = Vec::new();
+    let mut buf = String::new();
+    let mut digits = false;
+    for c in s.chars() {
+        let is_d = c.is_ascii_digit();
+        if !buf.is_empty() && is_d != digits {
+            if digits {
+                out.push(NatSeg::Num(buf.parse().unwrap_or(u64::MAX)));
+            } else {
+                out.push(NatSeg::Text(std::mem::take(&mut buf)));
+            }
+            buf.clear();
+        }
+        digits = is_d;
+        buf.push(c);
+    }
+    if !buf.is_empty() {
+        if digits {
+            out.push(NatSeg::Num(buf.parse().unwrap_or(u64::MAX)));
+        } else {
+            out.push(NatSeg::Text(buf));
+        }
+    }
+    out
+}
+
+fn archive_sort_key(p: &Path) -> (bool, Vec<NatSeg>, PathBuf) {
+    let stem = p
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    (stem.ends_with("_p"), natural_key(&stem), p.to_path_buf())
+}
+
+fn virtual_mount_candidates(p: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(rest) = p.strip_prefix("game/") {
+        out.push(format!("content/{rest}"));
+    } else if let Some(rest) = p.strip_prefix("engine/") {
+        out.push(format!("engine/content/{rest}"));
+        out.push(format!("engine/{rest}"));
+    } else if let Some((mount, rest)) = p.split_once('/') {
+        if !matches!(mount, "content" | "plugins") {
+            out.push(format!("{mount}/content/{rest}"));
+            out.push(format!("plugins/{mount}/content/{rest}"));
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_vfs(paths: &[&str]) -> GameFiles {
+        let mut entries = BTreeMap::new();
+        for &p in paths {
+            entries.insert(
+                p.to_ascii_lowercase(),
+                VfsEntry {
+                    path: p.to_string(),
+                    size: 16,
+                    archive: 0,
+                },
+            );
+        }
+        GameFiles {
+            archives: Vec::new(),
+            entries,
+            script_objects: None,
+            skipped: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn resolves_game_engine_and_plugin_mount_paths() {
+        let vfs = test_vfs(&[
+            "UnrealTournament/Content/RestrictedAssets/Crate.uasset",
+            "Engine/Content/EngineMaterials/DefaultMaterial.uasset",
+            "UnrealTournament/Plugins/SamplePlugin/Content/Props/Chair.uasset",
+        ]);
+        assert_eq!(
+            vfs.find("/Game/RestrictedAssets/Crate.uasset")
+                .map(|e| e.path.as_str()),
+            Some("UnrealTournament/Content/RestrictedAssets/Crate.uasset")
+        );
+        assert_eq!(
+            vfs.find("/Engine/EngineMaterials/DefaultMaterial.uasset")
+                .map(|e| e.path.as_str()),
+            Some("Engine/Content/EngineMaterials/DefaultMaterial.uasset")
+        );
+        assert_eq!(
+            vfs.find("/SamplePlugin/Props/Chair.uasset")
+                .map(|e| e.path.as_str()),
+            Some("UnrealTournament/Plugins/SamplePlugin/Content/Props/Chair.uasset")
+        );
+        assert!(vfs.detect_ut4());
+    }
+
+    #[test]
+    fn natural_patch_sort_orders_numeric_patches_after_base() {
+        let mut paks = vec![
+            PathBuf::from("pakchunk0_10_P.pak"),
+            PathBuf::from("pakchunk0_2_P.pak"),
+            PathBuf::from("pakchunk0_1_P.pak"),
+            PathBuf::from("pakchunk0.pak"),
+        ];
+        paks.sort_by_key(|p| archive_sort_key(p));
+        let names: Vec<_> = paks
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "pakchunk0.pak",
+                "pakchunk0_1_P.pak",
+                "pakchunk0_2_P.pak",
+                "pakchunk0_10_P.pak",
+            ]
+        );
+    }
 
     #[test]
     fn mounts_a_folder_of_paks_and_reads_by_suffix() {

@@ -13,11 +13,19 @@ use super::static_mesh::{
 };
 use crate::binary::BinaryReader;
 use crate::error::{ParseError, Result};
-use crate::ir::{IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
+use crate::ir::{
+    IrBone, IrInfluence, IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrSkeleton, IrVertex,
+};
 use crate::package::{ExportEntry, Package};
 
-/// `FSkeletalMeshCustomVersion` the engine shipped with.
+/// `FSkeletalMeshCustomVersion` the engine shipped with (`D78A4A00-E858-4697-BAA8-19B5487D46B4`).
 fn skel_ver(ctx: &Ctx) -> u8 {
+    if let Some(cv) = ctx.custom_version(0xD78A4A00, 0xE8584697, 0xBAA819B5, 0x487D46B4) {
+        return cv.clamp(0, 255) as u8;
+    }
+    if ctx.ver.is_ut4() {
+        return 5;
+    }
     let v = |a, b| ctx.at_least(a, b);
     if v(4, 26) {
         18
@@ -76,7 +84,7 @@ pub fn read_skeletal_mesh(
     let materials = read_materials(&mut r, &ctx)?;
 
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
-    read_ref_skeleton(&mut r, &ctx, &mut mesh)?;
+    read_ref_skeleton_into(&mut r, &ctx, &mut mesh.skeleton)?;
 
     let sv = skel_ver(&ctx);
     if sv < 4 {
@@ -91,13 +99,25 @@ pub fn read_skeletal_mesh(
         ue4: ctx.ue4,
     };
     let lod = if sv < 12 {
+        let lod_pos = r.position();
         let n = r.read_i32()?;
         if count(&r, n, 8)? == 0 {
             return Err(ParseError::Unsupported(
                 "this SkeletalMesh has no LODs".into(),
             ));
         }
-        read_lod_presplit(&mut r, &ctx, sv)?
+        match read_lod_presplit(&mut r, &ctx, sv) {
+            Ok(lod) => lod,
+            Err(err) if sv == 9 && !ctx.ver.is_ut4() => {
+                r.seek(lod_pos);
+                let n2 = r.read_i32()?;
+                if count(&r, n2, 8)? == 0 {
+                    return Err(err);
+                }
+                read_lod_presplit(&mut r, &ctx, 5).map_err(|_| err)?
+            }
+            Err(err) => return Err(err),
+        }
     } else {
         let cooked = r.read_bool32()?;
         let n = r.read_i32()?;
@@ -142,13 +162,20 @@ fn read_materials(r: &mut BinaryReader, ctx: &Ctx) -> Result<Vec<i32>> {
     Ok(out)
 }
 
-fn read_ref_skeleton(r: &mut BinaryReader, ctx: &Ctx, mesh: &mut IrSkeletalMesh) -> Result<()> {
+pub(crate) fn read_ref_skeleton_into(
+    r: &mut BinaryReader,
+    ctx: &Ctx,
+    skeleton: &mut IrSkeleton,
+) -> Result<()> {
     let n = r.read_i32()?;
     let n = count(r, n, 12)?;
     let mut bones = Vec::with_capacity(n);
     for _ in 0..n {
         let name = ctx.name(r)?;
         let parent = r.read_i32()?;
+        if ctx.ue4 < 310 {
+            r.skip(4)?; // FColor before VER_UE4_REFERENCE_SKELETON_REFACTOR
+        }
         bones.push(IrBone::new(name, parent));
     }
     let poses = r.read_i32()?;
@@ -171,13 +198,15 @@ fn read_ref_skeleton(r: &mut BinaryReader, ctx: &Ctx, mesh: &mut IrSkeletalMesh)
         b.bind_translation = t;
         b.bind_scale = s;
     }
-    let m = r.read_i32()?;
-    r.skip(count(r, m, 12)? * 12)?; // FinalNameToIndexMap
+    if ctx.ue4 >= 310 {
+        let m = r.read_i32()?;
+        r.skip(count(r, m, 12)? * 12)?; // FinalNameToIndexMap
+    }
     if let Some(root) = bones.first_mut() {
         root.parent = -1;
     }
     for b in bones {
-        mesh.skeleton.add_bone(b);
+        skeleton.add_bone(b);
     }
     Ok(())
 }

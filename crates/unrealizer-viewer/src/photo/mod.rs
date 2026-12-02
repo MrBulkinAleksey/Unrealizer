@@ -974,6 +974,7 @@ impl PhotoRenderer {
             show_bones: false,
             background: [0.0; 3],
             lighting,
+            exposure: 1.0,
         };
         let raw = self
             .gpu

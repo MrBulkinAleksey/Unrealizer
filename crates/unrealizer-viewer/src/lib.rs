@@ -19,6 +19,7 @@ pub mod camera;
 pub mod loaders;
 pub mod mapbuilder;
 pub mod photo;
+pub mod prefs;
 pub mod print_panel;
 pub mod render;
 pub mod scene;

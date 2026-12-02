@@ -204,6 +204,221 @@ pub fn load_ue3_closure(
     Ok(closure)
 }
 
+/// Load a named UE4/UE5 `SkeletalMesh` (first one when `mesh_name` is `None`)
+/// from an already-opened [`crate::archive::LoadedPackage`], resolving its
+/// materials and textures via `load_pkg`.
+pub fn load_ue45_closure_from_loaded<F>(
+    source: CharacterSource,
+    lp: &crate::archive::LoadedPackage,
+    mesh_name: Option<&str>,
+    mut load_pkg: F,
+) -> Result<CharacterClosure>
+where
+    F: FnMut(&str) -> Result<crate::archive::LoadedPackage>,
+{
+    let export = lp
+        .package
+        .exports
+        .iter()
+        .filter(|e| export_class_name(&lp.package, e).eq_ignore_ascii_case("SkeletalMesh"))
+        .find(|e| mesh_name.is_none_or(|n| e.object_name.eq_ignore_ascii_case(n)))
+        .ok_or_else(|| crate::error::ParseError::MissingExport {
+            name: mesh_name.unwrap_or("SkeletalMesh").into(),
+        })?;
+    let mesh = crate::assets::ue45::skeletal_mesh::read_skeletal_mesh(
+        &lp.package,
+        export,
+        &lp.data,
+        lp.bulk.as_deref(),
+    )?;
+    let mut character = IrCharacter::new(mesh.name.clone());
+    character.skeleton = mesh.skeleton.clone();
+    character.mesh = mesh;
+    character.sync_mesh_skeleton();
+
+    let mut closure = CharacterClosure::new(source, character);
+    closure.manifest.entries.push(ClosureManifestEntry {
+        source_name: closure.character.name.clone(),
+        source_class: "SkeletalMesh".into(),
+        required: true,
+        target_name: Some(closure.character.name.clone()),
+        status: "resolved".into(),
+    });
+
+    let mut cache = crate::assets::ue45::material::MaterialCache::default();
+    let res = crate::assets::ue45::material::resolve_mesh_materials_cached(
+        lp,
+        &closure.character.mesh,
+        &mut cache,
+        &mut load_pkg,
+    );
+    let slots = closure
+        .character
+        .mesh
+        .materials
+        .len()
+        .max(res.materials.len());
+    closure.materials = vec![None; slots];
+    closure.textures = vec![None; slots];
+    closure.normal_textures = vec![None; slots];
+    for (i, ((mat, dtex), ntex)) in res
+        .materials
+        .into_iter()
+        .zip(res.diffuse_textures)
+        .zip(res.normal_textures)
+        .enumerate()
+    {
+        let status = if dtex.is_some() {
+            "resolved"
+        } else {
+            "material-only"
+        };
+        closure.manifest.entries.push(ClosureManifestEntry {
+            source_name: mat.name.clone(),
+            source_class: "Material".into(),
+            required: false,
+            target_name: mat.base_color_map.clone(),
+            status: status.into(),
+        });
+        closure.materials[i] = Some(mat);
+        closure.textures[i] = dtex;
+        closure.normal_textures[i] = ntex;
+    }
+    Ok(closure)
+}
+
+fn validate_content_rel(rel: &str) -> Result<std::path::PathBuf> {
+    if rel.is_empty() || rel.contains('\\') {
+        return Err(crate::error::ParseError::Unsupported(format!(
+            "unsafe relative package path: {rel}"
+        )));
+    }
+    let mut out = std::path::PathBuf::new();
+    for c in std::path::Path::new(rel).components() {
+        match c {
+            std::path::Component::Normal(s) => out.push(s),
+            _ => {
+                return Err(crate::error::ParseError::Unsupported(format!(
+                    "unsafe relative package path: {rel}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn find_case_insensitive(
+    base: &std::path::Path,
+    rel: &std::path::Path,
+) -> Option<std::path::PathBuf> {
+    if base.join(rel).is_file() {
+        return Some(base.join(rel));
+    }
+    let mut cur = base.to_path_buf();
+    for comp in rel.components() {
+        let want = comp.as_os_str().to_str()?;
+        let entries = std::fs::read_dir(&cur).ok()?;
+        let hit = entries.flatten().find(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(want))
+        })?;
+        cur = hit.path();
+    }
+    cur.is_file().then_some(cur)
+}
+
+fn open_with_package_ext(
+    base: &std::path::Path,
+    rel: &std::path::Path,
+) -> Option<crate::archive::LoadedPackage> {
+    let exact = base.join(rel);
+    if let Some(found) = find_case_insensitive(base, rel) {
+        if let Ok(lp) = crate::archive::LoadedPackage::open(&found) {
+            return Some(lp);
+        }
+    }
+    let _ = exact;
+    for ext in [".uasset", ".umap"] {
+        let mut with_ext = rel.as_os_str().to_os_string();
+        with_ext.push(ext);
+        if let Some(found) = find_case_insensitive(base, std::path::Path::new(&with_ext)) {
+            if let Ok(lp) = crate::archive::LoadedPackage::open(&found) {
+                return Some(lp);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a cooked `/Game/...` or `/Engine/...` package reference relative to
+/// an ancestor `Content/` directory on disk, validating every path component and
+/// appending `.uasset`/`.umap` without corrupting stems containing dots.
+pub fn open_relative_content_package(
+    content_root: Option<&std::path::Path>,
+    pkg_path: &str,
+) -> Result<crate::archive::LoadedPackage> {
+    let Some(root) = content_root else {
+        return Err(crate::error::ParseError::Unsupported(format!(
+            "cannot resolve {pkg_path} without a Content folder"
+        )));
+    };
+    let lower = pkg_path.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("/game/") {
+        let orig_rel = &pkg_path["/game/".len()..];
+        let sub = validate_content_rel(orig_rel)?;
+        let _ = rest;
+        if let Some(lp) = open_with_package_ext(root, &sub) {
+            return Ok(lp);
+        }
+        let mut fallback = root.join(&sub);
+        let mut os = fallback.as_os_str().to_os_string();
+        os.push(".uasset");
+        fallback = std::path::PathBuf::from(os);
+        return crate::archive::LoadedPackage::open(&fallback);
+    }
+    if lower.starts_with("/engine/") {
+        let orig_rel = &pkg_path["/engine/".len()..];
+        let sub = validate_content_rel(orig_rel)?;
+        if let Some(proj) = root.parent() {
+            for base in [
+                proj.join("Engine/Content"),
+                proj.parent()
+                    .map(|g| g.join("Engine/Content"))
+                    .unwrap_or_default(),
+            ] {
+                if !base.as_os_str().is_empty() {
+                    if let Some(lp) = open_with_package_ext(&base, &sub) {
+                        return Ok(lp);
+                    }
+                }
+            }
+        }
+    }
+    Err(crate::error::ParseError::Unsupported(format!(
+        "cannot resolve external package {pkg_path} without --game"
+    )))
+}
+
+/// Load a named UE4/UE5 `SkeletalMesh` closure from a `.uasset` on disk,
+/// resolving `/Game/...` material and texture references against an ancestor
+/// `Content/` directory when one exists.
+pub fn load_ue45_closure(
+    source: CharacterSource,
+    package_path: &std::path::Path,
+    mesh_name: Option<&str>,
+) -> Result<CharacterClosure> {
+    let lp = crate::archive::LoadedPackage::open(package_path)?;
+    let content_root = package_path.ancestors().find(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("content"))
+    });
+    load_ue45_closure_from_loaded(source, &lp, mesh_name, |pkg_path| {
+        open_relative_content_package(content_root, pkg_path)
+    })
+}
+
 /// Load a named UE1 skeletal character (`SkeletalMesh` + `Animation`/`MeshAnimation`,
 /// e.g. UT99 Bonus Pack 4 `SkeletalChars.u`) plus per-slot textures.
 pub fn load_ue1_skeletal_closure(
@@ -714,6 +929,8 @@ pub fn load_golem_closure(
         character,
         material_slots,
         skeleton_warning,
+        static_mesh_attachments,
+        bone_bind_world_pos,
         ..
     } = golem::read_golem_character(&primary, asset_name, &extra_refs)?;
 
@@ -750,14 +967,42 @@ pub fn load_golem_closure(
         });
     }
 
+    let golem_dirs = g_collect_golem_dirs(&abs_source, search_dirs);
     resolve_golem_slots(
         &mut closure,
         &abs_source,
         &material_slots,
         skin_packages,
-        search_dirs,
+        &golem_dirs,
     );
+    if !static_mesh_attachments.is_empty() {
+        attach_golem_static_meshes(
+            &mut closure,
+            &static_mesh_attachments,
+            &bone_bind_world_pos,
+            &golem_dirs,
+        );
+    }
     Ok(closure)
+}
+
+fn g_collect_golem_dirs(
+    abs_source: &std::path::Path,
+    search_dirs: &[std::path::PathBuf],
+) -> Vec<std::path::PathBuf> {
+    let mut dirs = search_dirs.to_vec();
+    let mut cur = abs_source.parent();
+    for _ in 0..5 {
+        let Some(dir) = cur else { break };
+        for sub in ["StaticMeshes", "staticmeshes", "textures", "Textures"] {
+            let cand = dir.join(sub);
+            if cand.is_dir() && !dirs.contains(&cand) {
+                dirs.push(cand);
+            }
+        }
+        cur = dir.parent();
+    }
+    dirs
 }
 
 fn discover_golem_companions(
@@ -774,6 +1019,29 @@ fn discover_golem_companions(
     if let Some(grand) = parent.parent() {
         dirs.push(grand.join("Biped"));
         dirs.push(grand.to_path_buf());
+        // Cross-category siblings under Meshes/{Characters,Creatures,Weapons,Decorations}
+        // when an imported object name prefix matches a sibling subfolder (e.g. KaiTransformation -> Creatures/Tosc).
+        if let Some(meshes_root) = grand.parent() {
+            for cat in ["Creatures", "Characters", "Decorations", "Weapons"] {
+                let cat_dir = meshes_root.join(cat);
+                if let Ok(subs) = std::fs::read_dir(&cat_dir) {
+                    for sub in subs.flatten() {
+                        let sp = sub.path();
+                        if !sp.is_dir() || dirs.contains(&sp) {
+                            continue;
+                        }
+                        let sub_low = sub.file_name().to_string_lossy().to_ascii_lowercase();
+                        let matches_import = !sub_low.is_empty()
+                            && imported_objects
+                                .iter()
+                                .any(|(n, _)| n.to_ascii_lowercase().starts_with(&sub_low));
+                        if matches_import {
+                            dirs.push(sp);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     let mut candidates = Vec::new();
@@ -813,7 +1081,7 @@ fn discover_golem_companions(
         let exact_script = !stem.is_empty()
             && imported_scripts.iter().any(|s| {
                 let sl = s.to_ascii_lowercase();
-                sl.starts_with(&stem) || stem.contains(&sl)
+                !sl.is_empty() && (sl.starts_with(&stem) || stem.contains(&sl))
             });
         let anim_like = stem.contains("anim");
         let rank = if exact_obj {
@@ -1040,5 +1308,220 @@ fn resolve_golem_slots(
         );
         closure.materials.push(Some(material));
         closure.textures.push(resolved);
+    }
+}
+
+/// Resolve Unreal II `AttachStaticMesh` parts (`.usx` `StaticMesh` objects) onto
+/// their target skeleton bones. Replace dummy `<=3`-vertex placeholder rigs cleanly
+/// once at least one static-mesh part attaches successfully.
+fn attach_golem_static_meshes(
+    closure: &mut CharacterClosure,
+    attachments: &[crate::assets::golem::GolemStaticMeshAttachment],
+    bone_bind_world_pos: &[[f32; 3]],
+    search_dirs: &[std::path::PathBuf],
+) {
+    use crate::convert::map::{load_static_mesh, PackageSearch};
+    use crate::ir::{IrInfluence, IrMeshMaterial, IrMeshSection, IrVertex};
+
+    let mut search = PackageSearch::new(search_dirs.to_vec());
+    let mut usx_cache: std::collections::HashMap<String, Option<(Package, Vec<u8>)>> =
+        std::collections::HashMap::new();
+
+    let is_dummy =
+        closure.character.mesh.vertices.len() <= 3 && closure.character.mesh.indices.len() <= 3;
+    let fallback_slot = closure
+        .textures
+        .iter()
+        .position(Option::is_some)
+        .map(|i| i as i32);
+
+    let mut new_verts: Vec<IrVertex> = Vec::new();
+    let mut new_indices: Vec<u32> = Vec::new();
+    let mut new_sections: Vec<IrMeshSection> = Vec::new();
+    let base_vertex = if is_dummy {
+        0u32
+    } else {
+        closure.character.mesh.vertices.len() as u32
+    };
+    let base_index = if is_dummy {
+        0u32
+    } else {
+        closure.character.mesh.indices.len() as u32
+    };
+    let mut attached_count = 0usize;
+
+    for att in attachments {
+        let mut parts = att.static_mesh_path.split('.');
+        let Some(pkg_name) = parts.next().filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(mesh_name) = att
+            .static_mesh_path
+            .rsplit('.')
+            .next()
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let key = pkg_name.to_ascii_lowercase();
+        if !usx_cache.contains_key(&key) {
+            let loaded = search.take(pkg_name);
+            usx_cache.insert(key.clone(), loaded);
+        }
+        let Some(Some((ref usx_pkg, ref usx_data))) = usx_cache.get(&key) else {
+            closure.manifest.entries.push(ClosureManifestEntry {
+                source_name: att.static_mesh_path.clone(),
+                source_class: "StaticMesh".into(),
+                required: false,
+                target_name: None,
+                status: "unresolved (package not found)".into(),
+            });
+            continue;
+        };
+        let Ok(sm) = load_static_mesh(usx_pkg, usx_data, mesh_name, &mut search) else {
+            closure.manifest.entries.push(ClosureManifestEntry {
+                source_name: att.static_mesh_path.clone(),
+                source_class: "StaticMesh".into(),
+                required: false,
+                target_name: None,
+                status: "unresolved (mesh not found)".into(),
+            });
+            continue;
+        };
+        if sm.mesh.vertices.is_empty() || sm.mesh.indices.is_empty() {
+            continue;
+        }
+
+        let bone_idx = match closure
+            .character
+            .skeleton
+            .bones
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(&att.node_name))
+        {
+            Some(i) => i,
+            None => {
+                closure.report.defaulted(format!(
+                    "attachment bone `{}` not found for `{}`; bound to root bone",
+                    att.node_name, att.static_mesh_path
+                ));
+                0
+            }
+        };
+        let bp = bone_bind_world_pos
+            .get(bone_idx)
+            .copied()
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let infl = vec![IrInfluence {
+            bone: bone_idx as u32,
+            weight: 1.0,
+        }];
+
+        let v_offset = base_vertex + new_verts.len() as u32;
+        for v in &sm.mesh.vertices {
+            // StaticMesh (+X forward, +Y right, +Z up) -> Golem facing (+Y forward, -X right, +Z up).
+            new_verts.push(IrVertex {
+                position: [
+                    bp[0] - v.position[1],
+                    bp[1] + v.position[0],
+                    bp[2] + v.position[2],
+                ],
+                normal: [-v.normal[1], v.normal[0], v.normal[2]],
+                tangent: v.tangent.map(|[x, y, z, sign]| [-y, x, z, sign]),
+                uv: v.uv,
+                influences: infl.clone(),
+            });
+        }
+
+        let i_offset = base_index + new_indices.len() as u32;
+        new_indices.extend(sm.mesh.indices.iter().map(|&idx| v_offset + idx));
+
+        // Map StaticMesh sections onto resolved `.usx` textures or fall back to the
+        // `.gem` blueprint's resolved primary texture slot.
+        let mut slot_remap: Vec<i32> = Vec::with_capacity(sm.textures.len().max(1));
+        for si in 0..sm.textures.len().max(1) {
+            let tex = sm.textures.get(si).and_then(|t| t.clone());
+            if let Some(t) = tex {
+                let new_slot = closure.textures.len();
+                let mat_name = sm
+                    .materials
+                    .get(si)
+                    .and_then(|m| m.as_ref())
+                    .map(|m| m.name.clone())
+                    .unwrap_or_else(|| format!("attach_{new_slot}_{mesh_name}"));
+                let mat = translate_legacy_to_pbr(&mat_name, Some(t.clone()), None, None, 0, false);
+                closure.textures.push(Some(t));
+                closure.materials.push(Some(mat));
+                closure.character.mesh.materials.push(IrMeshMaterial {
+                    poly_flags: 0,
+                    texture_ref: 0,
+                    skin_index: new_slot as i32,
+                });
+                slot_remap.push(new_slot as i32);
+            } else if let Some(fb) = fallback_slot {
+                slot_remap.push(fb);
+            } else {
+                let new_slot = closure.textures.len();
+                let mat = translate_legacy_to_pbr(
+                    &format!("attach_{new_slot}_{mesh_name}"),
+                    None,
+                    None,
+                    None,
+                    0,
+                    false,
+                );
+                closure.textures.push(None);
+                closure.materials.push(Some(mat));
+                closure.character.mesh.materials.push(IrMeshMaterial {
+                    poly_flags: 0,
+                    texture_ref: 0,
+                    skin_index: new_slot as i32,
+                });
+                slot_remap.push(new_slot as i32);
+            }
+        }
+
+        if sm.mesh.sections.is_empty() {
+            new_sections.push(IrMeshSection {
+                material_index: slot_remap.first().copied().unwrap_or(0),
+                first_index: i_offset,
+                index_count: sm.mesh.indices.len() as u32,
+            });
+        } else {
+            for sec in &sm.mesh.sections {
+                let mapped = usize::try_from(sec.material_index)
+                    .ok()
+                    .and_then(|i| slot_remap.get(i).copied())
+                    .unwrap_or_else(|| slot_remap.first().copied().unwrap_or(0));
+                new_sections.push(IrMeshSection {
+                    material_index: mapped,
+                    first_index: i_offset + sec.first_index,
+                    index_count: sec.index_count,
+                });
+            }
+        }
+
+        attached_count += 1;
+        closure.manifest.entries.push(ClosureManifestEntry {
+            source_name: att.static_mesh_path.clone(),
+            source_class: "StaticMesh".into(),
+            required: false,
+            target_name: Some(att.node_name.clone()),
+            status: "resolved".into(),
+        });
+    }
+
+    if attached_count > 0 {
+        if is_dummy {
+            closure.character.mesh.vertices = new_verts;
+            closure.character.mesh.indices = new_indices;
+            closure.character.mesh.sections = new_sections;
+        } else {
+            closure.character.mesh.vertices.extend(new_verts);
+            closure.character.mesh.indices.extend(new_indices);
+            closure.character.mesh.sections.extend(new_sections);
+        }
+        closure.character.sync_mesh_skeleton();
     }
 }
