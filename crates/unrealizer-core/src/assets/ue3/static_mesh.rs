@@ -22,6 +22,7 @@ pub struct Ue3StaticMesh {
     pub mesh: IrSkeletalMesh,
     pub collision: Vec<[u32; 3]>,
     pub hulls: Vec<ConvexHull>,
+    pub lightmap_uv: usize,
 }
 
 /// One simple collision shape as a closed triangle mesh in mesh space:
@@ -45,8 +46,13 @@ pub fn parse_static_mesh(
     }
     let mut r = export_reader(pkg, export, data)?;
     props::skip_net_index(&mut r)?;
+    let mut lightmap_uv = 0;
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
-        props::skip_value(&mut r, &tag)?;
+        if tag.name == "LightMapCoordinateIndex" && tag.is_type("IntProperty") && tag.size == 4 {
+            lightmap_uv = r.read_i32()?.max(0) as usize;
+        } else {
+            props::skip_value(&mut r, &tag)?;
+        }
     }
 
     r.skip(28)?; // Bounds: FBoxSphereBounds
@@ -217,6 +223,7 @@ pub fn parse_static_mesh(
         mesh,
         collision,
         hulls,
+        lightmap_uv,
     })
 }
 

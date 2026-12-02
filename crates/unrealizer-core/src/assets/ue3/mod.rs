@@ -8,6 +8,7 @@
 mod anim;
 pub(crate) mod composite;
 pub mod level;
+pub(crate) mod lightmap;
 pub mod material;
 pub(crate) mod mesh;
 pub(crate) mod props;

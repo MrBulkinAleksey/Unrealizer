@@ -225,6 +225,24 @@ pub fn run(
             include_str!("../../../../scripts/import_ue_map.py"),
         )?;
     }
+    if let Some(baked) = closure.baked_lighting {
+        let directory = output_dir.join("lightmaps");
+        std::fs::create_dir_all(&directory)?;
+        for texture in &baked.textures {
+            std::fs::write(
+                directory.join(format!("{}.png", texture.name)),
+                encode_texture_png(texture).context("failed to encode UE3 lightmap PNG")?,
+            )?;
+        }
+        manifest["baked_lighting"] = serde_json::json!({
+            "version": 1,
+            "placements": baked.bindings,
+        });
+        std::fs::write(
+            output_dir.join("apply_ue_lightmaps.py"),
+            include_str!("../../../../scripts/apply_ue_lightmaps.py"),
+        )?;
+    }
     serde_json::to_writer_pretty(
         std::fs::File::create(output_dir.join("map.json"))?,
         &manifest,
@@ -371,6 +389,7 @@ mod tests {
                     render_triangles: true,
                 },
             ]),
+            baked_lighting: None,
             actors: vec![
                 (IrActor::new("Door", "StaticMeshActor"), Some(0)),
                 (IrActor::new("Light", "PointLight"), None),

@@ -148,6 +148,13 @@ on the UT3 light-beam and fog-sheet meshes. Save the imported assets and level
 from the editor. Meshes that have neither a supported simple shape nor matching
 source collision triangles are listed as `unavailable` in `map.json`.
 
+For supported UT3 PC maps the same export also includes `lightmaps/` and
+`apply_ue_lightmaps.py`. Keep them beside `map.json` and run the importer
+with rendering enabled. The importer previews diffuse vertex and texture
+lightmaps on the placed static meshes, sharing the original mesh assets.
+BSP lightmaps and directional coefficients are outside that preview.
+Pass `baked_lighting=False` to `import_map` to disable the preview.
+
 To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test --workspace`.
 
 ---

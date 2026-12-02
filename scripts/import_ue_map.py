@@ -6,6 +6,7 @@ Run inside Unreal Editor with Python, Interchange, and Geometry Script enabled.
 import json
 from pathlib import Path
 import re
+import runpy
 
 import unreal
 
@@ -78,7 +79,7 @@ def _spotlight_ranges(gltf):
     return ranges
 
 
-def import_map(gltf_path, destination, *, save=False):
+def import_map(gltf_path, destination, *, save=False, baked_lighting=True):
     """Import into the open level and restore the map's UE3 settings."""
     gltf_path = Path(gltf_path).resolve()
     gltf = json.loads(gltf_path.read_text(encoding='utf-8'))
@@ -182,6 +183,12 @@ def import_map(gltf_path, destination, *, save=False):
     for index, component in spots_by_node.items():
         component.set_editor_property('attenuation_radius', spot_ranges[index])
 
+    baked_count = 0
+    baked = sidecar.get('baked_lighting')
+    if baked_lighting and baked:
+        helper = runpy.run_path(str(gltf_path.with_name('apply_ue_lightmaps.py')))
+        baked_count = helper['apply_baked_lighting'](gltf_path.parent, destination, gltf, baked, by_node)
+
     if save:
         levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
         if not unreal.EditorAssetLibrary.save_directory(destination, only_if_is_dirty=False, recursive=True):
@@ -193,6 +200,7 @@ def import_map(gltf_path, destination, *, save=False):
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),
             'disabled_actors': disabled_count, 'additive_materials': len(additive_materials),
             'spotlight_ranges': len(spots_by_node),
+            'baked_lightmaps': baked_count,
             'unavailable_meshes': sum(modes[index]['mode'] == 'unavailable' for index in assets)}
 
 

@@ -1223,6 +1223,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
             actor_props.draw_scale3d,
             comp,
         ) {
+            actor.static_mesh_component = comp_raw.map(ObjectRef::from_raw);
             actor.collision_disabled |= actor_props.collision_disabled;
             actors.push(actor);
         }
@@ -1293,7 +1294,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
                             .map(|e| e.object_name.clone())
                             .unwrap_or_else(|| export.object_name.clone());
                         let (loc, rot, scale3d) = decompose_fmatrix(mat);
-                        if let Some(actor) = build_placed_actor(
+                        if let Some(mut actor) = build_placed_actor(
                             name,
                             "StaticMeshActor".into(),
                             loc,
@@ -1302,6 +1303,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
                             scale3d,
                             comp,
                         ) {
+                            actor.static_mesh_component = Some(ObjectRef::from_raw(comp_ref));
                             actors.push(actor);
                         }
                     }

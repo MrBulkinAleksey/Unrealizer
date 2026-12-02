@@ -18,6 +18,9 @@ use crate::ir::material::{translate_legacy_to_pbr, IrMaterial};
 use crate::ir::{IrActor, IrBspPoly, IrLevel, IrMeshSection, IrSkeletalMesh, IrTexture, IrVertex};
 use crate::package::{ObjectRef, Package};
 
+mod lighting;
+pub use lighting::MapBakedLighting;
+
 /// File extensions the engine searches for a package name.
 const PACKAGE_EXTENSIONS: [&str; 10] = [
     "utx", "u", "usx", "ukx", "unr", "ut2", "uax", "upk", "xxx", "ut3",
@@ -114,6 +117,7 @@ pub struct MapClosure {
     pub placed_meshes: Vec<IrSkeletalMesh>,
     /// UE3 collision per placed mesh, in mesh space.
     pub placed_collision: Option<Vec<PlacedMeshCollision>>,
+    pub baked_lighting: Option<MapBakedLighting>,
     /// Actors with the index of the placed mesh each one draws.
     pub actors: Vec<(IrActor, Option<usize>)>,
     pub materials: Vec<Option<IrMaterial>>,
@@ -268,6 +272,7 @@ pub fn load_ue3_static_mesh(
         mesh,
         collision,
         hulls,
+        ..
     } = ue3::static_mesh::parse_static_mesh(pkg, export, data)?;
     let mut closure = StaticMeshClosure {
         mesh,
@@ -609,6 +614,7 @@ pub fn load_map(
         terrains,
         placed_meshes,
         placed_collision: None,
+        baked_lighting: None,
         actors,
         materials: slots.materials,
         textures: slots.textures,
@@ -647,6 +653,7 @@ pub fn load_linear_map(
         terrains: Vec::new(),
         placed_meshes: Vec::new(),
         placed_collision: None,
+        baked_lighting: None,
         actors: Vec::new(),
         materials: slots.materials,
         textures: slots.textures,
@@ -1269,7 +1276,7 @@ fn load_ue3_placed_mesh(
     overrides: &[(u32, ObjectRef)],
     search: &mut PackageSearch,
     slots: &mut Ue3SlotTable,
-) -> Option<(IrSkeletalMesh, PlacedMeshCollision)> {
+) -> Option<(IrSkeletalMesh, PlacedMeshCollision, usize)> {
     let map = (pkg, data);
     let (owner, index) = locate(None, mesh_ref, map, search)?;
     let (owner_pkg, owner_data) = package_in(owner.as_deref(), map, search)?;
@@ -1281,6 +1288,7 @@ fn load_ue3_placed_mesh(
         mut mesh,
         collision,
         hulls,
+        lightmap_uv,
     } = crate::assets::ue3::static_mesh::parse_static_mesh(owner_pkg, export, owner_data).ok()?;
     let slot_map: Vec<usize> = mesh
         .materials
@@ -1318,6 +1326,7 @@ fn load_ue3_placed_mesh(
             hulls,
             render_triangles,
         },
+        lightmap_uv,
     ))
 }
 
@@ -1354,6 +1363,7 @@ fn load_ue3_map(
 
     let mut placed_meshes = Vec::new();
     let mut placed_collision = Vec::new();
+    let mut atlas_uvs = Vec::new();
     let mut mesh_index: HashMap<(i32, Vec<(u32, i32)>), Option<usize>> = HashMap::new();
     let mut actors = Vec::with_capacity(level.actors.len());
     let mut missing = 0usize;
@@ -1366,7 +1376,7 @@ fn load_ue3_map(
                 over.sort_unstable();
                 let key = (mesh_ref.to_raw(), over);
                 let idx = *mesh_index.entry(key).or_insert_with(|| {
-                    let (mesh, collision) = load_ue3_placed_mesh(
+                    let (mesh, collision, lightmap_uv) = load_ue3_placed_mesh(
                         pkg,
                         data,
                         mesh_ref,
@@ -1376,6 +1386,7 @@ fn load_ue3_map(
                     )?;
                     placed_meshes.push(mesh);
                     placed_collision.push(collision);
+                    atlas_uvs.push(lightmap_uv);
                     Some(placed_meshes.len() - 1)
                 });
                 missing += usize::from(idx.is_none());
@@ -1421,6 +1432,21 @@ fn load_ue3_map(
     report.defaulted("roughness 0.8");
     report.defaulted("metallic 0.0");
 
+    let baked_lighting = lighting::collect(
+        pkg,
+        data,
+        &actors,
+        &mut placed_meshes,
+        &atlas_uvs,
+        &slots.materials,
+        1 + usize::from(!world.vertices.is_empty()) + terrains.len(),
+    )?;
+    if let Some(baked) = baked_lighting.as_ref() {
+        report.preserve(format!(
+            "{} static mesh lightmap bindings (diffuse preview in the UE editor importer)",
+            baked.bindings.len()
+        ));
+    }
     let texture_animations = vec![None; slots.materials.len()];
     Ok(MapClosure {
         level,
@@ -1428,6 +1454,7 @@ fn load_ue3_map(
         terrains,
         placed_meshes,
         placed_collision: Some(placed_collision),
+        baked_lighting,
         actors,
         materials: slots.materials,
         textures: slots.textures,
