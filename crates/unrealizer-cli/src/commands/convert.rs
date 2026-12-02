@@ -757,8 +757,9 @@ fn run_gltf_static_mesh(
         .with_context(|| format!("failed to create {}", output_dir.display()))?;
     let gltf_path = output_dir.join(format!("{safe_mesh}.gltf"));
     let bin_name = format!("{safe_mesh}.bin");
+    // Keep the render node name unique so Interchange can match its UCX hull.
     let doc = export_level(
-        name,
+        &format!("{name}_Scene"),
         &meshes,
         &[],
         &[],
