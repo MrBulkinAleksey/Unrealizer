@@ -112,6 +112,8 @@ pub struct MapClosure {
     /// Meshes drawn by actors (frame 0 / bind pose), sections indexing the
     /// shared slot lists.
     pub placed_meshes: Vec<IrSkeletalMesh>,
+    /// UE3 collision per placed mesh, in mesh space.
+    pub placed_collision: Option<Vec<PlacedMeshCollision>>,
     /// Actors with the index of the placed mesh each one draws.
     pub actors: Vec<(IrActor, Option<usize>)>,
     pub materials: Vec<Option<IrMaterial>>,
@@ -121,6 +123,13 @@ pub struct MapClosure {
     /// `(texture name, resolved)` per slot, for the manifest.
     pub texture_status: Vec<(String, bool)>,
     pub report: FidelityReport,
+}
+
+/// Collision supplied by the UE3 static mesh. The render triangles can be
+/// reused when the source kDOP references exactly the same faces.
+pub struct PlacedMeshCollision {
+    pub hulls: Vec<crate::assets::ue3::static_mesh::ConvexHull>,
+    pub render_triangles: bool,
 }
 
 /// A standalone static mesh (UE2 `StaticMesh`: weapon pickups, 3rd-person
@@ -529,6 +538,7 @@ pub fn load_map(
         world,
         terrains,
         placed_meshes,
+        placed_collision: None,
         actors,
         materials: slots.materials,
         textures: slots.textures,
@@ -566,6 +576,7 @@ pub fn load_linear_map(
         world,
         terrains: Vec::new(),
         placed_meshes: Vec::new(),
+        placed_collision: None,
         actors: Vec::new(),
         materials: slots.materials,
         textures: slots.textures,
@@ -1022,7 +1033,7 @@ fn load_ue3_placed_mesh(
     overrides: &[(u32, ObjectRef)],
     search: &mut PackageSearch,
     slots: &mut Ue3SlotTable,
-) -> Option<IrSkeletalMesh> {
+) -> Option<(IrSkeletalMesh, PlacedMeshCollision)> {
     let map = (pkg, data);
     let (owner, index) = locate(None, mesh_ref, map, search)?;
     let (owner_pkg, owner_data) = package_in(owner.as_deref(), map, search)?;
@@ -1030,10 +1041,11 @@ fn load_ue3_placed_mesh(
     if !export_class_name(owner_pkg, export).eq_ignore_ascii_case("StaticMesh") {
         return None;
     }
-    let mut mesh =
-        crate::assets::ue3::static_mesh::parse_static_mesh(owner_pkg, export, owner_data)
-            .ok()?
-            .mesh;
+    let crate::assets::ue3::static_mesh::Ue3StaticMesh {
+        mut mesh,
+        collision,
+        hulls,
+    } = crate::assets::ue3::static_mesh::parse_static_mesh(owner_pkg, export, owner_data).ok()?;
     let slot_map: Vec<usize> = mesh
         .materials
         .iter()
@@ -1063,7 +1075,32 @@ fn load_ue3_placed_mesh(
             section.material_index = slot as i32;
         }
     }
-    Some(mesh)
+    let render_triangles = hulls.is_empty() && same_collision_faces(&mesh.indices, &collision);
+    Some((
+        mesh,
+        PlacedMeshCollision {
+            hulls,
+            render_triangles,
+        },
+    ))
+}
+
+fn same_collision_faces(render_indices: &[u32], collision: &[[u32; 3]]) -> bool {
+    if collision.is_empty() || render_indices.len() != collision.len() * 3 {
+        return false;
+    }
+    let mut render: Vec<_> = render_indices
+        .chunks_exact(3)
+        .map(|face| [face[0], face[1], face[2]])
+        .collect();
+    let mut collision = collision.to_vec();
+    render
+        .iter_mut()
+        .chain(&mut collision)
+        .for_each(|face| face.sort_unstable());
+    render.sort_unstable();
+    collision.sort_unstable();
+    render == collision
 }
 
 fn load_ue3_map(
@@ -1080,6 +1117,7 @@ fn load_ue3_map(
     let terrains = build_ue3_terrains(pkg, data, search, &mut slots, &mut report);
 
     let mut placed_meshes = Vec::new();
+    let mut placed_collision = Vec::new();
     let mut mesh_index: HashMap<(i32, Vec<(u32, i32)>), Option<usize>> = HashMap::new();
     let mut actors = Vec::with_capacity(level.actors.len());
     let mut missing = 0usize;
@@ -1092,7 +1130,7 @@ fn load_ue3_map(
                 over.sort_unstable();
                 let key = (mesh_ref.to_raw(), over);
                 let idx = *mesh_index.entry(key).or_insert_with(|| {
-                    let mesh = load_ue3_placed_mesh(
+                    let (mesh, collision) = load_ue3_placed_mesh(
                         pkg,
                         data,
                         mesh_ref,
@@ -1101,6 +1139,7 @@ fn load_ue3_map(
                         &mut slots,
                     )?;
                     placed_meshes.push(mesh);
+                    placed_collision.push(collision);
                     Some(placed_meshes.len() - 1)
                 });
                 missing += usize::from(idx.is_none());
@@ -1152,6 +1191,7 @@ fn load_ue3_map(
         world,
         terrains,
         placed_meshes,
+        placed_collision: Some(placed_collision),
         actors,
         materials: slots.materials,
         textures: slots.textures,
@@ -2081,6 +2121,15 @@ mod tests {
 
     fn solid(rgb: [u8; 3]) -> IrTextureMip {
         IrTextureMip::new(2, 2, [rgb[0], rgb[1], rgb[2], 255].repeat(4)).unwrap()
+    }
+
+    #[test]
+    fn visual_faces_can_supply_collision_only_when_the_source_faces_match() {
+        let render = [0, 1, 2, 1, 3, 2];
+        assert!(same_collision_faces(&render, &[[2, 3, 1], [1, 0, 2]]));
+        assert!(!same_collision_faces(&render, &[[0, 1, 2]]));
+        assert!(!same_collision_faces(&render, &[[0, 1, 2], [0, 1, 3]]));
+        assert!(!same_collision_faces(&[], &[]));
     }
 
     #[test]

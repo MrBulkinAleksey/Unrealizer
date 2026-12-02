@@ -136,6 +136,18 @@ cargo run -p unrealizer-cli -- recipe check <x.recipe.json>...
 cargo run -p unrealizer-cli -- recipe gallery <dir> -o <dir>/index.html
 ```
 
+### Import a UE3 map with collision in Unreal Engine
+
+`unrealizer convert <map.ut3> --to gltf -o <directory>` writes `map.json` and
+`import_ue_map.py` beside the glTF. In UE 5.9, enable Python Editor Script Plugin,
+Interchange, and Geometry Script, open the destination level, and run the
+exported Python script. It imports the glTF as a scene, restores authored
+convex and box shapes, and applies triangle collision to BSP and terrain.
+It disables blocking collision on source placements marked non-blocking and
+on the UT3 light-beam and fog-sheet meshes. Save the imported assets and level
+from the editor. Meshes that have neither a supported simple shape nor matching
+source collision triangles are listed as `unavailable` in `map.json`.
+
 To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test --workspace`.
 
 ---

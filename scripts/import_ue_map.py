@@ -1,0 +1,134 @@
+"""Import an Unrealizer UE3 map and apply the collision from its map.json.
+
+Run inside Unreal Editor with Python, Interchange, and Geometry Script enabled.
+"""
+
+import json
+from pathlib import Path
+import re
+
+import unreal
+
+
+def _convex_shapes(hulls):
+    options = unreal.GeometryScriptCollisionFromMeshOptions()
+    options.method = unreal.GeometryScriptCollisionGenerationMethod.CONVEX_HULLS
+    options.auto_detect_spheres = False
+    options.auto_detect_boxes = False
+    options.auto_detect_capsules = False
+    options.simplify_hulls = False
+    options.remove_fully_contained_shapes = False
+    options.emit_transaction = False
+
+    shapes = unreal.GeometryScriptSimpleCollision()
+    for hull in hulls:
+        buffers = unreal.GeometryScriptSimpleMeshBuffers()
+        buffers.vertices = [unreal.Vector(*v) for v in hull['vertices']]
+        buffers.triangles = [unreal.IntVector(*t) for t in hull['triangles']]
+        mesh = unreal.DynamicMesh()
+        mesh.append_buffers_to_mesh(buffers)
+        hull_shape = unreal.GeometryScript_Collision.generate_collision_from_mesh(mesh, options)
+        if hull_shape.get_simple_collision_shape_count() != 1:
+            raise ValueError('A source convex hull did not produce one simple collision shape')
+        shapes.combine_simple_collision(hull_shape)
+    return shapes
+
+
+def import_map(gltf_path, destination, *, save=False):
+    """Import into the open level and apply the matching collision in map.json."""
+    gltf_path = Path(gltf_path).resolve()
+    gltf = json.loads(gltf_path.read_text(encoding='utf-8'))
+    sidecar = json.loads(gltf_path.with_name('map.json').read_text(encoding='utf-8'))
+    collision = sidecar.get('collision')
+    if not collision or collision.get('version') != 1 or collision.get('gltf') != gltf_path.name:
+        raise ValueError(f'No matching Unrealizer UE3 collision manifest for {gltf_path}')
+
+    modes = collision['meshes']
+    nodes = {index: node['mesh'] for index, node in enumerate(gltf['nodes']) if 'mesh' in node}
+    disabled = set(collision['disabled_nodes'])
+    if len(modes) != len(gltf['meshes']) or not disabled.issubset(nodes):
+        raise ValueError('The collision manifest does not describe the glTF meshes and nodes')
+    if any(entry['mode'] not in {'convex', 'triangles', 'none', 'unavailable'} for entry in modes):
+        raise ValueError('Unrecognized collision mode in map.json')
+    if any(entry['mode'] == 'convex' for entry in modes) and not hasattr(unreal, 'GeometryScript_Collision'):
+        raise RuntimeError('Enable the Geometry Script plugin to import the source convex hulls')
+
+    shapes = {index: _convex_shapes(entry['hulls']) for index, entry in enumerate(modes)
+              if entry['mode'] == 'convex'}
+    editor = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    before = {actor.get_path_name() for actor in editor.get_all_level_actors()}
+    manager = unreal.InterchangeManager.get_interchange_manager_scripted()
+    params = unreal.ImportAssetParameters()
+    params.is_automated = True
+    source = manager.create_source_data(str(gltf_path))
+    if not manager.import_scene(destination, source, params):
+        raise RuntimeError(f'Interchange could not import {gltf_path}')
+
+    by_node = {}
+    assets = {}
+    source_by_asset = {}
+    for actor in editor.get_all_level_actors():
+        if not isinstance(actor, unreal.StaticMeshActor) or actor.get_path_name() in before:
+            continue
+        # Interchange's glTF scene actors keep the source node index in their object names.
+        match = re.search(r'_node_(\d+)(?:_\d+)?$', actor.get_name())
+        index = int(match.group(1)) if match else None
+        if index not in nodes or index in by_node:
+            raise RuntimeError(f'Cannot match imported actor {actor.get_name()} to a unique glTF node')
+        component = actor.get_component_by_class(unreal.StaticMeshComponent)
+        mesh = component.get_editor_property('static_mesh')
+        mesh_index = nodes[index]
+        if mesh is None or assets.setdefault(mesh_index, mesh) != mesh:
+            raise RuntimeError(f'Interchange split glTF mesh {mesh_index} across imported assets')
+        if source_by_asset.setdefault(mesh.get_path_name(), mesh_index) != mesh_index:
+            raise RuntimeError(f'Interchange combined different glTF meshes into {mesh.get_name()}')
+        by_node[index] = component
+    if by_node.keys() != nodes.keys():
+        raise RuntimeError('Interchange did not import every glTF mesh node as a Static Mesh Actor')
+
+    bodies = {}
+    for index, mesh in assets.items():
+        if modes[index]['mode'] in {'convex', 'triangles'}:
+            body = mesh.get_editor_property('body_setup')
+            if body is None:
+                raise RuntimeError(f'No BodySetup on {mesh.get_name()}')
+            bodies[index] = body
+
+    for index, body in bodies.items():
+        if modes[index]['mode'] == 'convex':
+            options = unreal.GeometryScriptSetSimpleCollisionOptions()
+            options.emit_transaction = False
+            unreal.GeometryScript_Collision.set_simple_collision_of_static_mesh(shapes[index], assets[index], options)
+        else:
+            body.set_editor_property('collision_trace_flag', unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
+
+    disabled_count = 0
+    for index, component in by_node.items():
+        mode = modes[nodes[index]]['mode']
+        if index in disabled or mode == 'none':
+            component.set_collision_profile_name('NoCollision')
+            disabled_count += 1
+        elif mode == 'triangles':
+            state = component.get_collision_enabled()
+            component.set_collision_enabled(unreal.CollisionEnabled.NO_COLLISION)
+            component.set_collision_enabled(state)
+
+    if save:
+        levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
+        if not unreal.EditorAssetLibrary.save_directory(destination, only_if_is_dirty=False, recursive=True):
+            raise RuntimeError(f'Could not save assets in {destination}')
+        if not levels.save_current_level():
+            raise RuntimeError('Could not save the level')
+    return {'mesh_assets': len(assets), 'mesh_actors': len(by_node),
+            'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
+            'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),
+            'disabled_actors': disabled_count,
+            'unavailable_meshes': sum(modes[index]['mode'] == 'unavailable' for index in assets)}
+
+
+if __name__ == '__main__':
+    folder = Path(__file__).resolve().parent
+    manifest = json.loads((folder / 'map.json').read_text(encoding='utf-8'))
+    gltf = folder / manifest['collision']['gltf']
+    destination = '/Game/Unrealizer/' + re.sub(r'[^a-zA-Z0-9_]', '_', gltf.stem)
+    unreal.log(f'Unrealizer map collision: {import_map(gltf, destination)}')

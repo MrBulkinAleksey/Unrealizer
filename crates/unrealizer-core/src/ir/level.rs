@@ -53,6 +53,8 @@ pub struct IrActor {
     /// Raw `DrawType` byte (UE1/UE2 `EDrawType`), when set.
     pub draw_type: Option<u8>,
     pub hidden: bool,
+    /// A source actor or component explicitly disabled blocking collision.
+    pub collision_disabled: bool,
 }
 
 impl IrActor {
@@ -74,6 +76,7 @@ impl IrActor {
             skins: Vec::new(),
             draw_type: None,
             hidden: false,
+            collision_disabled: false,
         }
     }
 }

@@ -65,6 +65,8 @@ pub fn run(
     let gltf_path = output_dir.join(format!("{map_name}.gltf"));
     let bin_name = format!("{map_name}.bin");
 
+    let world_mesh_count = usize::from(!closure.world.vertices.is_empty()) + closure.terrains.len();
+    let collision = map_collision(&closure, world_mesh_count, &map_name);
     let bsp_triangles = closure.world.indices.len() / 3;
     let terrain_triangles: usize = closure.terrains.iter().map(|t| t.indices.len() / 3).sum();
     let mut world_meshes = Vec::with_capacity(1 + closure.terrains.len());
@@ -188,7 +190,7 @@ pub fn run(
         .collect();
     let redacted_source =
         unrealizer_core::ir::closure::redact_home_path(&source.display().to_string());
-    let manifest = serde_json::json!({
+    let mut manifest = serde_json::json!({
         "source": redacted_source,
         "target": "gltf",
         "bsp_triangles": bsp_triangles,
@@ -201,6 +203,13 @@ pub fn run(
         "actors": actors,
         "report": closure.report,
     });
+    if let Some(collision) = collision {
+        manifest["collision"] = collision;
+        std::fs::write(
+            output_dir.join("import_ue_map.py"),
+            include_str!("../../../../scripts/import_ue_map.py"),
+        )?;
+    }
     serde_json::to_writer_pretty(
         std::fs::File::create(output_dir.join("map.json"))?,
         &manifest,
@@ -247,4 +256,130 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+/// Collision is sidecar data, so ordinary glTF viewers still see the same scene.
+fn map_collision(
+    closure: &unrealizer_core::convert::map::MapClosure,
+    world_mesh_count: usize,
+    map_name: &str,
+) -> Option<serde_json::Value> {
+    use serde_json::json;
+
+    let placed_collision = closure.placed_collision.as_ref()?;
+    let mut meshes = vec![json!({ "mode": "triangles" }); world_mesh_count];
+    meshes.extend(
+        closure
+            .placed_meshes
+            .iter()
+            .zip(placed_collision)
+            .map(|(mesh, collision)| {
+                let name = mesh.name.to_ascii_lowercase();
+                if [
+                    "s_ev_simplelightbeam_",
+                    "s_ev_fogsheet_",
+                    "s_ev_fogenvironment_",
+                    "s_ev_falloffsphere_",
+                ]
+                .iter()
+                .any(|prefix| name.starts_with(prefix))
+                {
+                    json!({ "mode": "none" })
+                } else if !collision.hulls.is_empty() {
+                    let hulls: Vec<_> = collision
+                        .hulls
+                        .iter()
+                        .map(|hull| {
+                            json!({
+                                "vertices": hull.vertices,
+                                "triangles": hull.triangles,
+                            })
+                        })
+                        .collect();
+                    json!({ "mode": "convex", "hulls": hulls })
+                } else if collision.render_triangles {
+                    json!({ "mode": "triangles" })
+                } else {
+                    json!({ "mode": "unavailable" })
+                }
+            }),
+    );
+    let disabled_nodes: Vec<_> = closure
+        .actors
+        .iter()
+        .enumerate()
+        .filter_map(|(i, (actor, mesh))| {
+            (mesh.is_some()
+                && (actor.collision_disabled || actor.class.eq_ignore_ascii_case("CameraActor")))
+            .then_some(1 + world_mesh_count + i)
+        })
+        .collect();
+    Some(json!({
+        "version": 1,
+        "gltf": format!("{map_name}.gltf"),
+        "meshes": meshes,
+        "disabled_nodes": disabled_nodes,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unrealizer_core::assets::ue3::static_mesh::ConvexHull;
+    use unrealizer_core::convert::map::{MapClosure, PlacedMeshCollision};
+    use unrealizer_core::ir::fidelity::FidelityReport;
+    use unrealizer_core::ir::{IrActor, IrLevel, IrSkeletalMesh};
+
+    #[test]
+    fn collision_uses_gltf_indices_and_preserves_per_actor_disabling() {
+        let mut disabled = IrActor::new("Decoration", "StaticMeshActor");
+        disabled.collision_disabled = true;
+        let hull = ConvexHull {
+            vertices: vec![[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            triangles: vec![[2, 1, 0], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
+        };
+        let closure = MapClosure {
+            level: IrLevel::default(),
+            world: IrSkeletalMesh::new("BSP"),
+            terrains: vec![IrSkeletalMesh::new("Terrain")],
+            placed_meshes: vec![
+                IrSkeletalMesh::new("Door"),
+                IrSkeletalMesh::new("S_EV_SimpleLightBeam_03"),
+            ],
+            placed_collision: Some(vec![
+                PlacedMeshCollision {
+                    hulls: vec![hull],
+                    render_triangles: false,
+                },
+                PlacedMeshCollision {
+                    hulls: vec![],
+                    render_triangles: true,
+                },
+            ]),
+            actors: vec![
+                (IrActor::new("Door", "StaticMeshActor"), Some(0)),
+                (IrActor::new("Light", "PointLight"), None),
+                (disabled, Some(0)),
+                (IrActor::new("Beam", "StaticMeshActor"), Some(1)),
+            ],
+            materials: vec![],
+            textures: vec![],
+            texture_animations: vec![],
+            texture_status: vec![],
+            report: FidelityReport::new("sample", "test"),
+        };
+        let collision = map_collision(&closure, 2, "Test").unwrap();
+        assert_eq!(collision["gltf"], "Test.gltf");
+        assert_eq!(collision["disabled_nodes"], serde_json::json!([5]));
+        let meshes = collision["meshes"].as_array().unwrap();
+        assert_eq!(meshes.len(), 4);
+        assert_eq!(meshes[0]["mode"], "triangles");
+        assert_eq!(meshes[1]["mode"], "triangles");
+        assert_eq!(meshes[2]["mode"], "convex");
+        assert_eq!(
+            meshes[2]["hulls"][0]["vertices"][3],
+            serde_json::json!([0.0, 0.0, 1.0])
+        );
+        assert_eq!(meshes[3]["mode"], "none");
+    }
 }

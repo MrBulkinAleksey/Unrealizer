@@ -37,6 +37,7 @@ struct ComponentProps {
     translation: [f32; 3],
     rotation: [i32; 3],
     hidden_game: bool,
+    collision_disabled: bool,
 }
 
 impl Default for ComponentProps {
@@ -50,6 +51,7 @@ impl Default for ComponentProps {
             translation: [0.0; 3],
             rotation: [0; 3],
             hidden_game: false,
+            collision_disabled: false,
         }
     }
 }
@@ -63,6 +65,7 @@ struct ActorProps {
     draw_scale: f32,
     draw_scale3d: [f32; 3],
     hidden: bool,
+    collision_disabled: bool,
 }
 
 impl Default for ActorProps {
@@ -75,6 +78,7 @@ impl Default for ActorProps {
             draw_scale: 1.0,
             draw_scale3d: [1.0; 3],
             hidden: false,
+            collision_disabled: false,
         }
     }
 }
@@ -167,6 +171,17 @@ fn payload_end(r: &PkgReader<'_>, tag: &props::PropTag) -> Result<u64> {
         })
 }
 
+fn is_blocking_collision_flag(name: &str) -> bool {
+    [
+        "CollideActors",
+        "bCollideActors",
+        "BlockActors",
+        "bBlockActors",
+    ]
+    .iter()
+    .any(|property| name.eq_ignore_ascii_case(property))
+}
+
 fn read_component_props(
     pkg: &Package,
     export: &ExportEntry,
@@ -182,6 +197,8 @@ fn read_component_props(
         if tag.is_type("BoolProperty") {
             if tag.name.eq_ignore_ascii_case("HiddenGame") {
                 out.hidden_game = props::read_bool_value(&tag)?;
+            } else if is_blocking_collision_flag(&tag.name) {
+                out.collision_disabled |= !props::read_bool_value(&tag)?;
             }
             continue;
         }
@@ -215,6 +232,8 @@ fn read_actor_props(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<
         if tag.is_type("BoolProperty") {
             if tag.name.eq_ignore_ascii_case("bHidden") {
                 out.hidden = props::read_bool_value(&tag)?;
+            } else if is_blocking_collision_flag(&tag.name) {
+                out.collision_disabled |= !props::read_bool_value(&tag)?;
             }
             continue;
         }
@@ -1030,6 +1049,7 @@ fn build_placed_actor(
     actor.draw_scale = base_draw_scale * comp.scale;
     actor.draw_scale3d = [0, 1, 2].map(|k| base_draw_scale3d[k] * comp.scale3d[k]);
     actor.static_mesh = Some(mesh_ref);
+    actor.collision_disabled = comp.collision_disabled;
     actor.draw_type = Some(8);
     actor.skins = comp
         .materials
@@ -1194,7 +1214,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         let Some(comp) = comp_raw.and_then(|raw| components.get(&raw)) else {
             continue;
         };
-        if let Some(actor) = build_placed_actor(
+        if let Some(mut actor) = build_placed_actor(
             export.object_name.clone(),
             class,
             actor_props.location,
@@ -1203,6 +1223,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
             actor_props.draw_scale3d,
             comp,
         ) {
+            actor.collision_disabled |= actor_props.collision_disabled;
             actors.push(actor);
         }
     }
