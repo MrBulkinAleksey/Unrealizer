@@ -121,6 +121,8 @@ pub struct LegacyMeshPlacement {
 pub struct IrSkeletalMesh {
     pub name: String,
     pub vertices: Vec<IrVertex>,
+    /// Texture coordinate sets after UV0, in channel order with one UV per vertex.
+    pub additional_uvs: Vec<Vec<[f32; 2]>>,
     pub indices: Vec<u32>,
     pub sections: Vec<IrMeshSection>,
     pub materials: Vec<IrMeshMaterial>,
@@ -143,6 +145,7 @@ impl IrSkeletalMesh {
         IrSkeletalMesh {
             name: name.into(),
             vertices: Vec::new(),
+            additional_uvs: Vec::new(),
             indices: Vec::new(),
             sections: Vec::new(),
             materials: Vec::new(),

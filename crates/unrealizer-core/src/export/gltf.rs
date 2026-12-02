@@ -990,6 +990,23 @@ impl Document {
             .filter(|tangents| !tangents.is_empty())
             .map(|tangents| self.add_f32_vec_accessor(tangents.as_flattened(), 4, "VEC4"));
         let uv_accessor = self.add_f32_vec_accessor(&uvs, 2, "VEC2");
+        let additional_uv_accessors: Vec<_> = mesh
+            .additional_uvs
+            .iter()
+            .take_while(|channel| channel.len() == mesh.vertices.len())
+            .enumerate()
+            .map(|(index, channel)| {
+                let values: Vec<_> = channel
+                    .as_flattened()
+                    .iter()
+                    .map(|&value| if value.is_finite() { value } else { 0.0 })
+                    .collect();
+                (
+                    format!("TEXCOORD_{}", index + 1),
+                    self.add_f32_vec_accessor(&values, 2, "VEC2"),
+                )
+            })
+            .collect();
         let skinned = mesh.vertices.iter().any(|v| !v.influences.is_empty());
         let (joints_accessor, weights_accessor) = if skinned {
             (
@@ -1046,6 +1063,7 @@ impl Document {
                 attributes.insert("TANGENT".to_string(), tangent);
             }
             attributes.insert("TEXCOORD_0".to_string(), uv_accessor);
+            attributes.extend(additional_uv_accessors.iter().cloned());
             if let (Some(j), Some(w)) = (joints_accessor, weights_accessor) {
                 attributes.insert("JOINTS_0".to_string(), j);
                 attributes.insert("WEIGHTS_0".to_string(), w);

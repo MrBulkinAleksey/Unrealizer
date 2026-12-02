@@ -141,6 +141,7 @@ pub fn parse_static_mesh(
         ));
     }
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
+    mesh.additional_uvs = (1..num_uv).map(|_| Vec::with_capacity(uv_count)).collect();
     for pos in &positions {
         let _tangent = r.read_u32()?;
         if version < 477 {
@@ -148,16 +149,16 @@ pub fn parse_static_mesh(
         }
         let normal = r.read_u32()?;
         r.skip(color as u64)?;
-        let mut uv = [0.0; 2];
-        for i in 0..num_uv {
-            let (u, v) = if full {
-                (r.read_f32()?, r.read_f32()?)
+        let mut read_uv = || -> Result<[f32; 2]> {
+            if full {
+                Ok([r.read_f32()?, r.read_f32()?])
             } else {
-                (half(r.read_u16()?), half(r.read_u16()?))
-            };
-            if i == 0 {
-                uv = [u, v];
+                Ok([half(r.read_u16()?), half(r.read_u16()?)])
             }
+        };
+        let uv = read_uv()?;
+        for channel in &mut mesh.additional_uvs {
+            channel.push(read_uv()?);
         }
         let mut vertex = IrVertex::new(*pos, uv);
         vertex.normal = unpack_normal(normal);
@@ -477,19 +478,22 @@ mod tests {
             w.write_f32(p[2]);
         }
 
-        // UV stream: 1 set, full precision, 24 bytes per item (8 normals + 4 color + 8 uv)
-        w.write_i32(1); // num_uv
-        w.write_i32(20); // item_size
+        // UV stream: two full-precision sets (8 normals + 4 color + 16 UV bytes).
+        w.write_i32(2); // num_uv
+        w.write_i32(28); // item_size
         w.write_i32(3); // uv_verts
         w.write_i32(1); // full precision
-        w.write_i32(20); // bulk elem size (8 + 4 + 8)
+        w.write_i32(28); // bulk elem size
         w.write_i32(3); // bulk count
-        for _ in 0..3 {
+        let lightmap_uvs = [[0.125, 0.25], [0.75, 0.25], [0.125, 0.875]];
+        for [u, v] in lightmap_uvs {
             w.write_u32(0); // tangent
             w.write_u32(0); // normal
             w.write_u32(0); // color
             w.write_f32(0.0);
             w.write_f32(0.0);
+            w.write_f32(u);
+            w.write_f32(v);
         }
 
         // Shadow volume stream (version < 686)
@@ -560,5 +564,20 @@ mod tests {
         assert_eq!(parsed.mesh.vertices.len(), 3);
         assert_eq!(parsed.mesh.indices, vec![0, 1, 2]);
         assert_eq!(parsed.mesh.sections.len(), 1);
+        assert_eq!(parsed.mesh.additional_uvs, vec![lightmap_uvs]);
+
+        let gltf = crate::export::gltf::export_mesh(&parsed.mesh, "mesh.bin").unwrap();
+        let json: serde_json::Value = serde_json::from_str(&gltf.json).unwrap();
+        let attributes = &json["meshes"][0]["primitives"][0]["attributes"];
+        let uv1 = attributes["TEXCOORD_1"].as_u64().unwrap() as usize;
+        let accessor = &json["accessors"][uv1];
+        let view = &json["bufferViews"][accessor["bufferView"].as_u64().unwrap() as usize];
+        let offset = view["byteOffset"].as_u64().unwrap() as usize;
+        let values: Vec<_> = gltf.bin[offset..offset + 24]
+            .chunks_exact(4)
+            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        assert_eq!(accessor["count"], 3);
+        assert_eq!(values, lightmap_uvs.as_flattened());
     }
 }
