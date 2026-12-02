@@ -31,8 +31,17 @@ fn non_empty(v: Option<&str>) -> Option<&str> {
     v.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn abs_non_empty(v: Option<&str>) -> Option<&str> {
-    non_empty(v).filter(|s| Path::new(s).is_absolute())
+fn abs_non_empty<'a>(os: &str, v: Option<&'a str>) -> Option<&'a str> {
+    non_empty(v).filter(|s| match os {
+        "windows" => {
+            Path::new(s).is_absolute()
+                || s.starts_with("\\\\")
+                || (s.len() >= 3
+                    && s.as_bytes()[1] == b':'
+                    && (s.as_bytes()[2] == b'\\' || s.as_bytes()[2] == b'/'))
+        }
+        _ => s.starts_with('/'),
+    })
 }
 
 /// Pure log-directory resolution (testable without touching the environment).
@@ -44,9 +53,9 @@ pub fn log_dir_from(
     local_appdata: Option<&str>,
     appdata: Option<&str>,
 ) -> Option<PathBuf> {
-    let state = abs_non_empty(xdg_state_home);
+    let state = abs_non_empty(os, xdg_state_home);
     let home = non_empty(home);
-    let config = abs_non_empty(xdg_config_home);
+    let config = abs_non_empty(os, xdg_config_home);
     match os {
         "windows" => non_empty(local_appdata)
             .or(non_empty(appdata))
@@ -861,31 +870,37 @@ mod tests {
 
     #[test]
     fn log_dir_per_platform() {
-        let p = |s: &str| Some(PathBuf::from(s));
+        let j = |root: &str, parts: &[&str]| {
+            let mut p = PathBuf::from(root);
+            for part in parts {
+                p.push(part);
+            }
+            Some(p)
+        };
         assert_eq!(
             log_dir_from("linux", Some("/s"), Some("/h"), Some("/c"), None, None),
-            p("/s/unrealizer/logs")
+            j("/s", &["unrealizer", "logs"])
         );
         assert_eq!(
             log_dir_from("linux", None, Some("/h"), Some("/c"), None, None),
-            Some(PathBuf::from("/h/.local/state/unrealizer/logs"))
+            j("/h", &[".local", "state", "unrealizer", "logs"])
         );
         assert_eq!(
             log_dir_from("linux", Some(""), None, Some("/c"), None, None),
-            p("/c/unrealizer/logs")
+            j("/c", &["unrealizer", "logs"])
         );
         assert_eq!(log_dir_from("linux", None, None, None, None, None), None);
         assert_eq!(
             log_dir_from("windows", None, None, None, Some("L"), Some("A")),
-            Some(PathBuf::from("L").join("unrealizer").join("logs"))
+            j("L", &["unrealizer", "logs"])
         );
         assert_eq!(
             log_dir_from("windows", None, None, None, None, Some("A")),
-            Some(PathBuf::from("A").join("unrealizer").join("logs"))
+            j("A", &["unrealizer", "logs"])
         );
         assert_eq!(
             log_dir_from("macos", None, Some("/Users/c"), None, None, None),
-            Some(PathBuf::from("/Users/c/Library/Logs/Unrealizer"))
+            j("/Users/c", &["Library", "Logs", "Unrealizer"])
         );
     }
 
@@ -1122,7 +1137,13 @@ mod tests {
     fn relative_xdg_dirs_are_ignored() {
         assert_eq!(
             log_dir_from("linux", Some("rel/state"), Some("/h"), None, None, None),
-            Some(PathBuf::from("/h/.local/state/unrealizer/logs"))
+            Some(
+                PathBuf::from("/h")
+                    .join(".local")
+                    .join("state")
+                    .join("unrealizer")
+                    .join("logs")
+            )
         );
         assert_eq!(
             log_dir_from("linux", None, None, Some("rel/cfg"), None, None),
