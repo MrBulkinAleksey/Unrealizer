@@ -184,10 +184,16 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True):
         component.set_editor_property('attenuation_radius', spot_ranges[index])
 
     baked_count = 0
+    bsp_count = 0
     baked = sidecar.get('baked_lighting')
     if baked_lighting and baked:
         helper = runpy.run_path(str(gltf_path.with_name('apply_ue_lightmaps.py')))
-        baked_count = helper['apply_baked_lighting'](gltf_path.parent, destination, gltf, baked, by_node)
+        atlas_assets = {}
+        baked_count = helper['apply_baked_lighting'](
+            gltf_path.parent, destination, gltf, baked, by_node, atlas_assets=atlas_assets)
+        if 'bsp' in baked:
+            bsp_count = helper['apply_bsp_lighting'](
+                gltf_path, destination, gltf, baked['bsp'], by_node, atlas_assets)
 
     if save:
         levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
@@ -201,6 +207,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True):
             'disabled_actors': disabled_count, 'additive_materials': len(additive_materials),
             'spotlight_ranges': len(spots_by_node),
             'baked_lightmaps': baked_count,
+            'bsp_lightmap_sections': bsp_count,
             'unavailable_meshes': sum(modes[index]['mode'] == 'unavailable' for index in assets)}
 
 

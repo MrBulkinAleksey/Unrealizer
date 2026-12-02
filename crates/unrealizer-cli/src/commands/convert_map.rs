@@ -10,7 +10,7 @@ use unrealizer_core::convert::map::{
     default_search_dirs, load_linear_map, load_map, PackageSearch,
 };
 use unrealizer_core::export::encode_texture_png;
-use unrealizer_core::export::gltf::export_level_with_lights;
+use unrealizer_core::export::gltf::{export_level, export_level_with_lights};
 use unrealizer_core::games::catalog::{sniff_file, FileKind};
 use unrealizer_core::ir::IrLightKind;
 use unrealizer_core::package::Package;
@@ -238,6 +238,38 @@ pub fn run(
             "version": 1,
             "placements": baked.bindings,
         });
+        if let Some(bsp) = baked.bsp {
+            let stem = format!("{map_name}-bsp-light");
+            let name = format!("{stem}.gltf");
+            let bin = format!("{stem}.bin");
+            let material_slots: Vec<_> = (0..bsp.sections.len())
+                .map(|i| {
+                    Some(unrealizer_core::ir::material::IrMaterial::new(format!(
+                        "BSP_Section_{i}"
+                    )))
+                })
+                .collect();
+            let document = export_level(
+                &stem,
+                &[bsp.mesh],
+                &[],
+                &[],
+                &material_slots,
+                &[],
+                &[],
+                &bin,
+                "textures",
+            )
+            .context("failed to build BSP lightmap glTF")?;
+            std::fs::write(output_dir.join(&name), document.json)?;
+            std::fs::write(output_dir.join(bin), document.bin)?;
+            manifest["baked_lighting"]["bsp"] = serde_json::json!({
+                "gltf": name,
+                "source_node": 1,
+                "sections": bsp.sections,
+                "lit_triangles": bsp.lit_triangles,
+            });
+        }
         std::fs::write(
             output_dir.join("apply_ue_lightmaps.py"),
             include_str!("../../../../scripts/apply_ue_lightmaps.py"),

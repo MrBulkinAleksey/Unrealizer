@@ -4,8 +4,9 @@ use serde::Serialize;
 
 use crate::assets::ue3::lightmap::{self, Lightmap};
 use crate::error::Result;
+use crate::ir::level::IrBspLightmap;
 use crate::ir::material::{BlendMode, IrMaterial};
-use crate::ir::{IrActor, IrSkeletalMesh, IrTexture, IrTextureMip};
+use crate::ir::{IrActor, IrMeshSection, IrSkeletalMesh, IrTexture, IrTextureMip};
 use crate::package::Package;
 
 const PAGE_SIZE: usize = 1024;
@@ -14,7 +15,23 @@ const MAX_UV_SETS: usize = 8;
 pub struct MapBakedLighting {
     pub textures: Vec<IrTexture>,
     pub bindings: Vec<BakedLightBinding>,
+    pub bsp: Option<BspRenderLighting>,
 }
+
+pub struct BspRenderLighting {
+    pub mesh: IrSkeletalMesh,
+    pub sections: Vec<BspRenderSection>,
+    pub lit_triangles: usize,
+}
+
+#[derive(Serialize)]
+pub struct BspRenderSection {
+    pub source_material: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub atlas: Option<String>,
+}
+
+pub(super) type BspFaces<'a> = Vec<(usize, &'a IrBspLightmap)>;
 
 #[derive(Serialize)]
 pub struct BakedLightBinding {
@@ -79,6 +96,122 @@ impl VertexPages {
     }
 }
 
+#[derive(Default)]
+struct Atlases {
+    names: HashMap<usize, Option<String>>,
+    textures: Vec<IrTexture>,
+}
+
+impl Atlases {
+    fn load(&mut self, pkg: &Package, data: &[u8], index: usize) -> Option<String> {
+        self.names
+            .entry(index)
+            .or_insert_with(|| {
+                let mut atlas = crate::assets::read_texture(data, pkg, index).ok()?;
+                atlas.name = format!("ue3_atlas_{}", index + 1);
+                atlas.srgb = false;
+                let name = format!("{}.png", atlas.name);
+                self.textures.push(atlas);
+                Some(name)
+            })
+            .clone()
+    }
+}
+
+fn opaque_lit(materials: &[Option<IrMaterial>], slot: usize) -> bool {
+    materials
+        .get(slot)
+        .and_then(Option::as_ref)
+        .is_some_and(|m| m.blend_mode == BlendMode::Opaque && !m.unlit)
+}
+
+fn preview_bsp(
+    world: &IrSkeletalMesh,
+    faces: BspFaces<'_>,
+    materials: &[Option<IrMaterial>],
+    mut load_atlas: impl FnMut(usize) -> Option<String>,
+) -> Option<BspRenderLighting> {
+    if faces.is_empty() {
+        return None;
+    }
+    let mut uv1 = vec![[0.0; 2]; world.vertices.len()];
+    let mut red_green = vec![[0.0; 2]; world.vertices.len()];
+    let mut blue = vec![[0.0; 2]; world.vertices.len()];
+    let mut by_vertex = vec![None; world.vertices.len()];
+    for (first, face) in faces {
+        let range = first..first + face.atlas_uvs.len();
+        let [r, g, b] = face.rgb_scale;
+        uv1[range.clone()].copy_from_slice(&face.atlas_uvs);
+        red_green[range.clone()].fill([r, g]);
+        blue[range.clone()].fill([b, 0.0]);
+        by_vertex[range].fill(Some(face.texture));
+    }
+
+    let mut sections = Vec::new();
+    let mut runs: Vec<Vec<u32>> = Vec::new();
+    let mut lit_triangles = 0;
+    for section in &world.sections {
+        let slot = section.material_index as usize;
+        let eligible = opaque_lit(materials, slot);
+        let start = section.first_index as usize;
+        let end = start + section.index_count as usize;
+        let mut by_atlas = HashMap::new();
+        let mut fallback = None;
+        for tri in world.indices[start..end].chunks_exact(3) {
+            // BSP polygons own their vertices. A triangle never crosses a polygon.
+            let key = by_vertex[tri[0] as usize].filter(|_| eligible);
+            let group = *by_atlas.entry(key).or_insert_with(|| {
+                let atlas = key.and_then(&mut load_atlas);
+                // Missing atlases use the same material section as unbaked triangles.
+                if atlas.is_none() {
+                    return *fallback.get_or_insert_with(|| {
+                        let index = sections.len();
+                        sections.push(BspRenderSection {
+                            source_material: slot,
+                            atlas: None,
+                        });
+                        runs.push(Vec::new());
+                        index
+                    });
+                }
+                let index = sections.len();
+                sections.push(BspRenderSection {
+                    source_material: slot,
+                    atlas,
+                });
+                runs.push(Vec::new());
+                index
+            });
+            runs[group].extend_from_slice(tri);
+            lit_triangles += usize::from(sections[group].atlas.is_some());
+        }
+    }
+    if lit_triangles == 0 {
+        return None;
+    }
+
+    let mut mesh = world.clone();
+    mesh.name = "BSP_Baked_Render".into();
+    // Chart-specific gains are constant across each triangle. Carry them in
+    // float UV attributes so sections with the same material and atlas can merge.
+    mesh.additional_uvs.extend([uv1, red_green, blue]);
+    mesh.sections.clear();
+    mesh.indices.clear();
+    for (i, run) in runs.into_iter().enumerate() {
+        mesh.sections.push(IrMeshSection {
+            material_index: i as i32,
+            first_index: mesh.indices.len() as u32,
+            index_count: run.len() as u32,
+        });
+        mesh.indices.extend(run);
+    }
+    Some(BspRenderLighting {
+        mesh,
+        sections,
+        lit_triangles,
+    })
+}
+
 pub(super) fn collect(
     pkg: &Package,
     data: &[u8],
@@ -87,10 +220,10 @@ pub(super) fn collect(
     atlas_uvs: &[usize],
     materials: &[Option<IrMaterial>],
     first_actor_node: usize,
+    bsp: (&IrSkeletalMesh, BspFaces<'_>),
 ) -> Result<Option<MapBakedLighting>> {
-    let mut textures = Vec::new();
     let mut bindings = Vec::new();
-    let mut atlases = HashMap::new();
+    let mut atlases = Atlases::default();
     let mut pages = VertexPages::default();
     let mut lookup_uvs = vec![None; meshes.len()];
 
@@ -99,12 +232,11 @@ pub(super) fn collect(
             continue;
         };
         let mesh = &mut meshes[mesh_index];
-        if !mesh.sections.iter().any(|section| {
-            materials
-                .get(section.material_index as usize)
-                .and_then(Option::as_ref)
-                .is_some_and(|m| m.blend_mode == BlendMode::Opaque && !m.unlit)
-        }) {
+        if !mesh
+            .sections
+            .iter()
+            .any(|section| opaque_lit(materials, section.material_index as usize))
+        {
             continue;
         }
 
@@ -138,7 +270,7 @@ pub(super) fn collect(
                     );
                     lookup_uvs[mesh_index] = Some(uv_channel);
                 }
-                let (texture, uv_bias) = pages.add(&bgra, &mut textures)?;
+                let (texture, uv_bias) = pages.add(&bgra, &mut atlases.textures)?;
                 bindings.push(BakedLightBinding {
                     node,
                     texture,
@@ -149,25 +281,12 @@ pub(super) fn collect(
                     rgb_scale,
                 });
             }
-            Some(Lightmap::Texture {
-                texture,
-                uv_scale,
-                uv_bias,
-                rgb_scale,
-            }) => {
+            Some(Lightmap::Texture(lm)) => {
                 let uv_channel = atlas_uvs[mesh_index];
                 if uv_channel >= lookup_uvs[mesh_index].unwrap_or(mesh.additional_uvs.len() + 1) {
                     continue;
                 }
-                let name = atlases.entry(texture).or_insert_with(|| {
-                    let mut atlas = crate::assets::read_texture(data, pkg, texture).ok()?;
-                    atlas.name = format!("ue3_atlas_{}", texture + 1);
-                    atlas.srgb = false;
-                    let name = format!("{}.png", atlas.name);
-                    textures.push(atlas);
-                    Some(name)
-                });
-                let Some(texture) = name.clone() else {
+                let Some(texture) = atlases.load(pkg, data, lm.texture) else {
                     continue;
                 };
                 bindings.push(BakedLightBinding {
@@ -175,22 +294,86 @@ pub(super) fn collect(
                     texture,
                     kind: BakedLightKind::Texture,
                     uv_channel,
-                    uv_scale,
-                    uv_bias,
-                    rgb_scale,
+                    uv_scale: lm.uv_scale,
+                    uv_bias: lm.uv_bias,
+                    rgb_scale: lm.rgb_scale,
                 });
             }
             None => {}
         }
     }
 
-    pages.flush(&mut textures)?;
-    Ok((!bindings.is_empty()).then_some(MapBakedLighting { textures, bindings }))
+    pages.flush(&mut atlases.textures)?;
+    let bsp = preview_bsp(bsp.0, bsp.1, materials, |index| {
+        atlases.load(pkg, data, index)
+    });
+    Ok(
+        (!bindings.is_empty() || bsp.is_some()).then_some(MapBakedLighting {
+            textures: atlases.textures,
+            bindings,
+            bsp,
+        }),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bsp_preview_keeps_geometry_and_shares_an_atlas_across_scales() {
+        let mut world = IrSkeletalMesh::new("BSP");
+        world
+            .vertices
+            .extend((0..15).map(|i| crate::ir::IrVertex::new([i as f32, 0.0, 0.0], [1.5, 2.0])));
+        world.indices.extend(0..15);
+        world.sections.push(IrMeshSection {
+            material_index: 0,
+            first_index: 0,
+            index_count: 15,
+        });
+        let lightmap = IrBspLightmap {
+            texture: 1,
+            rgb_scale: [2.0; 3],
+            atlas_uvs: vec![[0.25, 0.5], [0.3, 0.5], [0.25, 0.6]],
+        };
+        let different_scale = IrBspLightmap {
+            rgb_scale: [1.0; 3],
+            ..lightmap.clone()
+        };
+        let missing_atlas = IrBspLightmap {
+            texture: 2,
+            ..lightmap.clone()
+        };
+        let preview = preview_bsp(
+            &world,
+            vec![
+                (3, &lightmap),
+                (6, &different_scale),
+                (9, &missing_atlas),
+                (12, &lightmap),
+            ],
+            &[Some(IrMaterial::new("Floor"))],
+            |i| (i == 1).then(|| "ue3_atlas_2.png".into()),
+        )
+        .unwrap();
+        assert_eq!(preview.lit_triangles, 3);
+        assert_eq!(preview.mesh.vertices, world.vertices);
+        assert_eq!(preview.mesh.additional_uvs[0][3..6], lightmap.atlas_uvs);
+        assert_eq!(
+            preview.mesh.indices,
+            [0, 1, 2, 9, 10, 11, 3, 4, 5, 6, 7, 8, 12, 13, 14]
+        );
+        assert_eq!(preview.sections.len(), 2);
+        assert!(preview.sections[0].atlas.is_none());
+        assert_eq!(
+            preview.sections[1].atlas.as_deref(),
+            Some("ue3_atlas_2.png")
+        );
+        assert_eq!(preview.mesh.additional_uvs[1][3..6], [[2.0; 2]; 3]);
+        assert_eq!(preview.mesh.additional_uvs[2][6..9], [[1.0, 0.0]; 3]);
+        assert!(world.additional_uvs.is_empty());
+    }
 
     #[test]
     fn vertex_placements_use_distinct_rows_and_preserve_rgb() {

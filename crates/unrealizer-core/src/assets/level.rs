@@ -590,6 +590,7 @@ pub(crate) fn assemble_bsp_polys(
             v_vec: at(vectors, surf.v_texture_v, "texture V")?,
             pan_u: surf.pan_u as f32,
             pan_v: surf.pan_v as f32,
+            lightmap: None,
         });
     }
     Ok(polys)

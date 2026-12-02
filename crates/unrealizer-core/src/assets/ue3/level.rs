@@ -15,11 +15,12 @@ use std::collections::{HashMap, HashSet};
 use crate::assets::common::{export_class_name, export_reader, PkgReader};
 use crate::binary::Endianness;
 use crate::error::{ParseError, Result};
+use crate::ir::level::IrBspLightmap;
 use crate::ir::math::{rotate_by_axes, rotator_axes};
 use crate::ir::{IrActor, IrBspPoly, IrLevel, IrLight, IrLightKind};
 use crate::package::{ExportEntry, ObjectRef, Package};
 
-use super::props;
+use super::{lightmap, props};
 
 /// UE3 64-bit `RF_HasStack` (`1 << 57`): precedes `NetIndex` with `FStateFrame`.
 const RF_HAS_STACK_UE3: u64 = 0x0200_0000_0000_0000;
@@ -566,6 +567,7 @@ pub fn read_ue3_model_polys(
     struct RawNode {
         i_vert_pool: i32,
         i_surf: i32,
+        component: u16,
         num_vertices: u8,
     }
     let node_elem = r.read_i32()?;
@@ -582,7 +584,9 @@ pub fn read_ue3_model_polys(
         r.skip(16)?; // Plane (FPlane)
         let i_vert_pool = r.read_i32()?;
         let i_surf = r.read_i32()?;
-        r.skip(28)?; // iVertexIndex, ComponentIndex, ComponentNodeIndex, ComponentElementIndex, iBack, iFront, iPlane, iCollisionBound
+        r.skip(4)?; // iVertexIndex
+        let component = r.read_u16()?;
+        r.skip(22)?; // ComponentNodeIndex, ComponentElementIndex, iBack, iFront, iPlane, iCollisionBound
         let _iz0 = r.read_u8()?;
         let _iz1 = r.read_u8()?;
         let num_vertices = r.read_u8()?;
@@ -591,6 +595,7 @@ pub fn read_ue3_model_polys(
         nodes.push(RawNode {
             i_vert_pool,
             i_surf,
+            component,
             num_vertices,
         });
     }
@@ -638,16 +643,23 @@ pub fn read_ue3_model_polys(
         });
     }
     let vert_count = read_checked_count(&mut r, 5_000_000, "UModel Verts")?;
-    let vert_tail = (vert_elem - 4) as u64;
     let mut vert_points = Vec::with_capacity(vert_count);
     for _ in 0..vert_count {
         let p_vertex = r.read_i32()?;
-        r.skip(vert_tail)?;
-        vert_points.push(p_vertex);
+        r.skip(4)?; // iSide
+        let shadow_uv = [r.read_f32()?, r.read_f32()?];
+        r.skip(8)?; // BackfaceShadowTexCoord
+        vert_points.push((p_vertex, shadow_uv));
     }
 
     let mut polys = Vec::with_capacity(nodes.len());
-    for node in nodes {
+    let lightmaps = pkg
+        .exports
+        .iter()
+        .position(|entry| entry == export)
+        .map(|index| lightmap::bsp_bindings(pkg, data, index))
+        .unwrap_or_default();
+    for (node_index, node) in nodes.into_iter().enumerate() {
         if node.num_vertices < 3 {
             continue;
         }
@@ -684,7 +696,8 @@ pub fn read_ue3_model_polys(
         };
         let mut vertices = Vec::with_capacity(node.num_vertices as usize);
         let mut valid = true;
-        for &pv in &vert_points[vp_start..vp_end] {
+        let corners = &vert_points[vp_start..vp_end];
+        for &(pv, _) in corners {
             if let Some(&pt) = usize::try_from(pv).ok().and_then(|i| points.get(i)) {
                 vertices.push(pt);
             } else {
@@ -695,6 +708,28 @@ pub fn read_ue3_model_polys(
         if !valid || vertices.len() < 3 {
             continue;
         }
+        let lightmap = u16::try_from(node_index)
+            .ok()
+            .and_then(|index| lightmaps.get(&index).and_then(Option::as_ref))
+            .filter(|binding| {
+                binding.component == node.component && binding.material == surf.material
+            })
+            .and_then(|binding| {
+                let lm = binding.lightmap;
+                let atlas_uvs: Vec<_> = corners
+                    .iter()
+                    .map(|&(_, uv)| [0, 1].map(|i| uv[i] * lm.uv_scale[i] + lm.uv_bias[i]))
+                    .collect();
+                atlas_uvs
+                    .iter()
+                    .flatten()
+                    .all(|v| (-0.001..=1.001).contains(v))
+                    .then_some(IrBspLightmap {
+                        texture: lm.texture,
+                        rgb_scale: lm.rgb_scale,
+                        atlas_uvs,
+                    })
+            });
         polys.push(IrBspPoly {
             vertices,
             normal,
@@ -705,6 +740,7 @@ pub fn read_ue3_model_polys(
             v_vec,
             pan_u: 0.0,
             pan_v: 0.0,
+            lightmap,
         });
     }
     Ok(polys)
@@ -772,10 +808,7 @@ pub fn read_world_bsp(pkg: &Package, data: &[u8]) -> Result<Vec<IrBspPoly>> {
     let Some(model_idx) = find_world_model_ref(pkg, level_idx, data) else {
         return Ok(Vec::new());
     };
-    let Some(model_export) = pkg.exports.get(model_idx) else {
-        return Ok(Vec::new());
-    };
-    read_ue3_model_polys(pkg, model_export, data)
+    read_ue3_model_polys(pkg, &pkg.exports[model_idx], data)
 }
 
 fn read_terrain_export(

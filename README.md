@@ -152,7 +152,10 @@ For supported UT3 PC maps the same export also includes `lightmaps/` and
 `apply_ue_lightmaps.py`. Keep them beside `map.json` and run the importer
 with rendering enabled. The importer previews diffuse vertex and texture
 lightmaps on the placed static meshes, sharing the original mesh assets.
-BSP lightmaps and directional coefficients are outside that preview.
+When available, keep the exported `*-bsp-light.gltf` and `*-bsp-light.bin`
+alongside the main glTF. It keeps BSP material UVs in channel 0, atlas UVs
+in channel 1, and diffuse RGB scales in channels 2 and 3. The importer uses
+this mesh for rendering and keeps the original BSP mesh for collision.
 Pass `baked_lighting=False` to `import_map` to disable the preview.
 
 To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS` to your local sample directory before `cargo test --workspace`.

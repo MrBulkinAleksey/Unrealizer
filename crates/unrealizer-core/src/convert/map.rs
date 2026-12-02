@@ -934,18 +934,19 @@ fn append_bsp_poly_tris(poly: &IrBspPoly, first: u32, run: &mut Vec<u32>) {
     }
 }
 
-fn build_ue3_world(
-    polys: &[IrBspPoly],
+fn build_ue3_world<'a>(
+    polys: &'a [IrBspPoly],
     pkg: &Package,
     data: &[u8],
     search: &mut PackageSearch,
     slots: &mut Ue3SlotTable,
     report: &mut FidelityReport,
-) -> IrSkeletalMesh {
+) -> (IrSkeletalMesh, lighting::BspFaces<'a>) {
     let map = (pkg, data);
     let mut by_slot: HashMap<usize, Vec<u32>> = HashMap::new();
     let mut order = Vec::new();
     let mut mesh = IrSkeletalMesh::new("BSP");
+    let mut lit_faces = Vec::new();
     let mut skipped_hidden = 0usize;
 
     for poly in polys {
@@ -955,6 +956,9 @@ fn build_ue3_world(
         }
         let slot = slots.slot(None, poly.texture, map, search);
         let first = mesh.vertices.len() as u32;
+        if let Some(lightmap) = &poly.lightmap {
+            lit_faces.push((first as usize, lightmap));
+        }
         for p in &poly.vertices {
             let d = [
                 p[0] - poly.base[0],
@@ -993,7 +997,7 @@ fn build_ue3_world(
             "{skipped_hidden} invisible/portal BSP polygons left out"
         ));
     }
-    mesh
+    (mesh, lit_faces)
 }
 
 struct Ue3BakeLayer {
@@ -1358,7 +1362,8 @@ fn load_ue3_map(
     let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
     let mut slots = Ue3SlotTable::default();
 
-    let world = build_ue3_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
+    let (world, lit_faces) =
+        build_ue3_world(&level.bsp, pkg, data, search, &mut slots, &mut report);
     let terrains = build_ue3_terrains(pkg, data, search, &mut slots, &mut report);
 
     let mut placed_meshes = Vec::new();
@@ -1440,12 +1445,19 @@ fn load_ue3_map(
         &atlas_uvs,
         &slots.materials,
         1 + usize::from(!world.vertices.is_empty()) + terrains.len(),
+        (&world, lit_faces),
     )?;
     if let Some(baked) = baked_lighting.as_ref() {
         report.preserve(format!(
             "{} static mesh lightmap bindings (diffuse preview in the UE editor importer)",
             baked.bindings.len()
         ));
+        if let Some(bsp) = &baked.bsp {
+            report.preserve(format!(
+                "{} BSP triangles with diffuse lightmaps (UE editor importer preview)",
+                bsp.lit_triangles
+            ));
+        }
     }
     let texture_animations = vec![None; slots.materials.len()];
     Ok(MapClosure {
@@ -2516,6 +2528,7 @@ mod tests {
             v_vec: [0.0, 1.0, 0.0],
             pan_u: 0.0,
             pan_v: 0.0,
+            lightmap: None,
         };
         let empty_pkg = Package {
             header: crate::package::PackageHeader {
@@ -2556,7 +2569,7 @@ mod tests {
         let mut search = PackageSearch::new(Vec::new());
         let mut slots = Ue3SlotTable::default();
         let mut report = FidelityReport::new("test", "gltf");
-        let bsp = build_ue3_world(
+        let (bsp, _) = build_ue3_world(
             &[poly],
             &empty_pkg,
             &[],

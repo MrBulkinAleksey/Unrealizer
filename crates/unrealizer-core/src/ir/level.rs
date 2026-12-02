@@ -19,6 +19,16 @@ pub struct IrBspPoly {
     pub v_vec: [f32; 3],
     pub pan_u: f32,
     pub pan_v: f32,
+    /// Atlas UVs and diffuse decode scale for this UE3 BSP polygon.
+    pub lightmap: Option<IrBspLightmap>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct IrBspLightmap {
+    /// Zero-based index of the atlas export in the level package.
+    pub texture: usize,
+    pub rgb_scale: [f32; 3],
+    pub atlas_uvs: Vec<[f32; 2]>,
 }
 
 /// A placed actor and the transform/visual fields converters care about.

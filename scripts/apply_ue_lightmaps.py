@@ -73,25 +73,36 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
         node.set_editor_property('sampler_type', sampler)
         return node
 
-    def rg(param, x, y):
+    def mask(param, channels, x, y):
         node = expression(unreal.MaterialExpressionComponentMask, x, y)
         for name in ('r', 'g', 'b', 'a'):
-            node.set_editor_property(name, name in ('r', 'g'))
+            node.set_editor_property(name, name in channels)
         connect(param, node, 'Input')
         return node
 
-    uv = expression(unreal.MaterialExpressionTextureCoordinate, -970, 250)
-    uv.set_editor_property('coordinate_index', channel)
-    scale = rg(vector_param('AtlasUVScale', _vector(1, 1, 0, 0), -1210, 350, 0), -970, 355)
-    bias = rg(vector_param('AtlasUVBias', _vector(0, 0, 0, 0), -1210, 535, 4), -970, 540)
-    scaled = binary(unreal.MaterialExpressionMultiply, uv, scale, -735, 260)
-    coordinates = binary(unreal.MaterialExpressionAdd, scaled, bias, -525, 255)
+    def texcoords(index, x, y):
+        uv = expression(unreal.MaterialExpressionTextureCoordinate, x, y)
+        uv.set_editor_property('coordinate_index', index)
+        return uv
+
+    coordinates = texcoords(channel, -970, 250)
+    if kind == 'bsp':
+        red_green = texcoords(2, -970, 425)
+        blue = mask(texcoords(3, -1020, 575), 'r', -795, 570)
+        gain = binary(unreal.MaterialExpressionAppendVector, red_green, blue, -625, 425)
+    else:
+        scale = mask(vector_param('AtlasUVScale', _vector(1, 1, 0, 0), -1210, 350, 0),
+                     'rg', -970, 355)
+        bias = mask(vector_param('AtlasUVBias', _vector(0, 0, 0, 0), -1210, 535, 4),
+                    'rg', -970, 540)
+        scaled = binary(unreal.MaterialExpressionMultiply, coordinates, scale, -735, 260)
+        coordinates = binary(unreal.MaterialExpressionAdd, scaled, bias, -525, 255)
+        gain = vector_param('AtlasRGBScale', _vector(1, 1, 1, 1), -105, 410, 8)
     raw = sample('SourceAtlas', atlas, unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR, -350, 240)
     connect(coordinates, raw, 'Coordinates')
     decode = expression(unreal.MaterialExpressionPower, -110, 270)
     decode.set_editor_property('const_exponent', 2.2)
     connect(raw, decode, 'Base')
-    gain = vector_param('AtlasRGBScale', _vector(1, 1, 1, 1), -105, 410, 8)
     irradiance = binary(unreal.MaterialExpressionMultiply, decode, gain, 100, 235)
     if kind == 'vertex':
         # Read one texel at each vertex, decode there, then interpolate light
@@ -134,17 +145,46 @@ def _placement_data(binding):
     return [*scale, 0.0, 0.0, *bias, 0.0, 0.0, *gain, 1.0]
 
 
-def apply_baked_lighting(folder, destination, gltf, manifest, components):
+def _opaque_lit(source):
+    return (source.get('alphaMode', 'OPAQUE') == 'OPAQUE'
+            and 'KHR_materials_unlit' not in source.get('extensions', {}))
+
+
+def _instance(tools, destination, name, master_key, original, source, atlas):
+    materials = unreal.MaterialEditingLibrary
+    diffuse = materials.get_material_instance_texture_parameter_value(original, 'BaseColorTexture')
+    if diffuse is None:
+        diffuse = unreal.load_asset('/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture')
+    if diffuse is None:
+        raise RuntimeError(f'Could not resolve base color for {original.get_name()}')
+    parent = _preview_material(tools, destination, *master_key, diffuse, atlas)
+    path = f'{destination}/{name}'
+    instance = (unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path)
+                else tools.create_asset(name, destination, unreal.MaterialInstanceConstant,
+                                        unreal.MaterialInstanceConstantFactoryNew()))
+    if instance is None:
+        raise RuntimeError(f'Could not create {path}')
+    materials.set_material_instance_parent(instance, parent)
+    pbr = source.get('pbrMetallicRoughness', {})
+    tint = _vector(*pbr.get('baseColorFactor', [1.0, 1.0, 1.0, 1.0]))
+    if not all((materials.set_material_instance_texture_parameter_value(instance, 'DiffuseTexture', diffuse),
+                materials.set_material_instance_texture_parameter_value(instance, 'SourceAtlas', atlas),
+                materials.set_material_instance_vector_parameter_value(instance, 'DiffuseTint', tint))):
+        raise RuntimeError(f'Could not configure {path}')
+    materials.update_material_instance(instance)
+    return instance
+
+
+def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atlas_assets=None):
     """Apply per-instance lightmaps and return the number of updated placements."""
     if manifest.get('version') != 1:
         raise ValueError('Unsupported Unrealizer baked lighting manifest')
 
     tools = unreal.AssetToolsHelpers.get_asset_tools()
-    materials = unreal.MaterialEditingLibrary
     destination += '/BakedLighting'
     document_materials = gltf.get('materials', [])
-    atlas_assets = {}
-    parent_assets = {}
+    if atlas_assets is None:
+        atlas_assets = {}
     instances = {}
     seen = set()
     applied = 0
@@ -167,40 +207,17 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components):
             if source_index is None:
                 continue
             source = document_materials[source_index]
-            if (source.get('alphaMode', 'OPAQUE') != 'OPAQUE'
-                    or 'KHR_materials_unlit' in source.get('extensions', {})):
+            if not _opaque_lit(source):
                 continue
-            texture = materials.get_material_instance_texture_parameter_value(original, 'BaseColorTexture')
-            if texture is None:
-                texture = unreal.load_asset('/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture')
-            if texture is None:
-                raise RuntimeError(f'Could not resolve base color for {original.get_name()}')
             master_key = (kind, channel, source.get('doubleSided', False))
             key = (*master_key, filename, source_index)
             if key not in instances:
                 if filename not in atlas_assets:
                     atlas_assets[filename] = _atlas(tools, Path(folder) / 'lightmaps' / filename,
                                                     destination, kind)
-                atlas = atlas_assets[filename]
-                if master_key not in parent_assets:
-                    parent_assets[master_key] = _preview_material(tools, destination, *master_key,
-                                                                  texture, atlas)
                 name = f'MI_{kind}_{channel}_{int(master_key[2])}_{Path(filename).stem}_{source_index}'
-                path = f'{destination}/{name}'
-                instance = (unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path)
-                            else tools.create_asset(name, destination, unreal.MaterialInstanceConstant,
-                                                    unreal.MaterialInstanceConstantFactoryNew()))
-                if instance is None:
-                    raise RuntimeError(f'Could not create {path}')
-                materials.set_material_instance_parent(instance, parent_assets[master_key])
-                pbr = source.get('pbrMetallicRoughness', {})
-                tint = _vector(*pbr.get('baseColorFactor', [1.0, 1.0, 1.0, 1.0]))
-                if not all((materials.set_material_instance_texture_parameter_value(instance, 'DiffuseTexture', texture),
-                            materials.set_material_instance_texture_parameter_value(instance, 'SourceAtlas', atlas),
-                            materials.set_material_instance_vector_parameter_value(instance, 'DiffuseTint', tint))):
-                    raise RuntimeError(f'Could not configure {path}')
-                materials.update_material_instance(instance)
-                instances[key] = instance
+                instances[key] = _instance(tools, destination, name, master_key, original, source,
+                                           atlas_assets[filename])
             overrides.append((slot, instances[key]))
         if overrides:
             component.modify()
@@ -209,3 +226,86 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components):
             component.set_default_custom_primitive_data_float_array(0, data)
             applied += 1
     return applied
+
+
+def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_assets):
+    """Render the BSP atlas sections while retaining the original collision body."""
+    original = components.get(bsp['source_node'])
+    filename = bsp['gltf']
+    if original is None or filename != f'{gltf_path.stem}-bsp-light.gltf':
+        raise ValueError('Invalid BSP lightmap scene in map.json')
+    original_slots = {}
+    for slot in range(original.get_num_materials()):
+        material = original.get_material(slot)
+        original_slots[_material_index(material)] = material
+
+    tools = unreal.AssetToolsHelpers.get_asset_tools()
+    lighting_path = destination + '/BakedLighting'
+    materials = gltf['materials']
+    replacement = []
+    count = 0
+    for index, section in enumerate(bsp['sections']):
+        source_id = section['source_material']
+        if source_id not in original_slots or not 0 <= source_id < len(materials):
+            raise ValueError(f'Unknown source material in BSP section {index}')
+        material = original_slots[source_id]
+        source = materials[source_id]
+        if 'atlas' in section:
+            atlas_name = section['atlas']
+            if not _opaque_lit(source) or not re.fullmatch(r'ue3_atlas_\d+\.png', atlas_name):
+                raise ValueError(f'Invalid diffuse lighting in BSP section {index}')
+            if atlas_name not in atlas_assets:
+                atlas_assets[atlas_name] = _atlas(
+                    tools, gltf_path.parent / 'lightmaps' / atlas_name, lighting_path, 'bsp')
+            material = _instance(tools, lighting_path, f'MI_bsp_{index}',
+                                 ('bsp', 1, source.get('doubleSided', False)), material, source,
+                                 atlas_assets[atlas_name])
+            count += 1
+        replacement.append(material)
+
+    path = gltf_path.with_name(filename)
+    task = unreal.AssetImportTask()
+    task.filename = str(path)
+    task.destination_path = destination + '/BspRender'
+    task.automated = True
+    task.replace_existing = True
+    tools.import_asset_tasks([task])
+    meshes = [asset for asset in task.get_objects() if isinstance(asset, unreal.StaticMesh)]
+    if len(meshes) != 1:
+        raise RuntimeError(f'Expected one BSP render mesh from {path}')
+    mesh = meshes[0]
+    indices = [_material_index(slot.get_editor_property('material_interface'))
+               for slot in mesh.get_editor_property('static_materials')]
+    if None in indices or sorted(indices) != list(range(len(replacement))):
+        raise RuntimeError('Interchange did not preserve the BSP lightmap section slots')
+    mesh_editor = unreal.get_editor_subsystem(unreal.StaticMeshEditorSubsystem)
+    settings = mesh_editor.get_nanite_settings(mesh)
+    if settings.get_editor_property('enabled'):
+        # Use the regular mesh for the original BSP triangles and atlas UVs.
+        settings.set_editor_property('enabled', False)
+        mesh_editor.set_nanite_settings(mesh, settings, True)
+
+    editor = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
+    source_actor = original.get_owner()
+    actor = editor.spawn_actor_from_class(unreal.StaticMeshActor, source_actor.get_actor_location(),
+                                          source_actor.get_actor_rotation())
+    if actor is None:
+        raise RuntimeError('Could not place the BSP render mesh')
+    try:
+        component = actor.get_component_by_class(unreal.StaticMeshComponent)
+        component.modify()
+        # Set the profile on the empty component so Chaos never registers a
+        # collidable copy of the BSP in the editor world.
+        component.set_collision_profile_name('NoCollision')
+        actor.set_actor_label('BSP Baked Render')
+        actor.set_actor_transform(source_actor.get_actor_transform(), False, True)
+        if not component.set_static_mesh(mesh):
+            raise RuntimeError('Could not assign the BSP render mesh')
+        for slot, section_id in enumerate(indices):
+            component.set_material(slot, replacement[section_id])
+        original.modify()
+        original.set_editor_property('visible', False)
+    except Exception:
+        editor.destroy_actor(actor)
+        raise
+    return count
