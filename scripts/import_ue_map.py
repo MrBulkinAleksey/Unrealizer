@@ -1,4 +1,4 @@
-"""Import an Unrealizer UE3 map and apply the collision from its map.json.
+"""Import an Unrealizer UE3 map with its collision, materials, and lights.
 
 Run inside Unreal Editor with Python, Interchange, and Geometry Script enabled.
 """
@@ -64,8 +64,22 @@ def _additive_materials(assets, gltf):
     return list(additive.values())
 
 
+def _spotlight_ranges(gltf):
+    extension = 'KHR_lights_punctual'
+    lights = gltf.get('extensions', {}).get(extension, {}).get('lights', [])
+    ranges = {}
+    for index, node in enumerate(gltf['nodes']):
+        punctual = node.get('extensions', {}).get(extension)
+        if punctual is None:
+            continue
+        light = lights[punctual['light']]
+        if light['type'] == 'spot' and 'range' in light:
+            ranges[index] = light['range'] * 100.0  # metres to centimetres
+    return ranges
+
+
 def import_map(gltf_path, destination, *, save=False):
-    """Import into the open level and apply the source collision and material modes."""
+    """Import into the open level and restore the map's UE3 settings."""
     gltf_path = Path(gltf_path).resolve()
     gltf = json.loads(gltf_path.read_text(encoding='utf-8'))
     sidecar = json.loads(gltf_path.with_name('map.json').read_text(encoding='utf-8'))
@@ -83,6 +97,7 @@ def import_map(gltf_path, destination, *, save=False):
     if any(entry['mode'] == 'convex' for entry in modes) and not hasattr(unreal, 'GeometryScript_Collision'):
         raise RuntimeError('Enable the Geometry Script plugin to import the source convex hulls')
 
+    spot_ranges = _spotlight_ranges(gltf)
     shapes = {index: _convex_shapes(entry['hulls']) for index, entry in enumerate(modes)
               if entry['mode'] == 'convex'}
     editor = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
@@ -95,14 +110,23 @@ def import_map(gltf_path, destination, *, save=False):
         raise RuntimeError(f'Interchange could not import {gltf_path}')
 
     by_node = {}
+    spots_by_node = {}
     assets = {}
     source_by_asset = {}
     for actor in editor.get_all_level_actors():
-        if not isinstance(actor, unreal.StaticMeshActor) or actor.get_path_name() in before:
+        is_mesh = isinstance(actor, unreal.StaticMeshActor)
+        is_spot = bool(spot_ranges) and isinstance(actor, unreal.SpotLight)
+        if not (is_mesh or is_spot) or actor.get_path_name() in before:
             continue
         # Interchange's glTF scene actors keep the source node index in their object names.
         match = re.search(r'_node_(\d+)(?:_\d+)?$', actor.get_name())
         index = int(match.group(1)) if match else None
+        if is_spot:
+            if index in spot_ranges:
+                if index in spots_by_node:
+                    raise RuntimeError(f'Cannot match spotlight {actor.get_name()} to a unique glTF node')
+                spots_by_node[index] = actor.get_component_by_class(unreal.SpotLightComponent)
+            continue
         if index not in nodes or index in by_node:
             raise RuntimeError(f'Cannot match imported actor {actor.get_name()} to a unique glTF node')
         component = actor.get_component_by_class(unreal.StaticMeshComponent)
@@ -115,6 +139,8 @@ def import_map(gltf_path, destination, *, save=False):
         by_node[index] = component
     if by_node.keys() != nodes.keys():
         raise RuntimeError('Interchange did not import every glTF mesh node as a Static Mesh Actor')
+    if spots_by_node.keys() != spot_ranges.keys():
+        raise RuntimeError('Interchange did not import every glTF spotlight with a finite range')
 
     additive_materials = _additive_materials(assets, gltf)
 
@@ -152,6 +178,10 @@ def import_map(gltf_path, destination, *, save=False):
         mat.set_editor_property('base_property_overrides', overrides)
         unreal.MaterialEditingLibrary.update_material_instance(mat)
 
+    # Interchange restores spotlight angles and intensity but can omit the glTF range.
+    for index, component in spots_by_node.items():
+        component.set_editor_property('attenuation_radius', spot_ranges[index])
+
     if save:
         levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
         if not unreal.EditorAssetLibrary.save_directory(destination, only_if_is_dirty=False, recursive=True):
@@ -162,6 +192,7 @@ def import_map(gltf_path, destination, *, save=False):
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),
             'disabled_actors': disabled_count, 'additive_materials': len(additive_materials),
+            'spotlight_ranges': len(spots_by_node),
             'unavailable_meshes': sum(modes[index]['mode'] == 'unavailable' for index in assets)}
 
 
@@ -170,4 +201,4 @@ if __name__ == '__main__':
     manifest = json.loads((folder / 'map.json').read_text(encoding='utf-8'))
     gltf = folder / manifest['collision']['gltf']
     destination = '/Game/Unrealizer/' + re.sub(r'[^a-zA-Z0-9_]', '_', gltf.stem)
-    unreal.log(f'Unrealizer map collision: {import_map(gltf, destination)}')
+    unreal.log(f'Unrealizer map import: {import_map(gltf, destination)}')
