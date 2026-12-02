@@ -1,0 +1,32 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Plasma Link Hybrid (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT3 Link Gun receiver fused with a UT2004 New Link Gun barrel and a UT99 Pulse Gun stock.",
+    "games": ["ut99", "ut2004", "ut3"],
+    "tags": ["cross-engine", "link-gun", "pulse-gun", "ut99", "ut2004", "ut3"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/plasma-link-hybrid.png"
+  },
+  "recipe": {
+    "name": "PlasmaLinkHybrid",
+    "base": "ut3_link",
+    "parts": [
+      { "source": "ut2k4_link", "parts": ["barrel"] },
+      { "source": "ut99_pulse", "parts": ["stock"] }
+    ],
+    "fire_modes": [
+      { "mode": "primary", "projectile": "plasma_sphere" }
+    ],
+    "sources": {
+      "ut3_link":   { "package": "ut3:UTGame/CookedPC/Weapons/WP_LinkGun.upk", "asset": "SK_WP_LinkGun_3P", "split": { "stock_end": 0.22, "barrel_start": 0.68 } },
+      "ut2k4_link": { "package": "ut2004:Animations/NewWeapons2004.ukx", "asset": "NewLinkGun_3rd", "split": { "barrel_start": 0.72 } },
+      "ut99_pulse": { "package": "ut99:System/BotPack.u", "asset": "PulsePickup", "split": { "stock_end": 0.32 } }
+    },
+    "projectiles": {
+      "plasma_sphere": { "package": "ut99:System/BotPack.u", "class": "PlasmaSphere" }
+    }
+  }
+}

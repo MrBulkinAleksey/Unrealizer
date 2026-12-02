@@ -16,6 +16,7 @@ pub mod app;
 pub mod browser;
 pub mod builder;
 pub mod camera;
+pub mod diagnostics;
 pub mod loaders;
 pub mod mapbuilder;
 pub mod photo;
@@ -25,6 +26,7 @@ pub mod render;
 pub mod scene;
 pub mod script_editor;
 pub mod theme;
+pub mod updater;
 pub mod viewport;
 pub mod weapon_builder;
 

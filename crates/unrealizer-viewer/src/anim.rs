@@ -9,9 +9,24 @@ use unrealizer_core::ir::{IrAnimSequence, IrSkeletalMesh, IrSkeleton};
 
 #[derive(Debug, Clone, PartialEq)]
 struct Track {
-    times: Vec<f32>,
+    rot_times: Vec<f32>,
     rotations: Vec<Quat>,
+    rot_step: bool,
+    trans_times: Vec<f32>,
     translations: Vec<Vec3>,
+    trans_step: bool,
+}
+
+/// Raw track inputs supplied by loaders (separate rotation/translation clocks
+/// and optional STEP interpolation flags).
+#[derive(Debug, Clone, Default)]
+pub struct RawTrack {
+    pub rot_times: Vec<f32>,
+    pub rotations: Vec<Quat>,
+    pub rot_step: bool,
+    pub trans_times: Vec<f32>,
+    pub translations: Vec<Vec3>,
+    pub trans_step: bool,
 }
 
 /// One animation, keys already converted to viewer conventions.
@@ -32,6 +47,8 @@ pub struct Skin {
     /// Per vertex: up to 8 `(bone, weight)` pairs.
     influences: Vec<Vec<(usize, f32)>>,
     pub animations: Vec<ViewAnimation>,
+    /// True when bind/inverse-bind/animations live in glTF meters/Y-up space.
+    gltf_space: bool,
 }
 
 /// A posed mesh: skinned vertices plus bone positions.
@@ -96,6 +113,7 @@ impl Skin {
                 })
                 .collect(),
             animations: Vec::new(),
+            gltf_space: false,
         };
         skin.inverse_bind = skin
             .globals(&skin.bind_local)
@@ -110,12 +128,60 @@ impl Skin {
         Some(skin)
     }
 
+    /// Build a skin directly from glTF joint transforms, inverse bind matrices,
+    /// vertex skin weights, and animations (evaluated in glTF space).
+    pub fn from_gltf(
+        parents: Vec<Option<usize>>,
+        bind_local: Vec<(Vec3, Quat, Vec3)>,
+        inverse_bind: Vec<Mat4>,
+        influences: Vec<Vec<(usize, f32)>>,
+        animations: Vec<ViewAnimation>,
+    ) -> Option<Self> {
+        if bind_local.is_empty()
+            || parents.len() != bind_local.len()
+            || inverse_bind.len() != bind_local.len()
+            || influences.iter().all(|v| v.is_empty())
+        {
+            return None;
+        }
+        Some(Skin {
+            parents,
+            bind_local,
+            inverse_bind,
+            influences,
+            animations,
+            gltf_space: true,
+        })
+    }
+
     fn globals(&self, locals: &[(Vec3, Quat, Vec3)]) -> Vec<Mat4> {
-        let mut out: Vec<Mat4> = Vec::with_capacity(locals.len());
-        for (i, (t, r, s)) in locals.iter().enumerate() {
-            let local = Mat4::from_scale_rotation_translation(*s, *r, *t);
-            let parent = self.parents[i].map_or(Mat4::IDENTITY, |p| out[p]);
-            out.push(parent * local);
+        let mut out = vec![Mat4::IDENTITY; locals.len()];
+        let mut state = vec![0u8; locals.len()];
+        fn eval(
+            i: usize,
+            parents: &[Option<usize>],
+            locals: &[(Vec3, Quat, Vec3)],
+            out: &mut [Mat4],
+            state: &mut [u8],
+        ) -> Mat4 {
+            if state[i] == 2 {
+                return out[i];
+            }
+            if state[i] == 1 {
+                return Mat4::IDENTITY;
+            }
+            state[i] = 1;
+            let (t, r, s) = locals[i];
+            let local = Mat4::from_scale_rotation_translation(s, r, t);
+            let parent = parents[i]
+                .filter(|&p| p < locals.len())
+                .map_or(Mat4::IDENTITY, |p| eval(p, parents, locals, out, state));
+            out[i] = parent * local;
+            state[i] = 2;
+            out[i]
+        }
+        for i in 0..locals.len() {
+            eval(i, &self.parents, locals, &mut out, &mut state);
         }
         out
     }
@@ -152,29 +218,54 @@ impl Skin {
         let mut out_p = Vec::with_capacity(positions.len());
         let mut out_n = Vec::with_capacity(positions.len());
         for (i, p) in positions.iter().enumerate() {
-            let p = Vec3::from(*p);
-            let n = Vec3::from(normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]));
+            let p_orig = Vec3::from(*p);
+            let n_orig = Vec3::from(normals.get(i).copied().unwrap_or([0.0, 0.0, 1.0]));
             let infl = self.influences.get(i).map(Vec::as_slice).unwrap_or(&[]);
             let total: f32 = infl.iter().map(|(_, w)| w).sum();
             if infl.is_empty() || total <= 0.0 {
-                out_p.push(p.to_array());
-                out_n.push(n.to_array());
+                out_p.push(p_orig.to_array());
+                out_n.push(n_orig.to_array());
                 continue;
             }
+            let (p, n) = if self.gltf_space {
+                (
+                    Vec3::new(p_orig.x, p_orig.z, p_orig.y) * 0.01,
+                    Vec3::new(n_orig.x, n_orig.z, n_orig.y),
+                )
+            } else {
+                (p_orig, n_orig)
+            };
             let mut sp = Vec3::ZERO;
             let mut sn = Vec3::ZERO;
             for &(bone, w) in infl {
-                let m = skinning[bone];
+                let Some(m) = skinning.get(bone) else {
+                    continue;
+                };
                 sp += m.transform_point3(p) * (w / total);
                 sn += m.transform_vector3(n) * (w / total);
+            }
+            if self.gltf_space {
+                sp = Vec3::new(sp.x, sp.z, sp.y) * 100.0;
+                sn = Vec3::new(sn.x, sn.z, sn.y);
             }
             out_p.push(sp.to_array());
             out_n.push(sn.normalize_or(Vec3::Z).to_array());
         }
+        let bones = globals
+            .iter()
+            .map(|m| {
+                let t = m.w_axis.truncate();
+                if self.gltf_space {
+                    Vec3::new(t.x, t.z, t.y) * 100.0
+                } else {
+                    t
+                }
+            })
+            .collect();
         Pose {
             positions: out_p,
             normals: out_n,
-            bones: globals.iter().map(|m| m.w_axis.truncate()).collect(),
+            bones,
         }
     }
 }
@@ -189,13 +280,24 @@ impl ViewAnimation {
             }
             duration = duration.max(*t.times.last().unwrap());
             tracks[t.bone] = Some(Track {
-                times: t.times.clone(),
+                rot_times: if t.rotations.is_empty() {
+                    Vec::new()
+                } else {
+                    t.times.clone()
+                },
                 rotations: t
                     .rotations
                     .iter()
                     .map(|q| legacy_quat(*q, t.bone))
                     .collect(),
+                trans_times: if t.translations.is_empty() {
+                    Vec::new()
+                } else {
+                    t.times.clone()
+                },
                 translations: t.translations.iter().map(|p| Vec3::from(*p)).collect(),
+                rot_step: false,
+                trans_step: false,
             });
         }
         if seq.num_frames > 0 && seq.rate > 0.0 {
@@ -208,33 +310,81 @@ impl ViewAnimation {
             tracks,
         }
     }
+
+    /// Build an animation directly from glTF joint tracks.
+    pub fn from_raw_tracks(name: String, raw: Vec<Option<RawTrack>>) -> Self {
+        let mut duration = 0.0f32;
+        let tracks = raw
+            .into_iter()
+            .map(|opt| {
+                opt.map(|rt| {
+                    if let Some(&last) = rt.rot_times.last() {
+                        duration = duration.max(last);
+                    }
+                    if let Some(&last) = rt.trans_times.last() {
+                        duration = duration.max(last);
+                    }
+                    Track {
+                        rot_times: rt.rot_times,
+                        rotations: rt.rotations,
+                        rot_step: rt.rot_step,
+                        trans_times: rt.trans_times,
+                        translations: rt.translations,
+                        trans_step: rt.trans_step,
+                    }
+                })
+            })
+            .collect();
+        ViewAnimation {
+            name,
+            duration: duration.max(1.0 / 30.0),
+            frame_count: 0,
+            tracks,
+        }
+    }
+}
+
+fn sample_span(times: &[f32], time: f32) -> (usize, usize, f32) {
+    match times.iter().position(|&k| k > time) {
+        Some(0) => (0, 0, 0.0),
+        Some(next) => {
+            let prev = next - 1;
+            let span = times[next] - times[prev];
+            let f = if span > 0.0 {
+                (time - times[prev]) / span
+            } else {
+                0.0
+            };
+            (prev, next, f.clamp(0.0, 1.0))
+        }
+        None => {
+            let last = times.len() - 1;
+            (last, last, 0.0)
+        }
+    }
 }
 
 impl Track {
-    /// Linear (slerp for rotation) sample at `time`, clamped to the keys.
+    /// Sample at `time` (linear/slerp or step hold), clamped to the keys.
     fn sample(&self, time: f32) -> (Option<Vec3>, Option<Quat>) {
-        let (a, b, f) = match self.times.iter().position(|&k| k > time) {
-            Some(0) => (0, 0, 0.0),
-            Some(next) => {
-                let prev = next - 1;
-                let span = self.times[next] - self.times[prev];
-                let f = if span > 0.0 {
-                    (time - self.times[prev]) / span
-                } else {
-                    0.0
-                };
-                (prev, next, f.clamp(0.0, 1.0))
-            }
-            None => (self.times.len() - 1, self.times.len() - 1, 0.0),
-        };
         let pick = |len: usize, i: usize| i.min(len.saturating_sub(1));
-        let t = (!self.translations.is_empty()).then(|| {
+        let t = (!self.translations.is_empty() && !self.trans_times.is_empty()).then(|| {
+            let (a, b, f) = sample_span(&self.trans_times, time);
             let n = self.translations.len();
-            self.translations[pick(n, a)].lerp(self.translations[pick(n, b)], f)
+            if self.trans_step {
+                self.translations[pick(n, a)]
+            } else {
+                self.translations[pick(n, a)].lerp(self.translations[pick(n, b)], f)
+            }
         });
-        let r = (!self.rotations.is_empty()).then(|| {
+        let r = (!self.rotations.is_empty() && !self.rot_times.is_empty()).then(|| {
+            let (a, b, f) = sample_span(&self.rot_times, time);
             let n = self.rotations.len();
-            self.rotations[pick(n, a)].slerp(self.rotations[pick(n, b)], f)
+            if self.rot_step {
+                self.rotations[pick(n, a)]
+            } else {
+                self.rotations[pick(n, a)].slerp(self.rotations[pick(n, b)], f)
+            }
         });
         (t, r)
     }
@@ -540,5 +690,95 @@ mod tests {
         let (mut mesh, sk) = rig();
         mesh.vertices[0].influences.clear();
         assert!(Skin::from_ir(&mesh, &sk, &[]).is_none());
+    }
+
+    #[test]
+    fn gltf_skin_poses_without_nan() {
+        let parents = vec![None, Some(0)];
+        let bind_local = vec![
+            (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+            (Vec3::new(0.0, 0.1, 0.0), Quat::IDENTITY, Vec3::ONE),
+        ];
+        let ibms = vec![
+            Mat4::IDENTITY,
+            Mat4::from_translation(Vec3::new(0.0, -0.1, 0.0)),
+        ];
+        let anim = ViewAnimation::from_raw_tracks(
+            "Turn".into(),
+            vec![
+                None,
+                Some(RawTrack {
+                    rot_times: vec![0.0, 1.0],
+                    rotations: vec![
+                        Quat::IDENTITY,
+                        Quat::from_rotation_y(std::f32::consts::FRAC_PI_2),
+                    ],
+                    rot_step: false,
+                    trans_times: vec![0.0, 2.0],
+                    translations: vec![Vec3::new(0.0, 0.1, 0.0), Vec3::new(0.0, 0.2, 0.0)],
+                    trans_step: false,
+                }),
+            ],
+        );
+        let skin = Skin::from_gltf(parents, bind_local, ibms, vec![vec![(1, 1.0)]], vec![anim])
+            .expect("gltf skin");
+        let pose_half = skin.pose(
+            &skin.animations[0],
+            0.5,
+            &[[5.0, 0.0, 10.0]],
+            &[[1.0, 0.0, 0.0]],
+        );
+        assert!(pose_half.positions[0].iter().all(|v| v.is_finite()));
+        let pose = skin.pose(
+            &skin.animations[0],
+            1.0,
+            &[[5.0, 0.0, 10.0]],
+            &[[1.0, 0.0, 0.0]],
+        );
+        assert!(pose.positions[0].iter().all(|v| v.is_finite()));
+        // 90° around Y maps [0.05, 0, 0] -> [0, 0, -0.05] in glTF -> [0, -0.05*100, ...] + Z up shift.
+        assert!(
+            (pose.positions[0][1] - (-5.0)).abs() < 1e-2,
+            "{:?}",
+            pose.positions[0]
+        );
+        assert!(
+            (pose.positions[0][2] - 15.0).abs() < 1e-2,
+            "{:?}",
+            pose.positions[0]
+        );
+
+        // Cyclic parent links must terminate without hanging and produce finite poses.
+        let cyclic = Skin::from_gltf(
+            vec![Some(1), Some(0)],
+            vec![
+                (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+                (Vec3::ZERO, Quat::IDENTITY, Vec3::ONE),
+            ],
+            vec![Mat4::IDENTITY; 2],
+            vec![vec![(0, 1.0)]],
+            vec![ViewAnimation::from_raw_tracks(
+                "Step".into(),
+                vec![
+                    Some(RawTrack {
+                        rot_times: vec![0.0, 1.0],
+                        rotations: vec![Quat::IDENTITY, Quat::from_rotation_z(1.0)],
+                        rot_step: true,
+                        trans_times: Vec::new(),
+                        translations: Vec::new(),
+                        trans_step: true,
+                    }),
+                    None,
+                ],
+            )],
+        )
+        .expect("cyclic skin");
+        let step_pose = cyclic.pose(
+            &cyclic.animations[0],
+            0.5,
+            &[[1.0, 0.0, 0.0]],
+            &[[0.0, 0.0, 1.0]],
+        );
+        assert!((step_pose.positions[0][0] - 1.0).abs() < 1e-3);
     }
 }

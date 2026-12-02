@@ -1,0 +1,26 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Stinger Assault Cannon (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT3 Stinger receiver upgraded with a UT2004 Assault Rifle carry-handle barrel and a UT99 Eightball stock.",
+    "games": ["ut99", "ut2004", "ut3"],
+    "tags": ["cross-engine", "stinger", "assault-rifle", "ut99", "ut2004", "ut3"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/stinger-assault.png"
+  },
+  "recipe": {
+    "name": "StingerAssault",
+    "base": "ut3_stinger",
+    "parts": [
+      { "source": "ut2k4_ar", "parts": ["barrel"] },
+      { "source": "ut99_eight", "parts": ["stock"] }
+    ],
+    "sources": {
+      "ut3_stinger": { "package": "ut3:UTGame/CookedPC/Weapons/WP_Stinger.upk", "asset": "SK_WP_Stinger_3P_Mid" },
+      "ut2k4_ar":    { "package": "ut2004:Animations/NewWeapons2004.ukx", "asset": "NewAssaultRifle_3rd", "split": { "barrel_start": 0.55 } },
+      "ut99_eight":  { "package": "ut99:System/BotPack.u", "class": "UT_Eightball", "view": "pickup" }
+    }
+  }
+}

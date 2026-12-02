@@ -1,0 +1,32 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Tri-Era Shock Hybrid (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT3 Shock Rifle chassis fitted with a UT2004 Link Gun energy muzzle and a classic UT99 Eightball stock.",
+    "games": ["ut99", "ut2004", "ut3"],
+    "tags": ["cross-engine", "shock-rifle", "ut99", "ut2004", "ut3"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/tri-era-shock.png"
+  },
+  "recipe": {
+    "name": "TriEraShock",
+    "base": "ut3_shock",
+    "parts": [
+      { "source": "ut2k4_link", "parts": ["barrel"] },
+      { "source": "ut99_eight", "parts": ["stock"] }
+    ],
+    "fire_modes": [
+      { "mode": "alt", "projectile": "shock_ball" }
+    ],
+    "sources": {
+      "ut3_shock":  { "package": "ut3:UTGame/CookedPC/Weapons/WP_ShockRifle.upk", "asset": "SK_WP_ShockRifle_3P" },
+      "ut2k4_link": { "package": "ut2004:Animations/Weapons.ukx", "asset": "LinkGun_3rd" },
+      "ut99_eight": { "package": "ut99:System/BotPack.u", "class": "UT_Eightball", "view": "pickup" }
+    },
+    "projectiles": {
+      "shock_ball": { "package": "ut99:System/BotPack.u", "class": "ShockProj" }
+    }
+  }
+}

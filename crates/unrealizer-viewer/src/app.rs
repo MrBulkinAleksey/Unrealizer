@@ -9,6 +9,9 @@ use eframe::egui::{self, Color32, RichText};
 use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
 use crate::builder::{BuilderEvent, CharacterBuilder};
+use crate::diagnostics::{
+    self, AssetSnapshot, BugReportBundle, BugReportInput, MaterialSummary, MeshSummary, ViewDetails,
+};
 use crate::loaders::{self, LoadedAsset, PackageEntry, ViewAudio, ViewText, ViewTexture};
 use crate::mapbuilder::{MapBuilder, MapEvent};
 use crate::photo::panel::{PhotoEvent, PhotoPanel};
@@ -17,6 +20,7 @@ use crate::print_panel::{PrintAction, PrintPanel};
 use crate::scene::{Scene, ViewMesh};
 use crate::script_editor::ScriptEditor;
 use crate::theme;
+use crate::updater::{self, UpdateCheckOutcome, UpdateRelease};
 use crate::viewport::Viewport;
 use crate::weapon_builder::WeaponBuilder;
 
@@ -28,11 +32,37 @@ enum LogLevel {
     Error,
 }
 
+impl LogLevel {
+    fn tag(self) -> &'static str {
+        match self {
+            LogLevel::Info | LogLevel::Ok => "Log",
+            LogLevel::Warn => "Warning",
+            LogLevel::Error => "Error",
+        }
+    }
+}
+
 struct LogLine {
     at: f32,
     level: LogLevel,
     text: String,
 }
+
+/// State of the "Report a Problem" window. The package header probe and the
+/// built report are cached, so the disk is only read when the window opens.
+#[derive(Default)]
+struct ReportState {
+    open: bool,
+    game: String,
+    summary: String,
+    include_crash: bool,
+    probe: Option<String>,
+    bundle: Option<BugReportBundle>,
+    copied_at: Option<Instant>,
+}
+
+/// How long the update status text stays in the status bar.
+const FEEDBACK_SECS: f32 = 8.0;
 
 /// What was asked to load, so the result can be matched to the selection.
 #[derive(Clone, PartialEq)]
@@ -325,6 +355,16 @@ pub struct ViewerApp {
     active_view: ActiveView,
     pending_load: Option<LoadRequest>,
     prefs: ViewerPrefs,
+    gpu_adapter: String,
+    /// Crash notes from the previous session, if it panicked.
+    last_crash: Option<String>,
+    report: ReportState,
+    update_rx: Option<mpsc::Receiver<UpdateCheckOutcome>>,
+    update_manual: bool,
+    update_available: Option<UpdateRelease>,
+    update_dismissed: bool,
+    /// Short status text and the time (seconds since start) it was set.
+    update_status: Option<(String, f32)>,
 }
 
 impl ViewerApp {
@@ -376,8 +416,32 @@ impl ViewerApp {
             active_view: ActiveView::Mesh,
             pending_load: None,
             prefs,
+            gpu_adapter: cc
+                .wgpu_render_state
+                .as_ref()
+                .map(|rs| {
+                    let info = rs.adapter.get_info();
+                    format!("{} ({:?})", info.name, info.backend)
+                })
+                .unwrap_or_else(|| "unknown".to_string()),
+            last_crash: diagnostics::read_last_crash(),
+            report: ReportState::default(),
+            update_rx: None,
+            update_manual: false,
+            update_available: None,
+            update_dismissed: false,
+            update_status: None,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
+        if app.last_crash.is_some() {
+            app.log(
+                LogLevel::Warn,
+                "The previous session crashed. Use Help → Report a Problem… to review and share the details.".into(),
+            );
+        }
+        if app.prefs.check_updates_on_startup {
+            app.start_update_check(&cc.egui_ctx, false);
+        }
         if let Some(p) = start
             .as_ref()
             .filter(|p| crate::script_editor::is_script_path(p))
@@ -557,6 +621,331 @@ impl ViewerApp {
         }
     }
 
+    fn set_update_status(&mut self, text: String) {
+        self.update_status = Some((text, self.started.elapsed().as_secs_f32()));
+    }
+
+    /// Start a background release check. Startup checks stay quiet on failure.
+    fn start_update_check(&mut self, ctx: &egui::Context, manual: bool) {
+        if self.update_rx.is_some() {
+            self.update_manual |= manual;
+            if manual {
+                self.set_update_status("Already checking for updates…".into());
+            }
+            return;
+        }
+        self.update_manual = manual;
+        if manual {
+            self.set_update_status("Checking for updates…".into());
+        }
+        self.update_rx = Some(updater::spawn_update_check(
+            env!("CARGO_PKG_VERSION"),
+            ctx.clone(),
+        ));
+    }
+
+    fn poll_update(&mut self) {
+        let Some(rx) = &self.update_rx else {
+            return;
+        };
+        let outcome = match rx.try_recv() {
+            Ok(o) => o,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.update_rx = None;
+                return;
+            }
+        };
+        self.update_rx = None;
+        let manual = self.update_manual;
+        match outcome {
+            UpdateCheckOutcome::Available(rel) => {
+                let v = rel.display_version();
+                self.log(
+                    LogLevel::Ok,
+                    format!(
+                        "Update available: {v} (click ⬆ in the menu bar to open the download page)"
+                    ),
+                );
+                if manual {
+                    self.set_update_status(format!("Update available: {v}"));
+                }
+                self.update_dismissed = false;
+                self.update_available = Some(rel);
+            }
+            UpdateCheckOutcome::UpToDate { current } => {
+                if manual {
+                    self.log(
+                        LogLevel::Info,
+                        format!("Unrealizer v{current} is up to date"),
+                    );
+                    self.set_update_status("Up to date".into());
+                }
+            }
+            UpdateCheckOutcome::Failed(err) => {
+                if manual {
+                    self.log(LogLevel::Warn, format!("Update check failed: {err}"));
+                    self.set_update_status("Update check failed".into());
+                } else {
+                    tracing::debug!("startup update check failed: {err}");
+                }
+            }
+        }
+    }
+
+    fn recent_log_lines(&self) -> Vec<String> {
+        let start = self.log.len().saturating_sub(diagnostics::REPORT_LOG_LINES);
+        self.log[start..]
+            .iter()
+            .map(|l| format!("[{:>7.2}] {}: {}", l.at, l.level.tag(), l.text))
+            .collect()
+    }
+
+    /// What the viewer is showing, for the bug report (no pixel or mesh data).
+    fn asset_snapshot(&self, probe: Option<String>) -> Option<AssetSnapshot> {
+        let sel = self.selected.as_ref()?;
+        let mut snap = AssetSnapshot::default().with_path(&sel.path);
+        snap.export = sel
+            .object
+            .as_ref()
+            .map(|o| format!("{} ({})", o.name, o.class));
+        snap.archive_entry = sel.archive_entry.clone();
+        snap.package_summary = probe;
+        snap.view = match &self.active_view {
+            ActiveView::Mesh => {
+                let meshes: Vec<MeshSummary> = self
+                    .scene
+                    .models()
+                    .iter()
+                    .take(4)
+                    .map(|m| MeshSummary {
+                        name: m.mesh.name.clone(),
+                        vertices: m.mesh.positions.len(),
+                        triangles: m.mesh.triangle_count(),
+                        bones: m.mesh.bones.len(),
+                        materials: m
+                            .mesh
+                            .materials
+                            .iter()
+                            .take(16)
+                            .map(|mat| MaterialSummary {
+                                name: mat.name.clone(),
+                                blend_mode: format!("{:?}", mat.blend_mode),
+                                alpha_cutoff: mat.alpha_cutoff,
+                                masked: mat.masked,
+                                unlit: mat.unlit,
+                                texture_dims: mat.texture.as_ref().map(|t| (t.width, t.height)),
+                            })
+                            .collect(),
+                    })
+                    .collect();
+                if meshes.is_empty() {
+                    ViewDetails::None
+                } else {
+                    ViewDetails::Mesh(meshes)
+                }
+            }
+            ActiveView::Texture(tv) => ViewDetails::Texture {
+                name: tv.tex.name.clone(),
+                width: tv.tex.width,
+                height: tv.tex.height,
+                format: tv.tex.format.clone(),
+                mips: tv.tex.mips.len(),
+                channel: tv.channel.label().to_string(),
+                shader_summary: tv.tex.shader_summary.clone(),
+            },
+            ActiveView::Audio(av) => ViewDetails::Audio {
+                name: av.audio.name.clone(),
+                format: av.audio.format.clone(),
+                bytes: av.audio.bytes.len(),
+                sample_rate: av.audio.sample_rate,
+                channels: av.audio.channels,
+                duration_secs: av.audio.duration_secs,
+            },
+            ActiveView::Text(t) => ViewDetails::Text {
+                name: t.name.clone(),
+                language: t.language.clone(),
+                lines: t.text.lines().count(),
+                bytes: t.text.len(),
+            },
+        };
+        let ver = self.ue_version_input.trim();
+        snap.ue_version_override = (!ver.is_empty()).then(|| ver.to_string());
+        let usmap = self.usmap_path_input.trim();
+        snap.usmap = Path::new(usmap)
+            .file_name()
+            .filter(|_| !usmap.is_empty())
+            .map(|n| n.to_string_lossy().into_owned());
+        snap.aes_key_set = !self.aes_key_input.trim().is_empty() || loaders::aes_key().is_some();
+        Some(snap)
+    }
+
+    fn rebuild_report(&mut self) {
+        let input = BugReportInput {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            gpu: self.gpu_adapter.clone(),
+            game: self.report.game.clone(),
+            summary: self.report.summary.clone(),
+            snapshot: self.asset_snapshot(self.report.probe.clone()),
+            crash: if self.report.include_crash {
+                self.last_crash.clone()
+            } else {
+                None
+            },
+            log_lines: self.recent_log_lines(),
+        };
+        self.report.bundle = Some(diagnostics::build_bug_report(&input));
+    }
+
+    /// Open the report window. This is the only place the disk is probed.
+    fn open_report(&mut self) {
+        self.report.open = true;
+        self.report.include_crash = self.last_crash.is_some();
+        self.report.copied_at = None;
+        self.report.probe = self
+            .selected
+            .as_ref()
+            .filter(|s| s.archive_entry.is_none())
+            .and_then(|s| diagnostics::probe_package_summary(&s.path));
+        self.rebuild_report();
+    }
+
+    fn open_logs_folder(&mut self) {
+        match diagnostics::log_dir() {
+            Some(dir) => {
+                if let Err(e) = diagnostics::open_folder(&dir) {
+                    self.log(LogLevel::Error, format!("Open logs folder: {e}"));
+                }
+            }
+            None => self.log(
+                LogLevel::Warn,
+                "No log folder is available on this system".into(),
+            ),
+        }
+    }
+
+    fn report_window(&mut self, ctx: &egui::Context) {
+        if !self.report.open {
+            return;
+        }
+        let mut open = true;
+        let mut rebuild = false;
+        let mut close = false;
+        let mut clear_crash = false;
+        let mut open_logs = false;
+        let mut copy: Option<(String, Option<String>)> = None;
+        let has_crash = self.last_crash.is_some();
+        let bundle = self.report.bundle.clone();
+        egui::Window::new("Report a Problem")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_width(640.0)
+            .default_height(580.0)
+            .show(ctx, |ui| {
+                ui.label(
+                    "Nothing is sent automatically. Review every line below before sharing, \
+                     and never attach copyrighted game files.",
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Game & platform:");
+                    rebuild |= ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.report.game)
+                                .hint_text("e.g. UT2004 PC")
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed();
+                });
+                ui.label("What happened (optional):");
+                rebuild |= ui
+                    .add(
+                        egui::TextEdit::multiline(&mut self.report.summary)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed();
+                if has_crash {
+                    ui.horizontal(|ui| {
+                        rebuild |= ui
+                            .checkbox(&mut self.report.include_crash, "Include previous crash log")
+                            .changed();
+                        if ui.button("Clear crash notice").clicked() {
+                            clear_crash = true;
+                        }
+                    });
+                }
+                ui.separator();
+                ui.label(RichText::new("Report preview (read-only)").color(theme::text_dim()));
+                let preview_h = (ui.available_height() - 40.0).max(120.0);
+                egui::ScrollArea::vertical()
+                    .max_height(preview_h)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut text = bundle.as_ref().map_or("", |b| b.markdown.as_str());
+                        ui.add(
+                            egui::TextEdit::multiline(&mut text)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_width(f32::INFINITY),
+                        );
+                    });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if let Some(b) = &bundle {
+                        if ui
+                            .button("Open GitHub Issue")
+                            .on_hover_text("Copies the full report, then opens a pre-filled issue")
+                            .clicked()
+                        {
+                            copy = Some((b.markdown.clone(), Some(b.github_url.clone())));
+                        }
+                        if ui.button("Copy for ModDB / Discord").clicked() {
+                            copy = Some((b.markdown.clone(), None));
+                        }
+                    }
+                    if ui.button("Open Logs Folder").clicked() {
+                        open_logs = true;
+                    }
+                    if ui.button("Close").clicked() {
+                        close = true;
+                    }
+                    if self
+                        .report
+                        .copied_at
+                        .is_some_and(|t| t.elapsed().as_secs_f32() < 3.0)
+                    {
+                        ui.label(RichText::new("Copied!").color(theme::ok()));
+                    }
+                });
+            });
+        if let Some((text, url)) = copy {
+            ctx.copy_text(text);
+            if let Some(url) = url {
+                ctx.open_url(egui::OpenUrl::new_tab(url));
+            }
+            self.report.copied_at = Some(Instant::now());
+            ctx.request_repaint_after(std::time::Duration::from_millis(3100));
+        }
+        if clear_crash {
+            diagnostics::clear_last_crash();
+            self.last_crash = None;
+            self.report.include_crash = false;
+            rebuild = true;
+        }
+        if open_logs {
+            self.open_logs_folder();
+        }
+        if rebuild {
+            self.rebuild_report();
+        }
+        if close || !open {
+            self.report.open = false;
+        }
+    }
+
     fn menu_bar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("menu")
             .frame(
@@ -727,11 +1116,56 @@ impl ViewerApp {
                         self.apply_ue45_settings();
                     }
                     ui.menu_button("Help", |ui| {
+                        if ui.button("🐞 Report a Problem…").clicked() {
+                            self.open_report();
+                            ui.close_kind(egui::UiKind::Menu);
+                        }
+                        if ui.button("📂 Open Logs Folder").clicked() {
+                            self.open_logs_folder();
+                            ui.close_kind(egui::UiKind::Menu);
+                        }
+                        ui.separator();
+                        if ui.button("🔄 Check for Updates").clicked() {
+                            self.start_update_check(&ui.ctx().clone(), true);
+                            ui.close_kind(egui::UiKind::Menu);
+                        }
+                        if ui
+                            .checkbox(
+                                &mut self.prefs.check_updates_on_startup,
+                                "Check for updates on startup",
+                            )
+                            .changed()
+                        {
+                            self.prefs.save();
+                        }
+                        ui.separator();
                         ui.label("Unrealizer asset viewer");
                         ui.label(
                             RichText::new("UT99 · UT2004 · UC2 · UT3 · UE4 · UE5")
                                 .color(theme::text_dim()),
                         );
+                    });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(rel) = self.update_available.clone() {
+                            if !self.update_dismissed {
+                                if ui.small_button("×").on_hover_text("Dismiss").clicked() {
+                                    self.update_dismissed = true;
+                                }
+                                if ui
+                                    .button(
+                                        RichText::new(format!(
+                                            "⬆ Update {}",
+                                            rel.display_version()
+                                        ))
+                                        .color(theme::accent_warm()),
+                                    )
+                                    .on_hover_text("Open the download page")
+                                    .clicked()
+                                {
+                                    ui.ctx().open_url(egui::OpenUrl::new_tab(rel.url));
+                                }
+                            }
+                        }
                     });
                 });
             });
@@ -1335,13 +1769,33 @@ impl ViewerApp {
     }
 
     fn output_log(&mut self, ui: &mut egui::Ui) {
+        let mut want_report = false;
         egui::Panel::bottom("output_log")
             .resizable(true)
             .default_size(120.0)
             .min_size(60.0)
             .frame(theme::panel_frame())
             .show(ui, |ui| {
-                theme::panel_header(ui, "📋", "Output Log");
+                theme::header_frame().show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("📋").color(theme::accent_warm()));
+                        ui.label(
+                            RichText::new("Output Log")
+                                .color(theme::text_bright())
+                                .strong(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .small_button("🐞 Report")
+                                .on_hover_text("Report a problem (nothing is sent automatically)")
+                                .clicked()
+                            {
+                                want_report = true;
+                            }
+                        });
+                    });
+                });
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .stick_to_bottom(true)
@@ -1369,6 +1823,9 @@ impl ViewerApp {
                             });
                     });
             });
+        if want_report {
+            self.open_report();
+        }
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
@@ -1407,6 +1864,14 @@ impl ViewerApp {
                                 .size(11.0)
                                 .color(theme::text_dim()),
                         );
+                        let now = self.started.elapsed().as_secs_f32();
+                        if let Some((msg, at)) = &self.update_status {
+                            if now - at < FEEDBACK_SECS {
+                                ui.label(RichText::new(msg).size(11.0).color(theme::text_dim()));
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_secs(1));
+                            }
+                        }
                     });
                 });
             });
@@ -1449,6 +1914,7 @@ impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_loads(&ctx);
+        self.poll_update();
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         if self.player.tick(dt, &mut self.scene) {
             ctx.request_repaint();
@@ -1462,6 +1928,7 @@ impl eframe::App for ViewerApp {
         self.handle_dropped_files(&ctx);
 
         self.menu_bar(ui);
+        self.report_window(&ctx);
         if self.workspace == Workspace::Script {
             egui::CentralPanel::no_frame().show(ui, |ui| self.script.ui(ui));
             return;

@@ -1,0 +1,26 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Skaarj Corrupt Hybrid (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT2004 Skaarj Alien body paired with UT2004 Bot cybernetic arms and a UT3 Corrupt Male head.",
+    "games": ["ut2004", "ut3"],
+    "tags": ["cross-engine", "ut2004", "ut3", "skaarj", "bot"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/skaarj-corrupt.png"
+  },
+  "recipe": {
+    "name": "SkaarjCorrupt",
+    "base": "alien",
+    "parts": [
+      { "source": "corrupt", "regions": ["head"] },
+      { "source": "bot", "regions": ["left_arm", "right_arm", "left_hand", "right_hand"] }
+    ],
+    "sources": {
+      "alien":   { "package": "ut2004:Animations/Aliens.ukx", "asset": "AlienMaleA", "skins": ["ut2004:Textures/PlayerSkins.utx"] },
+      "bot":     { "package": "ut2004:Animations/Bot.ukx", "asset": "BotA", "skins": ["ut2004:Textures/PlayerSkins.utx"] },
+      "corrupt": { "package": "ut3:UTGame/CookedPC/Characters/CH_Corrupt_Male.upk", "asset": "SK_CH_Corrupt_Male_Head01" }
+    }
+  }
+}

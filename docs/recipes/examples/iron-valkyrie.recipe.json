@@ -1,0 +1,28 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "IronGuard Valkyrie (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT2004 EgyptFemaleA armor and NightFemaleA legs paired with UT3 IronGuard Female head and gauntlets.",
+    "games": ["ut2004", "ut3"],
+    "tags": ["cross-engine", "ut2004", "ut3", "female"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/iron-valkyrie.png"
+  },
+  "recipe": {
+    "name": "IronValkyrie",
+    "base": "night",
+    "parts": [
+      { "source": "egypt", "regions": ["torso", "hips"] },
+      { "source": "ut3_head", "regions": ["head"] },
+      { "source": "ut3_arms", "regions": ["left_arm", "right_arm", "left_hand", "right_hand"] }
+    ],
+    "sources": {
+      "night":    { "package": "ut2004:Animations/HumanFemaleA.ukx", "asset": "NightFemaleA", "skins": ["ut2004:Textures/PlayerSkins.utx"] },
+      "egypt":    { "package": "ut2004:Animations/HumanFemaleA.ukx", "asset": "EgyptFemaleA", "skins": ["ut2004:Textures/PlayerSkins.utx"] },
+      "ut3_head": { "package": "ut3:UTGame/CookedPC/Characters/CH_IronGuard_Female.upk", "asset": "SK_CH_IronG_Female_Head01" },
+      "ut3_arms": { "package": "ut3:UTGame/CookedPC/Characters/CH_IronGuard_Female.upk", "asset": "SK_CH_IronG_Female_Arms" }
+    }
+  }
+}

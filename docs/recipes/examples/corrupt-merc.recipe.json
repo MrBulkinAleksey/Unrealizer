@@ -1,0 +1,24 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Corrupt Merc (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT2004 MercMaleA torso and legs fitted with the UT3 Corrupt Welding Robot head and mechanical arms.",
+    "games": ["ut2004", "ut3"],
+    "tags": ["cross-engine", "ut2004", "ut3", "cyborg"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/corrupt-merc.png"
+  },
+  "recipe": {
+    "name": "CorruptMerc",
+    "base": "merc",
+    "parts": [
+      { "source": "welder", "regions": ["head", "left_arm", "right_arm", "left_hand", "right_hand"] }
+    ],
+    "sources": {
+      "merc":   { "package": "ut2004:Animations/HumanMaleA.ukx", "asset": "MercMaleA", "skins": ["ut2004:Textures/PlayerSkins.utx"] },
+      "welder": { "package": "ut3:UTGame/CookedPC/Characters/CH_Corrupt_Cine.upk", "asset": "SK_CH_WeldingRobot" }
+    }
+  }
+}

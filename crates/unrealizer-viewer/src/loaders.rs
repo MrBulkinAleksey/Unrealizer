@@ -1812,15 +1812,32 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         morph_target_count: 0,
         skin: None,
     };
+    let primary_skin = doc.skins().next();
+    let primary_skin_idx = primary_skin.as_ref().map(|s| s.index());
+    let joint_slot: HashMap<usize, usize> = primary_skin
+        .as_ref()
+        .map(|s| {
+            s.joints()
+                .enumerate()
+                .map(|(i, j)| (j.index(), i))
+                .collect()
+        })
+        .unwrap_or_default();
+    let joint_count = joint_slot.len();
+
     let mut needs_default_material = false;
     let mut computed_normals = false;
     let mut vertex_sets: HashMap<(usize, Option<usize>), (u32, u32)> = HashMap::new();
+    let mut vertex_influences: Vec<Vec<(usize, f32)>> = Vec::new();
 
     for node in doc.nodes() {
         let Some(mesh) = node.mesh() else { continue };
         // Skinned meshes are drawn in bind pose, which glTF defines in the
         // mesh's own space; only rigid meshes take the node transform.
-        let xf = if node.skin().is_some() {
+        let xf = if node
+            .skin()
+            .is_some_and(|s| Some(s.index()) == primary_skin_idx)
+        {
             Mat4::IDENTITY
         } else {
             world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY)
@@ -1866,6 +1883,28 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                         Some(uv) => out.uvs.extend(uv.into_f32()),
                         None => out.uvs.extend(std::iter::repeat_n([0.0, 0.0], count)),
                     }
+                    if node
+                        .skin()
+                        .is_some_and(|s| Some(s.index()) == primary_skin_idx)
+                        && joint_count > 0
+                    {
+                        let joints_it = reader.read_joints(0).map(|j| j.into_u16());
+                        let weights_it = reader.read_weights(0).map(|w| w.into_f32());
+                        if let (Some(ji), Some(wi)) = (joints_it, weights_it) {
+                            for (js, ws) in ji.zip(wi) {
+                                let pairs: Vec<(usize, f32)> = js
+                                    .into_iter()
+                                    .zip(ws)
+                                    .filter(|&(j, w)| w > 0.0 && (j as usize) < joint_count)
+                                    .map(|(j, w)| (j as usize, w))
+                                    .collect();
+                                vertex_influences.push(pairs);
+                            }
+                        }
+                        vertex_influences.resize_with(base as usize + count, Vec::new);
+                    } else {
+                        vertex_influences.extend(std::iter::repeat_n(Vec::new(), count));
+                    }
                     vertex_sets.insert(key, (base, count as u32));
                     base
                 }
@@ -1899,22 +1938,122 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         out.repair_normals();
     }
 
-    if let Some(skin) = doc.skins().next() {
-        let joints: Vec<usize> = skin.joints().map(|j| j.index()).collect();
-        let slot: HashMap<usize, usize> = joints.iter().enumerate().map(|(i, j)| (*j, i)).collect();
-        out.bones = skin
-            .joints()
-            .map(|j| {
-                let m = world.get(&j.index()).copied().unwrap_or(Mat4::IDENTITY);
-                ViewBone {
-                    name: j.name().unwrap_or("bone").to_string(),
-                    parent: parent_of.get(&j.index()).and_then(|p| slot.get(p).copied()),
-                    position: gltf_to_unreal(m.w_axis.truncate()),
+    if let Some(skin) = primary_skin {
+        let mut parents = Vec::with_capacity(joint_count);
+        let mut bind_local = Vec::with_capacity(joint_count);
+        for j in skin.joints() {
+            let parent = parent_of
+                .get(&j.index())
+                .and_then(|p| joint_slot.get(p).copied());
+            parents.push(parent);
+            let m = world.get(&j.index()).copied().unwrap_or(Mat4::IDENTITY);
+            out.bones.push(ViewBone {
+                name: j.name().unwrap_or("bone").to_string(),
+                parent,
+                position: gltf_to_unreal(m.w_axis.truncate()),
+            });
+            let (t, r, s) = j.transform().decomposed();
+            bind_local.push((Vec3::from(t), safe_quat(r), Vec3::from(s)));
+        }
+        let sreader = skin.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
+        let mut inverse_bind: Vec<Mat4> = sreader
+            .read_inverse_bind_matrices()
+            .map(|it| it.map(|m| Mat4::from_cols_array_2d(&m)).collect())
+            .unwrap_or_else(|| vec![Mat4::IDENTITY; joint_count]);
+        inverse_bind.resize(joint_count, Mat4::IDENTITY);
+
+        let mut anims = Vec::new();
+        for (ai, anim) in doc.animations().enumerate() {
+            let name = anim
+                .name()
+                .map(String::from)
+                .unwrap_or_else(|| format!("Anim {ai}"));
+            let mut tracks: Vec<Option<crate::anim::RawTrack>> = vec![None; joint_count];
+            let mut any = false;
+            for ch in anim.channels() {
+                let Some(&bone) = joint_slot.get(&ch.target().node().index()) else {
+                    continue;
+                };
+                let interp = ch.sampler().interpolation();
+                let is_step = interp == gltf::animation::Interpolation::Step;
+                let is_cubic = interp == gltf::animation::Interpolation::CubicSpline;
+                let creader = ch.reader(|b| buffers.get(b.index()).map(|d| &d.0[..]));
+                let Some(inputs) = creader.read_inputs() else {
+                    continue;
+                };
+                let mut times: Vec<f32> = inputs.collect();
+                if times.is_empty() {
+                    continue;
                 }
-            })
-            .collect();
+                let Some(outputs) = creader.read_outputs() else {
+                    continue;
+                };
+                let entry = tracks[bone].get_or_insert_with(Default::default);
+                match outputs {
+                    gltf::animation::util::ReadOutputs::Rotations(r) => {
+                        let raw: Vec<[f32; 4]> = r.into_f32().collect();
+                        let mut rots: Vec<glam::Quat> = if is_cubic {
+                            raw.chunks_exact(3).map(|c| safe_quat(c[1])).collect()
+                        } else {
+                            raw.into_iter().map(safe_quat).collect()
+                        };
+                        let n = times.len().min(rots.len());
+                        times.truncate(n);
+                        rots.truncate(n);
+                        if n > 0 {
+                            entry.rot_times = times;
+                            entry.rotations = rots;
+                            entry.rot_step = is_step;
+                            any = true;
+                        }
+                    }
+                    gltf::animation::util::ReadOutputs::Translations(t) => {
+                        let raw: Vec<[f32; 3]> = t.collect();
+                        let mut trans: Vec<Vec3> = if is_cubic {
+                            raw.chunks_exact(3).map(|c| Vec3::from(c[1])).collect()
+                        } else {
+                            raw.into_iter().map(Vec3::from).collect()
+                        };
+                        let n = times.len().min(trans.len());
+                        times.truncate(n);
+                        trans.truncate(n);
+                        if n > 0 {
+                            entry.trans_times = times;
+                            entry.translations = trans;
+                            entry.trans_step = is_step;
+                            any = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if any {
+                anims.push(crate::anim::ViewAnimation::from_raw_tracks(name, tracks));
+            }
+        }
+        out.skin = crate::anim::Skin::from_gltf(
+            parents,
+            bind_local,
+            inverse_bind,
+            vertex_influences,
+            anims,
+        )
+        .map(Arc::new);
+        if let Some(sk) = &out.skin {
+            out.animation_names = sk.animations.iter().map(|a| a.name.clone()).collect();
+        }
     }
     Ok(out)
+}
+
+fn safe_quat(q: [f32; 4]) -> glam::Quat {
+    if q.iter().all(|v| v.is_finite()) {
+        let quat = glam::Quat::from_array(q);
+        if quat.length_squared() > 1e-12 {
+            return quat.normalize();
+        }
+    }
+    glam::Quat::IDENTITY
 }
 
 fn gltf_image_rgba(img: gltf::image::Data, name: String) -> Option<ViewImage> {
@@ -2049,6 +2188,32 @@ mod tests {
         let (lo_a, hi_a) = direct.bounds().unwrap();
         let (lo_b, hi_b) = back.bounds().unwrap();
         assert!((lo_a - lo_b).length() < 0.1 && (hi_a - hi_b).length() < 0.1);
+    }
+
+    #[test]
+    fn round_trips_animated_skeletal_gltf() {
+        let Some(path) = asset("HumanFemaleA.ukx") else {
+            return;
+        };
+        let (pkg, data) = Package::open(&path).unwrap();
+        let ch =
+            unrealizer_core::assets::ue2::read_character_named(&pkg, &data, Some("MercFemaleB"))
+                .unwrap();
+        assert!(!ch.animations.is_empty());
+        let doc = unrealizer_core::export::gltf::export_character(&ch, "m.bin").unwrap();
+        let dir = std::env::temp_dir().join(format!("unrealizer-anim-gltf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m.gltf"), &doc.json).unwrap();
+        std::fs::write(dir.join("m.bin"), &doc.bin).unwrap();
+        let back = load(&dir.join("m.gltf"), None).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let skin = back.skin.as_ref().expect("skinned glTF should load Skin");
+        assert!(!skin.animations.is_empty());
+        assert_eq!(back.animation_names.len(), skin.animations.len());
+        let pose = skin.pose(&skin.animations[0], 0.1, &back.positions, &back.normals);
+        assert_eq!(pose.positions.len(), back.positions.len());
+        assert!(pose.positions.iter().flatten().all(|v| v.is_finite()));
     }
 
     #[test]

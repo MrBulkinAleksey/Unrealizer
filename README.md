@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.2.1-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.2.1"></a>
+  <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.2.2-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.2.2"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 + Consoles"></a>
   <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
@@ -26,7 +26,7 @@ My favorite part is the **Character and Weapon Mixer**. You can take a head from
 
 New here? Start with the [quick start](docs/quick-start.md), check the [wiki](docs/wiki/README.md), or jump into the [3D viewer guide](docs/viewer/README.md).
 
-**Watch & Download:** [YouTube Walkthrough (3:28)](https://youtu.be/vZRP-dSqHpI) · [GitHub Releases](https://github.com/urpackage/Unrealizer/releases/tag/v0.2.1) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
+**Watch & Download:** [YouTube Walkthrough (3:28)](https://youtu.be/vZRP-dSqHpI) · [GitHub Releases](https://github.com/urpackage/Unrealizer/releases/tag/v0.2.2) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
 
 ---
 
@@ -73,6 +73,75 @@ New here? Start with the [quick start](docs/quick-start.md), check the [wiki](do
 
 ---
 
+## Cross-engine showcase mixes
+
+These 10 mixes combine parts across UT99, UT2004, and UT3 using shareable `.recipe.json` files. Open the [example recipe gallery](docs/recipes/examples/index.html) or post your own mixes on [GitHub Discussions](https://github.com/urpackage/Unrealizer/discussions).
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/characters/corrupt-merc.png"><img src="docs/showcases/characters/corrupt-merc.png" alt="Corrupt Merc mixing UT2004 MercMaleA and UT3 Welding Robot" width="100%"></a>
+      <br><strong>Corrupt Merc (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/corrupt-merc.recipe.json">corrupt-merc.recipe.json</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/characters/krall-jugg.png"><img src="docs/showcases/characters/krall-jugg.png" alt="Krall Juggernaut mixing UT2004 JuggMaleA and UT3 Krall Male" width="100%"></a>
+      <br><strong>Krall Juggernaut (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/krall-jugg.recipe.json">krall-jugg.recipe.json</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/characters/ironguard-merc.png"><img src="docs/showcases/characters/ironguard-merc.png" alt="IronGuard Merc mixing UT2004 MercMaleC and UT3 IronGuard Male" width="100%"></a>
+      <br><strong>IronGuard Merc (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/ironguard-merc.recipe.json">ironguard-merc.recipe.json</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/characters/skaarj-corrupt.png"><img src="docs/showcases/characters/skaarj-corrupt.png" alt="Skaarj Corrupt Hybrid mixing UT2004 AlienMaleA, BotA, and UT3 Corrupt Male" width="100%"></a>
+      <br><strong>Skaarj Corrupt Hybrid (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/skaarj-corrupt.recipe.json">skaarj-corrupt.recipe.json</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/characters/iron-valkyrie.png"><img src="docs/showcases/characters/iron-valkyrie.png" alt="IronGuard Valkyrie mixing UT2004 EgyptFemaleA, NightFemaleA, and UT3 IronGuard Female" width="100%"></a>
+      <br><strong>IronGuard Valkyrie (UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/iron-valkyrie.recipe.json">iron-valkyrie.recipe.json</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/tri-era-shock.png"><img src="docs/showcases/weapons/tri-era-shock.png" alt="Tri-Era Shock Hybrid combining UT3 Shock Rifle, UT2004 Link Gun barrel, and UT99 Eightball stock" width="100%"></a>
+      <br><strong>Tri-Era Shock Hybrid (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/tri-era-shock.recipe.json">tri-era-shock.recipe.json</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/flak-leviathan.png"><img src="docs/showcases/weapons/flak-leviathan.png" alt="Flak Leviathan combining UT3 Flak Cannon, UT2004 Flak barrel, and UT99 Eightball stock" width="100%"></a>
+      <br><strong>Flak Leviathan (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/flak-leviathan.recipe.json">flak-leviathan.recipe.json</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/plasma-link-hybrid.png"><img src="docs/showcases/weapons/plasma-link-hybrid.png" alt="Plasma Link Hybrid combining UT3 Link Gun, UT2004 New Link Gun barrel, and UT99 Pulse Gun stock" width="100%"></a>
+      <br><strong>Plasma Link Hybrid (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/plasma-link-hybrid.recipe.json">plasma-link-hybrid.recipe.json</a></sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/stinger-assault.png"><img src="docs/showcases/weapons/stinger-assault.png" alt="Stinger Assault Cannon combining UT3 Stinger, UT2004 Assault Rifle barrel, and UT99 Eightball stock" width="100%"></a>
+      <br><strong>Stinger Assault Cannon (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/stinger-assault.recipe.json">stinger-assault.recipe.json</a></sub>
+    </td>
+    <td width="50%" valign="top">
+      <a href="docs/showcases/weapons/eightball-minigun.png"><img src="docs/showcases/weapons/eightball-minigun.png" alt="Eightball Minigun combining UT3 Rocket Launcher, UT2004 Minigun barrel, and UT99 Eightball stock" width="100%"></a>
+      <br><strong>Eightball Minigun (UT99 + UT2004 + UT3)</strong><br>
+      <sub><a href="docs/recipes/examples/eightball-minigun.recipe.json">eightball-minigun.recipe.json</a></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Supported games & consoles
 
 Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full per-game breakdown.
@@ -91,7 +160,8 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 - **Blender add-on:** Imports packages directly into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
 - **3D printing:** `unrealizer print` builds watertight STL, 3MF, and OBJ meshes ready for slicers ([docs/3d-printing.md](docs/3d-printing.md)).
 - **Batch export:** `unrealizer batch` converts an entire install or mod folder and generates `batch-report.json` ([docs/batch.md](docs/batch.md)).
-- **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md)).
+- **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md), [built-in examples](docs/recipes/examples/index.html)).
+- **Bug reporter, logs & update checker:** `Help -> Report a Bug...` copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot, alongside rolling 5-session logs and a background release update check.
 
 ---
 

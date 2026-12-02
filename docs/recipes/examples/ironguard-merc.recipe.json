@@ -1,0 +1,24 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "IronGuard Merc (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT3 IronGuard Male upper armor, arms, and helmet rebound onto UT2004 MercMaleC legs.",
+    "games": ["ut2004", "ut3"],
+    "tags": ["cross-engine", "ut2004", "ut3", "ironguard"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/ironguard-merc.png"
+  },
+  "recipe": {
+    "name": "IronGuardMerc",
+    "base": "merc",
+    "parts": [
+      { "source": "ironguard", "regions": ["head", "torso", "left_arm", "right_arm", "left_hand", "right_hand"] }
+    ],
+    "sources": {
+      "merc":      { "package": "ut2004:Animations/HumanMaleA.ukx", "asset": "MercMaleC", "skins": ["ut2004:Textures/PlayerSkins.utx"] },
+      "ironguard": { "package": "ut3:UTGame/CookedPC/Characters/CH_IronGuard_Male.upk", "asset": "SK_CH_IronGuard_MaleA" }
+    }
+  }
+}

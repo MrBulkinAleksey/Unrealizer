@@ -1,0 +1,26 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "character",
+  "meta": {
+    "title": "Krall Juggernaut (UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "Heavy UT2004 Juggernaut legs and arms fused with UT3 Krall Male armor and horned head.",
+    "games": ["ut2004", "ut3"],
+    "tags": ["cross-engine", "ut2004", "ut3", "krall", "juggernaut"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/characters/krall-jugg.png"
+  },
+  "recipe": {
+    "name": "KrallJugg",
+    "base": "jugg",
+    "parts": [
+      { "source": "krall_torso", "regions": ["torso"] },
+      { "source": "krall_head", "regions": ["head"] }
+    ],
+    "sources": {
+      "jugg":        { "package": "ut2004:Animations/Jugg.ukx", "asset": "JuggMaleA", "skins": ["ut2004:Textures/PlayerSkins.utx"] },
+      "krall_torso": { "package": "ut3:UTGame/CookedPC/Characters/CH_Krall_Male.upk", "asset": "SK_CH_Krall_Male_Torso01" },
+      "krall_head":  { "package": "ut3:UTGame/CookedPC/Characters/CH_Krall_Male.upk", "asset": "SK_CH_Krall_Male_Head01" }
+    }
+  }
+}

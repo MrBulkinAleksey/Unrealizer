@@ -1,0 +1,32 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Eightball Minigun (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT3 Rocket Launcher chassis armed with a UT2004 six-barrel Minigun and a UT99 Eightball stock.",
+    "games": ["ut99", "ut2004", "ut3"],
+    "tags": ["cross-engine", "rocket-launcher", "minigun", "ut99", "ut2004", "ut3"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/eightball-minigun.png"
+  },
+  "recipe": {
+    "name": "EightballMinigun",
+    "base": "ut3_rl",
+    "parts": [
+      { "source": "ut2k4_mini", "parts": ["barrel"] },
+      { "source": "ut99_eight", "parts": ["stock"] }
+    ],
+    "fire_modes": [
+      { "mode": "primary", "projectile": "rocket_mk2" }
+    ],
+    "sources": {
+      "ut3_rl":     { "package": "ut3:UTGame/CookedPC/Weapons/WP_RocketLauncher.upk", "asset": "SK_WP_RocketLauncher_3P" },
+      "ut2k4_mini": { "package": "ut2004:Animations/Weapons.ukx", "asset": "Minigun_3rd" },
+      "ut99_eight": { "package": "ut99:System/BotPack.u", "class": "UT_Eightball", "view": "pickup" }
+    },
+    "projectiles": {
+      "rocket_mk2": { "package": "ut99:System/BotPack.u", "class": "RocketMk2" }
+    }
+  }
+}
