@@ -171,17 +171,35 @@ pub fn load_ue3_closure(
     let mut search = PackageSearch::new(search_dirs);
     for i in 0..closure.character.mesh.materials.len() {
         let reference = ObjectRef::from_raw(closure.character.mesh.materials[i].texture_ref);
-        let (name, diffuse) = ue3_texture(reference, (pkg, data), &mut search, Channel::Diffuse);
-        let (_, normal) = ue3_texture(reference, (pkg, data), &mut search, Channel::Normal);
+        let mut diffuse = ue3_texture(reference, (pkg, data), &mut search, Channel::Diffuse);
+        let mut normal = ue3_texture(reference, (pkg, data), &mut search, Channel::Normal);
+        if let CharacterSource::Ue3Package { path, .. } = &closure.source {
+            if let Some(parts) = super::ut3_composite::reconstruct_slot(
+                path,
+                (pkg, data),
+                &mut search,
+                &closure.character.mesh,
+                i,
+                [
+                    (&mut diffuse, Channel::Diffuse),
+                    (&mut normal, Channel::Normal),
+                ],
+            ) {
+                closure.report.preserve(format!(
+                    "slot {i}: rebuilt composite UV islands from {}",
+                    parts.join(", ")
+                ));
+            }
+        }
         record_slot_texture(
             &mut closure,
             i,
-            name.unwrap_or_else(|| object_name(pkg, reference)),
-            diffuse,
+            diffuse.name.unwrap_or_else(|| object_name(pkg, reference)),
+            diffuse.texture,
         );
         closure
             .normal_textures
-            .push(normal.and_then(|texture| texture.to_gltf_normal()));
+            .push(normal.texture.and_then(|texture| texture.to_gltf_normal()));
     }
     Ok(closure)
 }

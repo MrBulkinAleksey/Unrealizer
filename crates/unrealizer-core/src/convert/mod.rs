@@ -5,6 +5,7 @@ pub mod map;
 pub mod material;
 pub mod provenance;
 pub mod texture;
+mod ut3_composite;
 pub mod validate;
 pub mod write;
 

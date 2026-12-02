@@ -1136,18 +1136,49 @@ fn convert_to_gltf_writes_a_ue2_static_mesh_folder() {
 
 #[test]
 fn ut3_krall_resolves_neighboring_textures_in_convert_and_viewer() {
+    let _ = check_ut3_krall_materials("SK_CH_Krall_Cine_Male01", |slot, channel| {
+        let part = ["MBody", "MHead"][slot];
+        format!("T_CH_Krall_{part}01_{channel}01_V01_SK1")
+    });
+}
+
+#[test]
+fn ut3_krall_rebuilds_cooked_composites_in_convert_and_viewer() {
+    let asset = "SK_CH_Krall_Crowd_02";
+    let Some(output) = check_ut3_krall_materials(asset, |slot, channel| {
+        let part = ["HEAD", "BODY"][slot];
+        format!("{asset}_{part}_{channel}01")
+    }) else {
+        return;
+    };
+    let closure: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("closure.json")).unwrap()).unwrap();
+    let preserved = closure["report"]["preserved"].as_array().unwrap();
+    for parts in [
+        "SK_CH_Krall_Male_Head01",
+        "SK_CH_Krall_Male_Arms05, SK_CH_Krall_Male_Thighs04, SK_CH_Krall_Male_Torso01",
+    ] {
+        assert!(preserved
+            .iter()
+            .any(|entry| { entry.as_str().is_some_and(|text| text.ends_with(parts)) }));
+    }
+}
+
+fn check_ut3_krall_materials(
+    asset: &str,
+    expected_texture: impl Fn(usize, char) -> String,
+) -> Option<PathBuf> {
     let Some(package_dir) =
         unrealizer_core::test_support::test_assets_dir(env!("CARGO_MANIFEST_DIR"))
     else {
-        return;
+        return None;
     };
     let cine = package_dir.join("CH_Krall_Cine.upk");
     if !cine.is_file() || !package_dir.join("CH_Krall_Male.upk").is_file() {
-        return;
+        return None;
     }
 
-    let asset = "SK_CH_Krall_Cine_Male01";
-    let output = temp_file("ut3-krall-textures");
+    let output = temp_file(asset);
     let result = Command::new(bin())
         .current_dir(&package_dir)
         .args(["convert", "CH_Krall_Cine.upk", "--asset", asset, "-o"])
@@ -1177,16 +1208,18 @@ fn ut3_krall_resolves_neighboring_textures_in_convert_and_viewer() {
     .unwrap();
     assert_eq!(view.name, asset);
     assert_eq!(view.materials.len(), materials.len());
-    for (slot, part) in ["MBody", "MHead"].into_iter().enumerate() {
-        let material = &materials[slot];
+    for (slot, material) in materials.iter().enumerate() {
         let base_color = &material["pbrMetallicRoughness"]["baseColorTexture"];
         for (reference, channel) in [(base_color, 'D'), (&material["normalTexture"], 'N')] {
             let texture = reference["index"].as_u64().unwrap() as usize;
             let image = gltf["textures"][texture]["source"].as_u64().unwrap() as usize;
             let uri = gltf["images"][image]["uri"].as_str().unwrap();
-            let expected = format!("T_CH_Krall_{part}01_{channel}01_V01_SK1");
+            let expected = expected_texture(slot, channel);
             assert_eq!(uri, format!("textures/{expected}.png"));
-            assert!(output.join(uri).is_file());
+            let png = std::fs::read(output.join(uri)).unwrap();
+            assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+            assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 1024);
+            assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 1024);
             if channel == 'D' {
                 let preview = view.materials[slot].texture.as_ref().unwrap();
                 assert_eq!(preview.name, expected);
@@ -1198,6 +1231,7 @@ fn ut3_krall_resolves_neighboring_textures_in_convert_and_viewer() {
             }
         }
     }
+    Some(output)
 }
 
 #[test]

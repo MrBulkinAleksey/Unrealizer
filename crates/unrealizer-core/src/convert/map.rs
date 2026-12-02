@@ -272,9 +272,12 @@ pub fn load_ue3_static_mesh(
     for slot in &closure.mesh.materials {
         let material_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
         let material_ref = ObjectRef::from_raw(slot.texture_ref);
-        let (texture_name, resolved) =
-            ue3_texture(material_ref, (pkg, data), search, Channel::Diffuse);
-        let (_, normal) = ue3_texture(material_ref, (pkg, data), search, Channel::Normal);
+        let Ue3TextureLookup {
+            name: texture_name,
+            texture: resolved,
+            ..
+        } = ue3_texture(material_ref, (pkg, data), search, Channel::Diffuse);
+        let normal = ue3_texture(material_ref, (pkg, data), search, Channel::Normal).texture;
         closure
             .normal_textures
             .push(normal.and_then(|n| n.to_gltf_normal()));
@@ -295,25 +298,30 @@ pub fn load_ue3_static_mesh(
     Ok(closure)
 }
 
-/// Follow UE3 material or texture reference `r` (a reference inside package
-/// `map`) across packages to the texture selected by the material channel
-/// (diffuse or normal): `(texture name if one was named, decoded texture)`.
+#[derive(Default)]
+pub(crate) struct Ue3TextureLookup {
+    pub name: Option<String>,
+    pub texture: Option<IrTexture>,
+    pub composite_without_regions: bool,
+}
+
+/// Follow a material channel or texture reference across UE3 packages.
 pub(crate) fn ue3_texture(
     r: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
     channel: Channel,
-) -> (Option<String>, Option<IrTexture>) {
+) -> Ue3TextureLookup {
     ue3_texture_in(None, r, map, search, channel)
 }
 
-fn ue3_texture_in(
+pub(crate) fn ue3_texture_in(
     initial_ctx: Option<&str>,
     r: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
     channel: Channel,
-) -> (Option<String>, Option<IrTexture>) {
+) -> Ue3TextureLookup {
     let tfc_dirs = search.dirs().to_vec();
     let mut ctx: Option<String> = initial_ctx.map(str::to_string);
     let mut r = r;
@@ -335,12 +343,46 @@ fn ue3_texture_in(
             }
             texture_name = Some(export.object_name.clone());
             let dir_refs: Vec<&Path> = tfc_dirs.iter().map(PathBuf::as_path).collect();
-            let decoded = if class.eq_ignore_ascii_case("Texture2D") {
+            if class.eq_ignore_ascii_case("Texture2DComposite") {
+                let recipe = crate::assets::ue3::composite::read_recipe(p, d, index);
+                let composite_without_regions = recipe
+                    .as_ref()
+                    .is_some_and(|recipe| recipe.regions.is_empty());
+                let decoded = recipe.and_then(|recipe| {
+                    super::ut3_composite::compose_regions(
+                        texture_name.as_deref()?,
+                        &recipe,
+                        |source| {
+                            let (source_owner, index) =
+                                locate(owner.as_deref(), source, map, search)?;
+                            let (pkg, data) = package_in(source_owner.as_deref(), map, search)?;
+                            let export = pkg.exports.get(index)?;
+                            if !export_class_name(pkg, export).eq_ignore_ascii_case("Texture2D") {
+                                return None;
+                            }
+                            crate::assets::ue3::texture::read_texture_with_tfc(
+                                data, pkg, index, &dir_refs,
+                            )
+                            .ok()
+                        },
+                    )
+                });
+                return Ue3TextureLookup {
+                    name: texture_name,
+                    texture: decoded,
+                    composite_without_regions,
+                };
+            }
+            let texture = if class.eq_ignore_ascii_case("Texture2D") {
                 crate::assets::ue3::texture::read_texture_with_tfc(d, p, index, &dir_refs).ok()
             } else {
                 crate::assets::read_texture(d, p, index).ok()
             };
-            return (texture_name, decoded);
+            return Ue3TextureLookup {
+                name: texture_name,
+                texture,
+                ..Default::default()
+            };
         }
         let next = match channel_source(p, d, index as i32 + 1, channel, 0) {
             Some(ChannelSource::Texture(next)) => {
@@ -356,7 +398,10 @@ fn ue3_texture_in(
         ctx = owner;
         r = ObjectRef::from_raw(next);
     }
-    (texture_name, None)
+    Ue3TextureLookup {
+        name: texture_name,
+        ..Default::default()
+    }
 }
 
 /// Each simple collision shape of `closure` as an untextured mesh named
@@ -585,7 +630,11 @@ impl Ue3SlotTable {
             .map(|(p, _)| p)
             .unwrap_or(map.0);
         let fallback_name = crate::assets::common::object_name(ctx_pkg, mat_ref);
-        let (tex_name, mut resolved) = ue3_texture_in(ctx, mat_ref, map, search, Channel::Diffuse);
+        let Ue3TextureLookup {
+            name: tex_name,
+            texture: mut resolved,
+            ..
+        } = ue3_texture_in(ctx, mat_ref, map, search, Channel::Diffuse);
         let slot = self.materials.len();
         if let Some(tex) = resolved.as_mut() {
             tex.name = self.unique_name(&tex.name, slot);
