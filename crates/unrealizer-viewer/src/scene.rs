@@ -11,6 +11,7 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 
 use crate::anim::{Pose, Skin};
+use unrealizer_core::ir::material::{BlendMode, IrMaterial};
 use unrealizer_core::ir::{IrSkeletalMesh, IrTexture};
 
 /// An RGBA8 image, row-major, top-to-bottom.
@@ -41,8 +42,11 @@ pub struct ViewMaterial {
     pub name: String,
     pub base_color: [f32; 4],
     pub texture: Option<Arc<ViewImage>>,
-    /// Cut out texels below alpha 0.5 (masked materials).
+    /// Cut out texels below `alpha_cutoff` (masked materials).
     pub masked: bool,
+    pub blend_mode: BlendMode,
+    pub alpha_cutoff: f32,
+    pub unlit: bool,
     /// Hide faces whose normal points away from the camera (map builder
     /// rooms: see inside a carved room from outside it).
     pub one_sided: bool,
@@ -55,6 +59,9 @@ impl ViewMaterial {
             base_color: slot_color(slot),
             texture: None,
             masked: false,
+            blend_mode: BlendMode::Opaque,
+            alpha_cutoff: 0.5,
+            unlit: false,
             one_sided: false,
         }
     }
@@ -165,11 +172,25 @@ impl ViewMesh {
                     m.base_color = [1.0; 4];
                     m.texture = Some(Arc::new(image));
                 }
-                // PF_Masked (0x2) in UE1/UE2 poly flags.
-                m.masked = mesh
+                // Legacy UE1/UE2 flags: UTexture (`masked`, `alpha_texture`) and poly_flags
+                // (`PF_Masked = 0x2`, `PF_Translucent = 0x4`, `PF_Modulated = 0x40`, `PF_Unlit = 0x400000`).
+                let poly_flags = mesh
                     .materials
                     .get(slot)
-                    .is_some_and(|mat| mat.poly_flags & 0x2 != 0);
+                    .map(|mat| mat.poly_flags)
+                    .unwrap_or(0);
+                let blend_mode = if texture.is_some_and(|t| t.masked) || (poly_flags & 0x2) != 0 {
+                    BlendMode::Masked
+                } else if poly_flags & 0x40 != 0 {
+                    BlendMode::Modulate
+                } else if poly_flags & 0x4 != 0 || texture.is_some_and(|t| t.alpha_texture) {
+                    BlendMode::Translucent
+                } else {
+                    BlendMode::Opaque
+                };
+                m.blend_mode = blend_mode;
+                m.masked = blend_mode == BlendMode::Masked;
+                m.unlit = poly_flags & 0x0040_0000 != 0;
                 m
             })
             .collect();
@@ -219,6 +240,38 @@ impl ViewMesh {
         };
         out.repair_normals();
         out
+    }
+
+    /// Apply resolved `IrMaterial` + `IrTexture` metadata (blend mode, alpha cutoff,
+    /// unlit, base tint, and composited textures) onto this mesh's material slots.
+    pub fn apply_ir_materials(
+        &mut self,
+        materials: &[Option<IrMaterial>],
+        textures: &[Option<IrTexture>],
+    ) {
+        for (slot, ir_opt) in materials.iter().enumerate() {
+            let Some(vm) = self.materials.get_mut(slot) else {
+                continue;
+            };
+            if let Some(tex) = textures.get(slot).and_then(|t| t.as_ref()) {
+                if let Some(img) = ViewImage::from_ir(tex) {
+                    vm.base_color = [1.0; 4];
+                    vm.texture = Some(Arc::new(img));
+                }
+            }
+            if let Some(ir_mat) = ir_opt {
+                if !ir_mat.name.is_empty() {
+                    vm.name = ir_mat.name.clone();
+                }
+                if vm.texture.is_some() || ir_mat.base_color_tint != [1.0; 4] {
+                    vm.base_color = ir_mat.base_color_tint;
+                }
+                vm.blend_mode = ir_mat.blend_mode;
+                vm.masked = ir_mat.blend_mode == BlendMode::Masked;
+                vm.alpha_cutoff = ir_mat.alpha_cutoff;
+                vm.unlit = ir_mat.unlit;
+            }
+        }
     }
 
     pub fn triangle_count(&self) -> usize {
@@ -521,5 +574,24 @@ mod tests {
         assert_eq!(hi.x, 10.0);
         scene.remove(a);
         assert_eq!(scene.models().len(), 1);
+    }
+
+    #[test]
+    fn apply_ir_materials_sets_blend_cutoff_and_unlit() {
+        let mut view = ViewMesh::from_ir(&triangle_mesh(), AssetKind::StaticMesh, "test", &[]);
+        let mut mat = IrMaterial::new("LeafShader");
+        mat.blend_mode = BlendMode::Masked;
+        mat.alpha_cutoff = 0.25;
+        mat.unlit = true;
+        mat.base_color_tint = [0.5, 0.8, 0.5, 1.0];
+
+        view.apply_ir_materials(&[None, Some(mat)], &[None, None]);
+        let vm = &view.materials[1];
+        assert_eq!(vm.name, "LeafShader");
+        assert_eq!(vm.blend_mode, BlendMode::Masked);
+        assert!(vm.masked);
+        assert!((vm.alpha_cutoff - 0.25).abs() < 1e-6);
+        assert!(vm.unlit);
+        assert_eq!(vm.base_color, [0.5, 0.8, 0.5, 1.0]);
     }
 }

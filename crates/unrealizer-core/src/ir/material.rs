@@ -83,11 +83,24 @@ pub struct IrMaterial {
     #[serde(default)]
     pub two_sided: bool,
 
+    /// Alpha-test cutoff (0..1) used when `blend_mode` is `Masked`.
+    #[serde(default = "default_alpha_cutoff")]
+    pub alpha_cutoff: f32,
+
+    /// Render without lighting (self-illuminated only, e.g. a `Shader` with
+    /// `SelfIllumination` but no `Diffuse`).
+    #[serde(default)]
+    pub unlit: bool,
+
     /// Source asset name / object name this material was derived from.
     pub source_name: String,
 
     /// Short note about what could and could not be resolved from the source.
     pub fidelity_note: Option<String>,
+}
+
+fn default_alpha_cutoff() -> f32 {
+    0.5
 }
 
 impl IrMaterial {
@@ -108,6 +121,8 @@ impl IrMaterial {
             opacity_map: None,
             opacity_mask: false,
             two_sided: false,
+            alpha_cutoff: default_alpha_cutoff(),
+            unlit: false,
             source_name: String::new(),
             fidelity_note: None,
         }
@@ -185,6 +200,7 @@ pub const PF_MODULATED: u32 = 0x0000_0040;
 pub const PF_TWO_SIDED: u32 = 0x0000_0100;
 /// UT2003+ alphablend (replaces the older `PF_DirtyShadows` bit).
 pub const PF_ALPHA_BLEND: u32 = 0x0002_0000;
+pub const PF_UNLIT: u32 = 0x0040_0000;
 
 /// Map Unreal poly flags to a PBR blend mode.
 pub fn blend_mode_from_poly_flags(flags: u32) -> BlendMode {
@@ -213,6 +229,11 @@ pub fn translate_legacy_to_pbr(
     let mut material = IrMaterial::new(name);
     material.source_name = name.to_string();
 
+    let (tex_masked, tex_alpha, tex_two_sided) = base_texture
+        .as_ref()
+        .map(|t| (t.masked, t.alpha_texture, t.two_sided))
+        .unwrap_or_default();
+
     if let Some(tex) = base_texture {
         material.attach_ir_texture(MaterialTextureRole::BaseColor, &tex);
         material.base_color_tint = [1.0, 1.0, 1.0, 1.0];
@@ -230,10 +251,18 @@ pub fn translate_legacy_to_pbr(
     }
 
     material.blend_mode = blend_mode_from_poly_flags(flags);
+    if material.blend_mode == BlendMode::Opaque {
+        if tex_masked {
+            material.blend_mode = BlendMode::Masked;
+        } else if tex_alpha {
+            material.blend_mode = BlendMode::Translucent;
+        }
+    }
     if material.blend_mode == BlendMode::Masked {
         material.opacity_mask = true;
     }
-    material.two_sided = two_sided || flags & PF_TWO_SIDED != 0;
+    material.two_sided = two_sided || flags & PF_TWO_SIDED != 0 || tex_two_sided;
+    material.unlit = flags & PF_UNLIT != 0;
     material.note("roughness defaulted to 0.8");
     material.note("metallic defaulted to 0.0");
 

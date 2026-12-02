@@ -46,6 +46,9 @@ struct TextureProps {
     format: Option<u8>,
     palette: Option<ObjectRef>,
     b_has_comp: bool,
+    b_masked: bool,
+    b_alpha_texture: bool,
+    b_two_sided: bool,
 }
 
 /// Find the first export whose class name matches (exact, case-insensitive).
@@ -175,6 +178,13 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         .position(|(bytes, _, _)| !bytes.is_empty())
         .unwrap_or(0);
     let mut texture = IrTexture::new(export.object_name.clone());
+    // UE2 ignores surface PolyFlags and uses these texture properties
+    // (UEViewer `UnTexture2.cpp`); UE1 uses PolyFlags, so leave them false.
+    if pkg.header.generation == EngineGeneration::Ue2 {
+        texture.masked = props.b_masked;
+        texture.alpha_texture = props.b_alpha_texture;
+        texture.two_sided = props.b_two_sided;
+    }
     if pkg.header.generation == EngineGeneration::Ue1
         && pkg.header.version == 69
         && raw_mips
@@ -224,10 +234,16 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         };
         let format = resolve_format_for_package(&pkg.header, raw_format)?;
 
-        let palette = match props.palette {
+        let mut palette = match props.palette {
             Some(ObjectRef::Export(index)) => Some(read_palette_export(pkg, data, index)?),
             Some(ObjectRef::Import(_)) | Some(ObjectRef::Null) | None => None,
         };
+        if let Some(pal) = palette.as_mut() {
+            fix_palette_alpha(
+                pal,
+                props.b_masked && pkg.header.generation == EngineGeneration::Ue2,
+            );
+        }
         // P8 without a palette: the engine substitutes a default grayscale ramp
         // at load time (UC2 `UTexture::PostLoad`), so mirror that rather than
         // failing — a palette-less P8 texture renders as grayscale in-game.
@@ -326,6 +342,9 @@ fn read_texture_props(r: &mut PkgReader<'_>, pkg: &Package) -> Result<TexturePro
             // UE1/UE2 store a bool's value in the tag's array flag
             // (UEViewer `FPropertyTag`: `BoolValue = IsArray`).
             (PROP_BOOL, "bHasComp") => props.b_has_comp = is_array,
+            (PROP_BOOL, "bMasked") => props.b_masked = is_array,
+            (PROP_BOOL, "bAlphaTexture") => props.b_alpha_texture = is_array,
+            (PROP_BOOL, "bTwoSided") => props.b_two_sided = is_array,
             _ => skip_property_value(r, type_id, data_size)?,
         }
     }
@@ -407,6 +426,21 @@ fn infer_format(data_len: usize, width: u32, height: u32) -> Option<u8> {
     }
 }
 
+/// UnrealEd quirk: a palette whose entries all have alpha 0 is really opaque.
+/// For masked UE2 textures, palette index 0 is then the transparent color.
+fn fix_palette_alpha(palette: &mut [[u8; 4]], masked_ue2: bool) {
+    if !palette.is_empty() && palette.iter().all(|c| c[3] == 0) {
+        for c in palette.iter_mut() {
+            c[3] = 255;
+        }
+    }
+    if masked_ue2 {
+        if let Some(c) = palette.first_mut() {
+            c[3] = 0;
+        }
+    }
+}
+
 /// The default 256-entry grayscale ramp the engine substitutes for a
 /// palette-less P8 texture at load time (UC2 `UTexture::PostLoad`).
 fn grayscale_palette() -> Vec<[u8; 4]> {
@@ -462,6 +496,21 @@ mod tests {
         assert_eq!(infer_format(10 * 10 / 2, 10, 10), None);
         // Sizes matching no known format stay unresolved.
         assert_eq!(infer_format(256 * 256 * 2, 256, 256), None);
+    }
+
+    #[test]
+    fn palette_alpha_quirk_and_masked_index_zero() {
+        let mut all_zero = vec![[1, 2, 3, 0]; 256];
+        fix_palette_alpha(&mut all_zero, false);
+        assert!(all_zero.iter().all(|c| c[3] == 255));
+        let mut masked = vec![[1, 2, 3, 0]; 256];
+        fix_palette_alpha(&mut masked, true);
+        assert_eq!(masked[0][3], 0);
+        assert_eq!(masked[1][3], 255);
+        let mut mixed = vec![[1, 2, 3, 255]; 256];
+        mixed[5][3] = 0;
+        fix_palette_alpha(&mut mixed, false);
+        assert_eq!(mixed[5][3], 0);
     }
 
     #[test]

@@ -72,8 +72,54 @@ pub fn run(
         }
         (Some(name), _) => {
             let index = resolve_export(&package, name)?;
-            assets::read_texture(&raw, &package, index)
-                .with_context(|| format!("failed to decode texture {name:?}"))?
+            let class = unrealizer_core::assets::common::export_class_name(
+                &package,
+                &package.exports[index],
+            );
+            if package.header.generation == EngineGeneration::Ue2
+                && !class.eq_ignore_ascii_case("Texture")
+                && assets::ue2::material::is_ue2_material_class(&class)
+            {
+                let dirs = unrealizer_core::convert::map::default_search_dirs(package_path, &[]);
+                let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
+                let res = unrealizer_core::convert::map::resolve_ue2_material_export(
+                    &package,
+                    &raw,
+                    index,
+                    &mut search,
+                )
+                .ok_or_else(|| {
+                    anyhow!("failed to resolve UE2 material {name:?} ({class}) to a texture")
+                })?;
+                println!("Resolved shader: {}", res.summary);
+                res.diffuse.or(res.emissive).ok_or_else(|| {
+                    anyhow!("UE2 material {name:?} ({class}) produced no drawable texture")
+                })?
+            } else if package.header.generation == EngineGeneration::Ue3
+                && matches!(
+                    class.as_str(),
+                    "Material" | "MaterialInstanceConstant" | "MaterialInstance"
+                )
+            {
+                let dirs = unrealizer_core::convert::map::default_search_dirs(package_path, &[]);
+                let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
+                let res = unrealizer_core::convert::map::resolve_ue3_material_export(
+                    &package,
+                    &raw,
+                    index,
+                    &mut search,
+                )
+                .ok_or_else(|| {
+                    anyhow!("failed to resolve UE3 material {name:?} ({class}) to a texture")
+                })?;
+                println!("Resolved material: {}", res.summary);
+                res.diffuse.ok_or_else(|| {
+                    anyhow!("UE3 material {name:?} ({class}) has no resolved diffuse texture")
+                })?
+            } else {
+                assets::read_texture(&raw, &package, index)
+                    .with_context(|| format!("failed to decode texture {name:?}"))?
+            }
         }
         (None, EngineGeneration::Ue1 | EngineGeneration::Ue2) => {
             match assets::texture::read_texture(&package, &raw) {

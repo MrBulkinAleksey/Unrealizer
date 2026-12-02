@@ -2,10 +2,11 @@
 
 use crate::assets::common::export_class_name;
 use crate::assets::common::object_name;
+use crate::assets::ue2::material::Ue2PackageResolver;
 use crate::assets::{ue1, ue2, ue3};
 use crate::error::Result;
 use crate::ir::closure::{CharacterClosure, CharacterSource, ClosureManifestEntry};
-use crate::ir::material::translate_legacy_to_pbr;
+use crate::ir::material::{translate_legacy_to_pbr, IrMaterial};
 use crate::ir::{IrCharacter, IrTexture};
 use crate::package::{ObjectRef, Package};
 
@@ -70,21 +71,17 @@ pub fn resolve_ue2_slots_from_search(
         })
         .collect();
     let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
-    let found = crate::convert::map::resolve_material_refs(pkg, data, &refs, &mut search);
-    for (&i, texture) in missing.iter().zip(found) {
-        let Some(texture) = texture else { continue };
+    let found = crate::convert::map::resolve_ue2_material_refs(pkg, data, &refs, &mut search);
+    for (&i, resolved) in missing.iter().zip(found) {
+        let Some(res) = resolved else { continue };
+        let Some(texture) = res.diffuse.or(res.emissive) else {
+            continue;
+        };
         let slot = &closure.character.mesh.materials[i];
-        closure.materials[i] = Some(translate_legacy_to_pbr(
-            &format!("slot_{i}_{}", texture.name),
-            Some(texture.clone()),
-            None,
-            None,
-            slot.poly_flags,
-            false,
-        ));
+        closure.materials[i] = Some(res.material);
         closure.manifest.entries.push(ClosureManifestEntry {
             source_name: object_name(pkg, ObjectRef::from_raw(slot.texture_ref)),
-            source_class: "Material".into(),
+            source_class: res.shader_class,
             required: false,
             target_name: Some(texture.name.clone()),
             status: "resolved".into(),
@@ -161,24 +158,143 @@ pub fn load_ue3_closure(
         ));
     }
 
-    // Slots hold material references; swap in each material's diffuse
-    // texture, and keep its normal map.
-    closure.normal_textures = closure
+    // Slots hold material references; extract UE3 Material / MIC metadata and
+    // resolve textures (preserving original material refs for cross-package search).
+    let orig_refs: Vec<i32> = closure
         .character
         .mesh
         .materials
         .iter()
-        .map(|slot| {
-            let normal = ue3::material::normal_texture(pkg, data, slot.texture_ref)?;
+        .map(|s| s.texture_ref)
+        .collect();
+    closure.normal_textures = orig_refs
+        .iter()
+        .map(|&mat_ref| {
+            let normal = ue3::material::normal_texture(pkg, data, mat_ref)?;
             let name = object_name(pkg, ObjectRef::from_raw(normal));
             pkg.texture_by_name(&name, data).ok()?.to_gltf_normal()
         })
         .collect();
-    for slot in &mut closure.character.mesh.materials {
-        slot.texture_ref = ue3::material::diffuse_texture(pkg, data, slot.texture_ref).unwrap_or(0);
+
+    let slot_count = orig_refs.len();
+    closure.textures = Vec::with_capacity(slot_count);
+    closure.materials = Vec::with_capacity(slot_count);
+    for (i, &mat_ref) in orig_refs.iter().enumerate() {
+        let mat_name = object_name(pkg, ObjectRef::from_raw(mat_ref));
+        let info = ue3::material::read_material_info(pkg, data, mat_ref);
+        let diff_name = info
+            .as_ref()
+            .and_then(|m| m.diffuse_ref.or(m.emissive_ref))
+            .map(|r| object_name(pkg, ObjectRef::from_raw(r)))
+            .or_else(|| {
+                ue3::material::diffuse_texture(pkg, data, mat_ref)
+                    .map(|r| object_name(pkg, ObjectRef::from_raw(r)))
+            });
+        let mut resolved = diff_name
+            .as_deref()
+            .and_then(|n| resolve_texture(n, pkg, data, &[]));
+        if let Some(m) = info.as_ref() {
+            if matches!(
+                m.blend_mode,
+                crate::ir::material::BlendMode::Masked
+                    | crate::ir::material::BlendMode::Translucent
+            ) {
+                if let Some(op_ref) = m.opacity_ref {
+                    let op_name = object_name(pkg, ObjectRef::from_raw(op_ref));
+                    if diff_name.as_deref() != Some(op_name.as_str()) {
+                        if let Some(op_tex) = resolve_texture(&op_name, pkg, data, &[]) {
+                            if let Some(comp) = ue2::material::composite_opacity(
+                                resolved.as_ref(),
+                                &op_tex,
+                                &m.name,
+                            ) {
+                                resolved = Some(comp);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let label = diff_name.unwrap_or_else(|| mat_name.clone());
+        closure.manifest.entries.push(ClosureManifestEntry {
+            source_name: label.clone(),
+            source_class: "Material".into(),
+            required: false,
+            target_name: resolved.as_ref().map(|t| t.name.clone()),
+            status: if resolved.is_some() {
+                "resolved"
+            } else {
+                "unresolved"
+            }
+            .into(),
+        });
+        let norm_tex = closure
+            .normal_textures
+            .get(i)
+            .and_then(|n| n.as_ref())
+            .cloned();
+        let mut material = translate_legacy_to_pbr(
+            &format!("slot_{i}_{mat_name}"),
+            resolved.clone(),
+            norm_tex,
+            None,
+            0,
+            info.as_ref().is_some_and(|m| m.two_sided),
+        );
+        if let Some(m) = info {
+            material.blend_mode = m.blend_mode;
+            material.opacity_mask = m.blend_mode == crate::ir::material::BlendMode::Masked;
+            material.alpha_cutoff = m.alpha_cutoff;
+            material.unlit = m.unlit;
+            if m.unlit && resolved.is_some() {
+                material.emissive_color = [1.0; 4];
+            }
+        }
+        closure.materials.push(Some(material));
+        closure.textures.push(resolved);
     }
-    resolve_slot_textures(&mut closure, pkg, data, &[]);
     Ok(closure)
+}
+
+/// Fill any UE3 skeletal mesh material/texture slots left unresolved (or
+/// inheriting from cross-package `Parent` materials / streamed `.tfc` mips)
+/// using packages found in `search_dirs`.
+pub fn resolve_ue3_slots_from_search(
+    closure: &mut CharacterClosure,
+    pkg: &Package,
+    data: &[u8],
+    search_dirs: &[std::path::PathBuf],
+) {
+    let mut search = crate::convert::map::PackageSearch::new(search_dirs.to_vec());
+    for (i, slot) in closure.character.mesh.materials.clone().iter().enumerate() {
+        if slot.texture_ref == 0 {
+            continue;
+        }
+        let res = crate::convert::map::resolve_ue3_material_in(
+            None,
+            ObjectRef::from_raw(slot.texture_ref),
+            (pkg, data),
+            &mut search,
+        );
+        if let Some(norm) = res.normal {
+            if i < closure.normal_textures.len() && closure.normal_textures[i].is_none() {
+                closure.normal_textures[i] = norm.to_gltf_normal();
+            }
+        }
+        let mut mat = res.material;
+        mat.name = format!("slot_{i}_{}", mat.name);
+        if res.diffuse.is_none() && closure.textures.get(i).and_then(Option::as_ref).is_some() {
+            // Keep locally decoded texture when search did not override it,
+            // while still applying inherited blend/two-sided/cutoff/unlit flags.
+            if let Some(local_tex) = closure.textures[i].as_ref() {
+                mat.base_color_map = Some(local_tex.name.clone());
+            }
+        } else if let Some(tex) = res.diffuse {
+            closure.textures[i] = Some(tex);
+        }
+        closure.materials[i] = Some(mat);
+    }
 }
 
 /// Load a named UE4/UE5 `SkeletalMesh` (first one when `mesh_name` is `None`)
@@ -711,6 +827,74 @@ fn top_package(pkg: &Package, index: u32) -> Option<String> {
     Some(import.object_name.clone())
 }
 
+struct SliceUe2Resolver<'a> {
+    pkg: &'a Package,
+    data: &'a [u8],
+    extra: &'a [(&'a Package, &'a [u8])],
+}
+
+impl ue2::material::Ue2PackageResolver for SliceUe2Resolver<'_> {
+    fn resolve_ref(
+        &mut self,
+        from_pkg: Option<&str>,
+        reference: ObjectRef,
+    ) -> Option<(Option<String>, usize)> {
+        let cur_pkg = self.get_package(from_pkg)?.0;
+        match reference {
+            ObjectRef::Null => None,
+            ObjectRef::Export(i) => {
+                cur_pkg.exports.get(i as usize)?;
+                Some((from_pkg.map(str::to_string), i as usize))
+            }
+            ObjectRef::Import(i) => {
+                let imp = cur_pkg.imports.get(i as usize)?;
+                let name = imp.object_name.clone();
+                let class = imp.class_name.clone();
+                let find_in = |p: &Package| -> Option<usize> {
+                    p.exports
+                        .iter()
+                        .position(|e| {
+                            e.object_name.eq_ignore_ascii_case(&name)
+                                && export_class_name(p, e).eq_ignore_ascii_case(&class)
+                        })
+                        .or_else(|| {
+                            (class.eq_ignore_ascii_case("Material")
+                                || ue2::material::is_ue2_material_class(&class))
+                            .then(|| {
+                                p.exports.iter().position(|e| {
+                                    e.object_name.eq_ignore_ascii_case(&name)
+                                        && ue2::material::is_ue2_material_class(&export_class_name(
+                                            p, e,
+                                        ))
+                                })
+                            })
+                            .flatten()
+                        })
+                };
+                if let Some(idx) = find_in(self.pkg) {
+                    return Some((None, idx));
+                }
+                for (k, (p, _)) in self.extra.iter().enumerate() {
+                    if let Some(idx) = find_in(p) {
+                        return Some((Some(format!("extra:{k}")), idx));
+                    }
+                }
+                None
+            }
+        }
+    }
+
+    fn get_package(&mut self, owner: Option<&str>) -> Option<(&Package, &[u8])> {
+        match owner {
+            None => Some((self.pkg, self.data)),
+            Some(tag) => {
+                let idx: usize = tag.strip_prefix("extra:")?.parse().ok()?;
+                self.extra.get(idx).map(|&(p, d)| (p, d))
+            }
+        }
+    }
+}
+
 /// Resolve each mesh material slot's texture (mesh package first, then the
 /// extra packages) and build its PBR material.
 fn resolve_slot_textures(
@@ -722,10 +906,36 @@ fn resolve_slot_textures(
     let slot_count = closure.character.mesh.materials.len();
     closure.textures = Vec::with_capacity(slot_count);
     closure.materials = Vec::with_capacity(slot_count);
+    let is_ue2 = pkg.header.generation == crate::package::EngineGeneration::Ue2;
 
     for (i, slot) in closure.character.mesh.materials.iter().enumerate() {
         let mut tex_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
-        let mut resolved = resolve_texture(&tex_name, pkg, data, skin_packages);
+        let mut ue2_material = None;
+        let mut resolved = None;
+        if is_ue2 && slot.texture_ref != 0 {
+            let mut resolver = SliceUe2Resolver {
+                pkg,
+                data,
+                extra: skin_packages,
+            };
+            let target = resolver.resolve_ref(None, ObjectRef::from_raw(slot.texture_ref));
+            if let Some((owner, idx)) = target {
+                if let Some(res) = ue2::material::resolve_ue2_material(
+                    owner.as_deref(),
+                    idx,
+                    &mut resolver,
+                    slot.poly_flags,
+                ) {
+                    resolved = res.diffuse.or(res.emissive);
+                    if resolved.is_some() {
+                        ue2_material = Some(res.material);
+                    }
+                }
+            }
+        }
+        if resolved.is_none() {
+            resolved = resolve_texture(&tex_name, pkg, data, skin_packages);
+        }
         // UC2 meshes keep no skin reference (the character class assigns it),
         // so try the skin package's `<Mesh>_Diffuse` / `<Mesh>` texture.
         if resolved.is_none() && slot.texture_ref == 0 && i == 0 {
@@ -753,14 +963,16 @@ fn resolve_slot_textures(
             target_name: resolved.as_ref().map(|t| t.name.clone()),
             status: status.into(),
         });
-        let mut material = translate_legacy_to_pbr(
-            &format!("slot_{i}_{tex_name}"),
-            resolved.clone(),
-            None,
-            None,
-            slot.poly_flags,
-            false,
-        );
+        let mut material = ue2_material.unwrap_or_else(|| {
+            translate_legacy_to_pbr(
+                &format!("slot_{i}_{tex_name}"),
+                resolved.clone(),
+                None,
+                None,
+                slot.poly_flags,
+                false,
+            )
+        });
         if material.base_color_map.is_none() && !tex_name.starts_with('<') {
             material.base_color_map = Some(tex_name);
         }
@@ -1114,7 +1326,7 @@ fn resolve_golem_slots(
     skin_packages: &[(&Package, &[u8])],
     search_dirs: &[std::path::PathBuf],
 ) {
-    use crate::convert::map::{resolve_package_object_texture, PackageSearch};
+    use crate::convert::map::{resolve_package_object_material, PackageSearch};
 
     let mut dirs = search_dirs.to_vec();
     let mut cur = source_path.parent();
@@ -1173,7 +1385,8 @@ fn resolve_golem_slots(
     let slot_count = closure.character.mesh.materials.len();
     closure.textures = Vec::with_capacity(slot_count);
     closure.materials = Vec::with_capacity(slot_count);
-    let mut tex_cache: std::collections::HashMap<(Option<String>, String), Option<IrTexture>> =
+    type GolemSlotEntry = Option<(IrTexture, Option<IrMaterial>)>;
+    let mut tex_cache: std::collections::HashMap<(Option<String>, String), GolemSlotEntry> =
         std::collections::HashMap::new();
 
     for (i, slot) in closure.character.mesh.materials.iter().enumerate() {
@@ -1185,16 +1398,16 @@ fn resolve_golem_slots(
             mat_path.map(str::to_ascii_lowercase),
             tex_name.unwrap_or("").to_ascii_lowercase(),
         );
-        let resolved = if let Some(cached) = tex_cache.get(&cache_key) {
+        let entry = if let Some(cached) = tex_cache.get(&cache_key) {
             cached.clone()
         } else {
-            let mut found = None;
+            let mut found: Option<(IrTexture, Option<IrMaterial>)> = None;
             // Let explicit `--skins` `.utx` packages override stock textures/materials.
             if !skin_packages.is_empty() {
                 if let Some(tname) = tex_name {
                     for &(p, bytes) in skin_packages {
                         if let Ok(t) = p.texture_by_name(tname, bytes) {
-                            found = Some(t);
+                            found = Some((t, None));
                             break;
                         }
                     }
@@ -1203,7 +1416,7 @@ fn resolve_golem_slots(
                     if let Some(obj_name) = mat_path.and_then(|f| f.split('.').next_back()) {
                         for &(p, bytes) in skin_packages {
                             if let Ok(t) = p.texture_by_name(obj_name, bytes) {
-                                found = Some(t);
+                                found = Some((t, None));
                                 break;
                             }
                         }
@@ -1217,12 +1430,16 @@ fn resolve_golem_slots(
                         let pkg_name = parts[0];
                         let obj_name = parts[parts.len() - 1];
                         let group_name = (parts.len() >= 3).then_some(parts[parts.len() - 2]);
-                        found = resolve_package_object_texture(
+                        if let Some(res) = resolve_package_object_material(
                             pkg_name,
                             group_name,
                             obj_name,
                             &mut search,
-                        );
+                        ) {
+                            if let Some(tex) = res.diffuse.or(res.emissive) {
+                                found = Some((tex, Some(res.material)));
+                            }
+                        }
                     }
                 }
             }
@@ -1235,11 +1452,13 @@ fn resolve_golem_slots(
                         } else if pkg_name == preferred_pkg {
                             continue;
                         }
-                        if let Some(t) =
-                            resolve_package_object_texture(pkg_name, None, tname, &mut search)
+                        if let Some(res) =
+                            resolve_package_object_material(pkg_name, None, tname, &mut search)
                         {
-                            found = Some(t);
-                            break;
+                            if let Some(tex) = res.diffuse.or(res.emissive) {
+                                found = Some((tex, Some(res.material)));
+                                break;
+                            }
                         }
                     }
                 }
@@ -1248,6 +1467,10 @@ fn resolve_golem_slots(
             found
         };
 
+        let (resolved, mat_override) = match entry {
+            Some((tex, mat)) => (Some(tex), mat),
+            None => (None, None),
+        };
         let label = mat_path
             .or(tex_name)
             .or_else(|| meta.map(|m| m.slot_name.as_str()))
@@ -1265,14 +1488,20 @@ fn resolve_golem_slots(
             target_name: resolved.as_ref().map(|t| t.name.clone()),
             status: status.into(),
         });
-        let material = translate_legacy_to_pbr(
-            &format!("slot_{i}_{label}"),
-            resolved.clone(),
-            None,
-            None,
-            slot.poly_flags,
-            false,
-        );
+        let material = match mat_override {
+            Some(mut m) => {
+                m.name = format!("slot_{i}_{label}");
+                m
+            }
+            None => translate_legacy_to_pbr(
+                &format!("slot_{i}_{label}"),
+                resolved.clone(),
+                None,
+                None,
+                slot.poly_flags,
+                false,
+            ),
+        };
         closure.materials.push(Some(material));
         closure.textures.push(resolved);
     }
