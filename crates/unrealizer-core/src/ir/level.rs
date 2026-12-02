@@ -44,6 +44,8 @@ pub struct IrLightmapCoefficient {
 pub struct IrActor {
     pub name: String,
     pub class: String,
+    /// One-based source export ID for placed movers.
+    pub source_export: Option<u32>,
     pub location: [f32; 3],
     /// Pitch, yaw, roll in Unreal rotation units (65536 per turn).
     pub rotation: [i32; 3],
@@ -82,6 +84,7 @@ impl IrActor {
         IrActor {
             name: name.into(),
             class: class.into(),
+            source_export: None,
             location: [0.0; 3],
             rotation: [0; 3],
             draw_scale: 1.0,
@@ -152,10 +155,21 @@ pub struct IrMapActor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lift: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub base: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lift_motion: Option<IrLiftMotion>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<u32>,
     /// Brush faces in world-space Unreal units, including the actor transform.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub brush_faces: Vec<Vec<[f32; 3]>>,
+}
+
+/// Supported two-stop lift motion, relative to the imported mover transform.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct IrLiftMotion {
+    pub displacement: [f32; 3],
+    pub duration: f32,
 }
 
 /// A level: world geometry, actors, and lights.

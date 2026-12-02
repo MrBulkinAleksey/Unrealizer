@@ -312,6 +312,8 @@ fn read_map_actor(
         weapon: None,
         url: None,
         lift: None,
+        base: None,
+        lift_motion: None,
         brush: None,
         brush_faces: Vec::new(),
     };
@@ -354,12 +356,15 @@ fn read_map_actor(
                 );
                 actor.url = Some(crate::package::primitives::read_fstring_fixed(&mut value)?);
             }
-            ("MyLift" | "MyLiftCenter" | "Brush", 4) if tag.is_type("ObjectProperty") => {
+            ("MyLift" | "MyLiftCenter" | "Brush" | "Base", 4) if tag.is_type("ObjectProperty") => {
                 if let ObjectRef::Export(index) = ObjectRef::from_raw(r.read_i32()?) {
-                    if tag.name == "Brush" {
-                        actor.brush = Some(index + 1);
-                    } else {
-                        actor.lift = Some(index + 1);
+                    match tag.name.as_str() {
+                        "Brush" => actor.brush = Some(index + 1),
+                        "Base" if actor.class.eq_ignore_ascii_case("InterpActor") => {
+                            actor.base = Some(index + 1)
+                        }
+                        "MyLift" | "MyLiftCenter" => actor.lift = Some(index + 1),
+                        _ => {}
                     }
                 }
             }
@@ -1425,6 +1430,9 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
             comp,
         ) {
             actor.static_mesh_component = comp_raw.map(ObjectRef::from_raw);
+            if actor.class.eq_ignore_ascii_case("InterpActor") {
+                actor.source_export = Some(idx as u32 + 1);
+            }
             actor.collision_disabled |= actor_props.collision_disabled;
             actors.push(actor);
         }
@@ -1568,6 +1576,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         .map(|e| e.object_name.clone())
         .unwrap_or_else(|| "PersistentLevel".into());
 
+    super::lifts::resolve(pkg, data, &mut map_actors);
     Ok(IrLevel {
         name,
         bsp,

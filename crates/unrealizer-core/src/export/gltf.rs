@@ -365,6 +365,10 @@ pub fn export_level_with_lights(
     }
     let placed: Vec<u32> = placed_meshes.iter().map(|m| doc.add_mesh(m)).collect();
     for (actor, mesh) in actors {
+        let mut extras = serde_json::json!({ "class": actor.class });
+        if let Some(id) = actor.source_export {
+            extras["unrealizer_source_export"] = serde_json::json!(id);
+        }
         let scale = [
             actor.draw_scale * actor.draw_scale3d[0],
             actor.draw_scale * actor.draw_scale3d[2],
@@ -377,7 +381,7 @@ pub fn export_level_with_lights(
             translation: Some(transform_position(actor.location)),
             rotation: Some(rotator_to_gltf_quat(actor.rotation)),
             scale: (scale != [1.0, 1.0, 1.0]).then_some(scale),
-            extras: Some(serde_json::json!({ "class": actor.class })),
+            extras: Some(extras),
             ..Default::default()
         });
     }

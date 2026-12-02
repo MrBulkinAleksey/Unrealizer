@@ -156,6 +156,13 @@ transforms, class names and links for pickups, teleporters and lift endpoints
 so a game project can map them to its own gameplay classes. Translucent and
 additive meshes use their fallback geometry when Nanite is enabled.
 
+For supported two-stop vertical lifts in PC UT3 maps, `map.json` records the
+displacement and duration from the Kismet movement track, plus the source
+links to moving props and exits. In Unreal Tournament projects that expose
+`UTImportedLift` and `UTLiftExit` to Editor Python, the importer configures the
+moving platforms and their exits automatically. The project's lift class
+handles activation during play. Unsupported tracks remain static placements.
+
 For supported UT3 PC maps the same export also includes `lightmaps/` and
 `apply_ue_lightmaps.py`. Keep them beside `map.json`. The importer previews
 baked diffuse light on the placed static meshes, sharing the original mesh

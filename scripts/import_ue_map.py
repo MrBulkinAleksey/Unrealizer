@@ -102,6 +102,78 @@ def _player_starts(editor, actors, start_class):
         yield actor
 
 
+def _import_lifts(editor, actors, gltf, components, modes):
+    motions = [actor for actor in actors if actor.get('lift_motion')]
+    if not motions:
+        return 0, 0
+    lift_class = getattr(unreal, 'UTImportedLift', None)
+    exit_class = getattr(unreal, 'UTLiftExit', None)
+    if lift_class is None or exit_class is None:
+        unreal.log_warning('Install the UTImportedLift and UTLiftExit classes to activate imported lifts')
+        return 0, 0
+
+    by_export = {}
+    for node, component in components.items():
+        export = gltf['nodes'][node].get('extras', {}).get('unrealizer_source_export')
+        if export is not None:
+            if export in by_export:
+                raise ValueError(f'Multiple glTF placements match UE3 mover export {export}')
+            by_export[export] = (node, component)
+
+    lift_count = 0
+    exit_count = 0
+    for source in motions:
+        export = source['id']
+        node, original = by_export.get(export, (None, None))
+        if (original is None or modes[gltf['nodes'][node]['mesh']]['mode'] != 'convex'
+                or original.get_collision_enabled() == unreal.CollisionEnabled.NO_COLLISION):
+            unreal.log_warning(f'UE3 lift {export} has no imported convex platform collision')
+            continue
+        owner = original.get_owner()
+        lift = editor.spawn_actor_from_class(lift_class, owner.get_actor_location(), owner.get_actor_rotation())
+        if lift is None:
+            raise RuntimeError(f'Could not spawn UE3 lift {export}')
+        lift.set_actor_label(f'UT3 Lift {export}')
+        lift.set_actor_scale3d(owner.get_actor_scale3d())
+        motion = source['lift_motion']
+        lift.set_editor_property('travel_offset', unreal.Vector(*motion['displacement']))
+        lift.set_editor_property('travel_seconds', motion['duration'])
+        platform = lift.get_editor_property('platform')
+        platform.set_static_mesh(original.get_editor_property('static_mesh'))
+        for slot in range(original.get_num_materials()):
+            platform.set_material(slot, original.get_material(slot))
+        primitive_data = original.get_editor_property('custom_primitive_data').get_editor_property('data')
+        if primitive_data:
+            platform.set_default_custom_primitive_data_float_array(0, primitive_data)
+        if original.get_editor_property('disallow_nanite'):
+            platform.set_editor_property('disallow_nanite', True)
+
+        centers = {actor['id'] for actor in actors
+                   if actor['class'].lower() == 'liftcenter' and actor.get('lift') == export}
+        for actor in actors:
+            cls = actor['class'].lower()
+            if actor.get('base') == export and actor['id'] in by_export:
+                _, attachment = by_export[actor['id']]
+                attachment.set_editor_property('mobility', unreal.ComponentMobility.MOVABLE)
+                attachment.set_editor_property('can_ever_affect_navigation', False)
+                attachment.set_collision_profile_name('NoCollision')
+                rule = unreal.AttachmentRule.KEEP_WORLD
+                if not attachment.get_owner().attach_to_actor(lift, '', rule, rule, rule, False):
+                    raise RuntimeError(f'Could not attach UE3 mover export {actor["id"]} to lift {export}')
+            if cls in ('liftexit', 'utjumpliftexit') and actor.get('lift') in centers:
+                endpoint = editor.spawn_actor_from_class(exit_class, unreal.Vector(*actor['location']))
+                if endpoint is None:
+                    raise RuntimeError(f'Could not spawn UE3 lift exit {actor["id"]}')
+                endpoint.set_actor_label(f'UT3 Lift Exit {actor["id"]}')
+                jump = cls == 'utjumpliftexit'
+                endpoint.set_editor_properties({'my_lift': lift, 'lift_jump': jump, 'only_exit': jump})
+                exit_count += 1
+        if not editor.destroy_actor(owner):
+            raise RuntimeError(f'Could not remove the static placement for UE3 lift {export}')
+        lift_count += 1
+    return lift_count, exit_count
+
+
 def import_blocking_volumes(editor, actors, destination):
     """Build hidden collision from the authored BlockingVolume faces."""
     brushes = [actor for actor in actors
@@ -227,6 +299,11 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             unreal.GeometryScript_Collision.set_simple_collision_of_static_mesh(shapes[index], assets[index], options)
         else:
             body.set_editor_property('collision_trace_flag', unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
+            mesh = assets[index]
+            if mesh.get_editor_property('has_navigation_data'):
+                # Interchange can cache navigation before the authored collision mode is set.
+                mesh.set_editor_property('has_navigation_data', False)
+                mesh.set_editor_property('has_navigation_data', True)
 
     disabled_count = 0
     fallback_count = 0
@@ -271,6 +348,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     start_count = sum(1 for _ in _player_starts(
         editor, map_actors, player_start_class or unreal.PlayerStart))
     volume_count = import_blocking_volumes(editor, map_actors, destination)
+    lift_count, lift_exit_count = _import_lifts(editor, map_actors, gltf, by_node, modes)
 
     if save:
         levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
@@ -285,6 +363,8 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             'transparent_actors_using_fallback': fallback_count,
             'player_starts': start_count,
             'blocking_volumes': volume_count,
+            'lifts': lift_count,
+            'lift_exits': lift_exit_count,
             'spotlight_ranges': len(spots_by_node),
             'baked_lightmaps': baked_count,
             'bsp_lightmap_sections': bsp_count,
