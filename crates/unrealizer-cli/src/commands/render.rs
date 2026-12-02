@@ -233,7 +233,41 @@ fn settings(args: &RenderArgs) -> anyhow::Result<PhotoSettings> {
     Ok(s)
 }
 
+fn load_ue45_game_mesh(
+    input: &Path,
+    asset: Option<&str>,
+) -> anyhow::Result<unrealizer_viewer::ViewMesh> {
+    let lp = super::ue45::load(input)?;
+    let entry = asset.map(|name| loaders::PackageEntry {
+        name: name.to_string(),
+        class: String::new(),
+    });
+    loaders::load_ue45_loaded(
+        &lp,
+        entry.as_ref(),
+        format!("UE4/5 · {}", input.display()),
+        |rel| {
+            super::ue45::load_relative(rel, None)
+                .map_err(|e| unrealizer_core::ParseError::Unsupported(format!("{e:#}")))
+        },
+    )
+}
+
 fn load_subject(input: &Path, asset: Option<&str>) -> anyhow::Result<unrealizer_viewer::ViewMesh> {
+    if input
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("gem"))
+    {
+        let entry = asset.map(|name| loaders::PackageEntry {
+            name: name.to_string(),
+            class: "GemBlueprint".into(),
+        });
+        return loaders::load(input, entry.as_ref());
+    }
+    if super::ue45::using_game() {
+        return load_ue45_game_mesh(input, asset);
+    }
     let entry = match asset {
         Some(name) => {
             let listing = loaders::list_package(input)?;
@@ -273,8 +307,12 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
         eprintln!("Posed from {anim}");
     }
     if let Some(map) = &settings.map {
-        let mesh = loaders::load(&map.path, None)
-            .with_context(|| format!("loading map {}", map.path.display()))?;
+        let mesh = if super::ue45::using_game() {
+            load_ue45_game_mesh(&map.path, None)
+        } else {
+            loaders::load(&map.path, None)
+        }
+        .with_context(|| format!("loading map {}", map.path.display()))?;
         let starts = photo::place_on_map(&mut scene, Arc::new(mesh), map);
         eprintln!(
             "Standing in {} at player start {} of {starts}",

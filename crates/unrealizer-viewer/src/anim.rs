@@ -337,7 +337,7 @@ impl AnimPlayer {
             ui.label(
                 egui::RichText::new("No animations")
                     .size(11.0)
-                    .color(crate::theme::TEXT_DIM),
+                    .color(crate::theme::text_dim()),
             );
             return;
         };
@@ -417,7 +417,7 @@ impl AnimPlayer {
                     ))
                     .monospace()
                     .size(11.0)
-                    .color(crate::theme::TEXT_DIM),
+                    .color(crate::theme::text_dim()),
                 );
                 ui.spacing_mut().slider_width = ui.available_width().max(60.0) - 8.0;
                 let r = ui

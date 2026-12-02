@@ -344,7 +344,7 @@ impl WeaponBuilder {
         ui.label(
             RichText::new("Mix parts of any loaded weapons and give each fire mode any projectile. The base supplies the animations.")
                 .size(11.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -361,8 +361,8 @@ impl WeaponBuilder {
             self.fire_ui(ui);
             ui.add_space(4.0);
             let build =
-                egui::Button::new(RichText::new("🔨 Build weapon").color(theme::TEXT_BRIGHT))
-                    .fill(theme::ACCENT);
+                egui::Button::new(RichText::new("🔨 Build weapon").color(theme::text_bright()))
+                    .fill(theme::accent());
             if ui.add(build).clicked() {
                 match self.build() {
                     Ok(models) => {
@@ -446,7 +446,7 @@ impl WeaponBuilder {
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut self.base, i, "")
                             .on_hover_text("Use as base (animations, unpicked parts)");
-                        ui.label(RichText::new(&s.label).color(theme::TEXT_BRIGHT))
+                        ui.label(RichText::new(&s.label).color(theme::text_bright()))
                             .on_hover_text(format!(
                                 "forward {}, up {}, muzzle from {}",
                                 s.analysis.frame.forward.label(),
@@ -454,7 +454,7 @@ impl WeaponBuilder {
                                 s.analysis.muzzle_from
                             ));
                         if s.analysis.vertex_animated {
-                            theme::badge(ui, "vertex", theme::TEXT_DIM)
+                            theme::badge(ui, "vertex", theme::text_dim())
                                 .on_hover_text("UE1 vertex animation");
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -575,7 +575,7 @@ impl WeaponBuilder {
                 let mut remove = None;
                 for (i, p) in self.projectiles.iter().enumerate() {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&p.label).color(theme::TEXT_BRIGHT));
+                        ui.label(RichText::new(&p.label).color(theme::text_bright()));
                         let props = &p.loaded.profile.properties;
                         let summary: Vec<String> = ["speed", "damage"]
                             .iter()
@@ -584,10 +584,10 @@ impl WeaponBuilder {
                         ui.label(
                             RichText::new(summary.join(" · "))
                                 .size(10.5)
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                         if p.loaded.mesh.is_none() {
-                            theme::badge(ui, "no mesh", theme::WARN)
+                            theme::badge(ui, "no mesh", theme::warn())
                                 .on_hover_text(p.loaded.mesh_note.clone().unwrap_or_default());
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -627,7 +627,11 @@ impl WeaponBuilder {
                     })
                     .unwrap_or_default();
                 for (row_index, row) in self.fire.iter_mut().enumerate() {
-                    ui.label(RichText::new(&row.mode).strong().color(theme::TEXT_BRIGHT));
+                    ui.label(
+                        RichText::new(&row.mode)
+                            .strong()
+                            .color(theme::text_bright()),
+                    );
                     let own = shipped
                         .iter()
                         .find(|(m, _)| *m == row.mode)
@@ -699,7 +703,7 @@ impl WeaponBuilder {
                         ui.label(
                             RichText::new(format!("{:?}: {}", d.severity, d.message))
                                 .size(10.5)
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                     }
                 });
@@ -724,7 +728,7 @@ impl WeaponBuilder {
                 ui.label(
                     RichText::new("glTF + projectiles + weapon.json (sockets, fire modes). Game install is not supported for weapons yet.")
                         .size(10.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             });
     }

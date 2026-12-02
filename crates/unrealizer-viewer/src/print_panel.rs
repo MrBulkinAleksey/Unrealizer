@@ -363,10 +363,10 @@ impl PrintPanel {
             RichText::new(title)
                 .strong()
                 .size(15.0)
-                .color(theme::TEXT_BRIGHT),
+                .color(theme::text_bright()),
         );
         if let Some(e) = &self.error {
-            ui.colored_label(theme::ERROR, e);
+            ui.colored_label(theme::error(), e);
         }
         if self.gltf.is_none() {
             if self.busy.is_some() {
@@ -381,7 +381,7 @@ impl PrintPanel {
         step(ui, "1", "Pose");
         if self.anims.is_empty() {
             ui.label(
-                RichText::new("No animations: prints in its rest pose.").color(theme::TEXT_DIM),
+                RichText::new("No animations: prints in its rest pose.").color(theme::text_dim()),
             );
         } else {
             let label = |a: &AnimationInfo| {
@@ -585,8 +585,8 @@ impl PrintPanel {
 fn step(ui: &mut egui::Ui, n: &str, title: &str) {
     ui.add_space(6.0);
     ui.horizontal(|ui| {
-        theme::badge(ui, n, theme::ACCENT_WARM);
-        ui.label(RichText::new(title).strong().color(theme::TEXT_BRIGHT));
+        theme::badge(ui, n, theme::accent_warm());
+        ui.label(RichText::new(title).strong().color(theme::text_bright()));
     });
 }
 
@@ -605,7 +605,7 @@ fn summary(r: &PrintReport) -> String {
 
 fn report_ui(ui: &mut egui::Ui, r: &PrintReport) {
     let s = r.result.size_mm;
-    let good = |ok: bool| if ok { theme::OK } else { theme::WARN };
+    let good = |ok: bool| if ok { theme::ok() } else { theme::warn() };
     ui.label(format!(
         "Size {:.1} × {:.1} × {:.1} mm · {:.1} cm³",
         s[0],
@@ -638,13 +638,13 @@ fn report_ui(ui: &mut egui::Ui, r: &PrintReport) {
         ui.label(format!("{} parts", r.parts.len()));
     }
     for w in &r.warnings {
-        ui.colored_label(theme::WARN, format!("⚠ {w}"));
+        ui.colored_label(theme::warn(), format!("⚠ {w}"));
     }
     for t in &r.tips {
-        ui.label(RichText::new(format!("💡 {t}")).color(theme::TEXT_DIM));
+        ui.label(RichText::new(format!("💡 {t}")).color(theme::text_dim()));
     }
     for f in &r.files {
-        ui.colored_label(theme::OK, format!("Saved {}", f.display()));
+        ui.colored_label(theme::ok(), format!("Saved {}", f.display()));
     }
 }
 

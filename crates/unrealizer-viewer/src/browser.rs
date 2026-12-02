@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 use eframe::egui::{self, RichText};
 
@@ -13,6 +14,17 @@ use crate::loaders::{self, PackageEntry, PackageListing};
 use crate::theme;
 
 const INDENT: f32 = 14.0;
+
+enum ListingPayload {
+    Archive(Result<loaders::ArchiveListing, String>),
+    Package(Result<PackageListing, String>),
+}
+
+struct ListingResult {
+    gen: u64,
+    path: PathBuf,
+    payload: ListingPayload,
+}
 
 struct DirEntry {
     path: PathBuf,
@@ -23,6 +35,7 @@ struct DirEntry {
 /// What the tree asks the app to do after a frame.
 pub enum TreeEvent {
     Load(PathBuf, Option<PackageEntry>),
+    LoadArchive(PathBuf, String),
     Error(String),
 }
 
@@ -39,6 +52,7 @@ enum Action {
     ToggleRoot(usize),
     SetRoot(PathBuf),
     Load(PathBuf, Option<PackageEntry>),
+    LoadArchive(PathBuf, String),
 }
 
 struct Root {
@@ -47,15 +61,38 @@ struct Root {
     open: bool,
 }
 
-#[derive(Default)]
 pub struct ContentTree {
     roots: Vec<Root>,
     /// Folder rows the user expanded (game-install roots are tracked on `Root`).
     open: HashSet<PathBuf>,
     dirs: HashMap<PathBuf, Result<Vec<DirEntry>, String>>,
     listings: HashMap<PathBuf, Result<PackageListing, String>>,
+    archives: HashMap<PathBuf, Result<loaders::ArchiveListing, String>>,
+    pending_listings: HashSet<PathBuf>,
+    listing_gen: u64,
+    listing_tx: mpsc::Sender<ListingResult>,
+    listing_rx: mpsc::Receiver<ListingResult>,
     pub filter: String,
     pub path_edit: String,
+}
+
+impl Default for ContentTree {
+    fn default() -> Self {
+        let (listing_tx, listing_rx) = mpsc::channel();
+        Self {
+            roots: Vec::new(),
+            open: HashSet::new(),
+            dirs: HashMap::new(),
+            listings: HashMap::new(),
+            archives: HashMap::new(),
+            pending_listings: HashSet::new(),
+            listing_gen: 0,
+            listing_tx,
+            listing_rx,
+            filter: String::new(),
+            path_edit: String::new(),
+        }
+    }
 }
 
 impl ContentTree {
@@ -112,7 +149,33 @@ impl ContentTree {
         }
     }
 
+    fn poll_listings(&mut self, events: &mut Vec<TreeEvent>) {
+        while let Ok(res) = self.listing_rx.try_recv() {
+            if res.gen != self.listing_gen {
+                continue;
+            }
+            self.pending_listings.remove(&res.path);
+            match res.payload {
+                ListingPayload::Archive(listing) => {
+                    if let Err(e) = &listing {
+                        events.push(TreeEvent::Error(format!("{}: {e}", file_label(&res.path))));
+                    }
+                    self.archives.insert(res.path, listing);
+                }
+                ListingPayload::Package(listing) => {
+                    if let Err(e) = &listing {
+                        events.push(TreeEvent::Error(format!("{}: {e}", file_label(&res.path))));
+                    }
+                    self.listings.insert(res.path, listing);
+                }
+            }
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, hl: TreeHighlight<'_>) -> Vec<TreeEvent> {
+        let mut events = Vec::new();
+        self.poll_listings(&mut events);
+        let ctx = ui.ctx().clone();
         let mut actions = Vec::new();
         let filter = self.filter.to_ascii_lowercase();
         for (i, root) in self.roots.iter().enumerate() {
@@ -122,7 +185,7 @@ impl ContentTree {
                 ui.label(
                     RichText::new("GAME INSTALLS")
                         .size(10.5)
-                        .color(theme::TEXT_DIM),
+                        .color(theme::text_dim()),
                 );
             }
             let icon = if main { "🗁" } else { "🎮" };
@@ -143,7 +206,6 @@ impl ContentTree {
             }
         }
 
-        let mut events = Vec::new();
         for action in actions {
             match action {
                 Action::ToggleRoot(i) => {
@@ -158,12 +220,15 @@ impl ContentTree {
                         if path.is_dir() {
                             self.ensure_dir(&path, &mut events);
                         } else {
-                            self.ensure_listing(&path, &mut events);
+                            self.ensure_listing(&ctx, &path);
                         }
                     }
                 }
                 Action::SetRoot(path) => self.set_root(path),
                 Action::Load(path, obj) => events.push(TreeEvent::Load(path, obj)),
+                Action::LoadArchive(archive, entry) => {
+                    events.push(TreeEvent::LoadArchive(archive, entry))
+                }
             }
         }
         // Roots opened programmatically (startup, set_root) and expanded
@@ -178,7 +243,33 @@ impl ContentTree {
         for p in pending {
             self.ensure_dir(&p, &mut events);
         }
+        let pending_archives: Vec<PathBuf> = self
+            .open
+            .iter()
+            .filter(|p| loaders::is_archive(p) && !self.archives.contains_key(*p))
+            .cloned()
+            .collect();
+        for p in pending_archives {
+            self.ensure_listing(&ctx, &p);
+        }
+        let pending_pkgs: Vec<PathBuf> = self
+            .open
+            .iter()
+            .filter(|p| loaders::is_expandable_package(p) && !self.listings.contains_key(*p))
+            .cloned()
+            .collect();
+        for p in pending_pkgs {
+            self.ensure_listing(&ctx, &p);
+        }
         events
+    }
+
+    /// Clear cached UE4/5 package and archive listings (e.g. after changing settings).
+    pub fn clear_ue45_cache(&mut self) {
+        self.listing_gen = self.listing_gen.wrapping_add(1);
+        self.pending_listings.clear();
+        self.listings.clear();
+        self.archives.clear();
     }
 
     fn ensure_dir(&mut self, path: &Path, events: &mut Vec<TreeEvent>) {
@@ -192,15 +283,35 @@ impl ContentTree {
         self.dirs.insert(path.to_path_buf(), read);
     }
 
-    fn ensure_listing(&mut self, path: &Path, events: &mut Vec<TreeEvent>) {
-        if self.listings.contains_key(path) {
+    fn ensure_listing(&mut self, ctx: &egui::Context, path: &Path) {
+        let is_archive = loaders::is_archive(path);
+        if is_archive {
+            if self.archives.contains_key(path) {
+                return;
+            }
+        } else if self.listings.contains_key(path) {
             return;
         }
-        let listing = loaders::list_package(path).map_err(|e| format!("{e:#}"));
-        if let Err(e) = &listing {
-            events.push(TreeEvent::Error(format!("{}: {e}", file_label(path))));
+        if !self.pending_listings.insert(path.to_path_buf()) {
+            return;
         }
-        self.listings.insert(path.to_path_buf(), listing);
+        let p = path.to_path_buf();
+        let gen = self.listing_gen;
+        let tx = self.listing_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let payload = if is_archive {
+                ListingPayload::Archive(loaders::list_archive(&p).map_err(|e| format!("{e:#}")))
+            } else {
+                ListingPayload::Package(loaders::list_package(&p).map_err(|e| format!("{e:#}")))
+            };
+            let _ = tx.send(ListingResult {
+                gen,
+                path: p,
+                payload,
+            });
+            ctx.request_repaint();
+        });
     }
 
     fn folder_children(
@@ -215,13 +326,13 @@ impl ContentTree {
         let entries = match self.dirs.get(folder) {
             Some(Ok(entries)) => entries,
             Some(Err(e)) => {
-                dim(ui, depth, e, theme::ERROR);
+                dim(ui, depth, e, theme::error());
                 return;
             }
             None => return,
         };
         if entries.is_empty() {
-            dim(ui, depth, "No Unreal assets here", theme::TEXT_DIM);
+            dim(ui, depth, "No Unreal assets here", theme::text_dim());
         }
         for entry in entries {
             if entry.is_dir {
@@ -248,10 +359,14 @@ impl ContentTree {
                 }
                 continue;
             }
-            if !filter.is_empty() && !entry.name.to_ascii_lowercase().contains(filter) {
+            let expanded = self.open.contains(&entry.path)
+                && (loaders::is_archive(&entry.path)
+                    || loaders::is_expandable_package(&entry.path));
+            if !expanded && !filter.is_empty() && !entry.name.to_ascii_lowercase().contains(filter)
+            {
                 continue;
             }
-            self.file_row(ui, entry, depth, hl, actions);
+            self.file_row(ui, entry, depth, filter, hl, actions);
         }
     }
 
@@ -260,10 +375,70 @@ impl ContentTree {
         ui: &mut egui::Ui,
         entry: &DirEntry,
         depth: usize,
+        filter: &str,
         hl: TreeHighlight<'_>,
         actions: &mut Vec<Action>,
     ) {
-        let is_package = !matches!(extension(&entry.path).as_str(), "gltf" | "glb" | "3d");
+        let family = loaders::guess_family(&entry.path);
+        if loaders::is_archive(&entry.path) {
+            let open = self.open.contains(&entry.path);
+            let r = row(ui, depth, Some(open), "🗄", &entry.name, false, Some(family));
+            if r.toggled || (r.clicked && !r.double_clicked) {
+                actions.push(Action::Toggle(entry.path.clone()));
+            }
+            if !open {
+                return;
+            }
+            match self.archives.get(&entry.path) {
+                Some(Ok(listing)) => {
+                    let badge = if listing.ut4_detected { " · UT4" } else { "" };
+                    dim(
+                        ui,
+                        depth + 1,
+                        &format!("{} assets{badge}", listing.entries.len()),
+                        theme::text_dim(),
+                    );
+                    let mut shown = 0usize;
+                    let mut total_matches = 0usize;
+                    for (vpath, vlower) in listing.entries.iter().zip(&listing.entries_lower) {
+                        if !filter.is_empty() && !vlower.contains(filter) {
+                            continue;
+                        }
+                        total_matches += 1;
+                        if shown >= 500 {
+                            continue;
+                        }
+                        shown += 1;
+                        let icon = if vlower.ends_with(".umap") {
+                            "🗺"
+                        } else {
+                            "📦"
+                        };
+                        let r = row(ui, depth + 1, None, icon, vpath, false, None);
+                        if r.clicked || r.double_clicked {
+                            actions.push(Action::LoadArchive(entry.path.clone(), vpath.clone()));
+                        }
+                    }
+                    if total_matches > 500 {
+                        dim(
+                            ui,
+                            depth + 1,
+                            &format!("… {} more (refine search filter)", total_matches - 500),
+                            theme::text_dim(),
+                        );
+                    }
+                }
+                Some(Err(e)) => dim(ui, depth + 1, e, theme::error()),
+                None => dim(
+                    ui,
+                    depth + 1,
+                    "⏳ Reading archive index…",
+                    theme::text_dim(),
+                ),
+            }
+            return;
+        }
+        let is_package = loaders::is_expandable_package(&entry.path);
         let open = is_package.then(|| self.open.contains(&entry.path));
         let selected = hl.path == Some(entry.path.as_path()) && hl.object.is_none();
         let icon = if hl.loading == Some(entry.path.as_path()) {
@@ -271,14 +446,13 @@ impl ContentTree {
         } else if is_package {
             "📦"
         } else {
-            "📄"
+            file_icon(&entry.path)
         };
-        let family = loaders::guess_family(&entry.path);
         let r = row(ui, depth, open, icon, &entry.name, selected, Some(family));
         if r.toggled {
             actions.push(Action::Toggle(entry.path.clone()));
         }
-        if r.clicked {
+        if r.double_clicked || r.clicked {
             actions.push(Action::Load(entry.path.clone(), None));
         }
         if open != Some(true) {
@@ -290,28 +464,71 @@ impl ContentTree {
                     ui,
                     depth + 1,
                     &format!("{} · {} exports", listing.generation, listing.export_count),
-                    theme::TEXT_DIM,
+                    theme::text_dim(),
                 );
                 if listing.viewable.is_empty() {
-                    dim(ui, depth + 1, "No mesh exports", theme::TEXT_DIM);
+                    dim(ui, depth + 1, "No viewable exports", theme::text_dim());
                 }
+                let mut shown = 0usize;
+                let mut total_matches = 0usize;
                 for obj in &listing.viewable {
+                    if !filter.is_empty() && !obj.name.to_ascii_lowercase().contains(filter) {
+                        continue;
+                    }
+                    total_matches += 1;
+                    if shown >= 500 {
+                        continue;
+                    }
+                    shown += 1;
                     let sel = hl.path == Some(entry.path.as_path()) && hl.object == Some(obj);
-                    let icon = if obj.class.eq_ignore_ascii_case("StaticMesh") {
-                        "◼"
-                    } else {
-                        "🏃"
-                    };
-                    let r = row(ui, depth + 1, None, icon, &obj.name, sel, None);
-                    if r.clicked {
+                    let r = row(
+                        ui,
+                        depth + 1,
+                        None,
+                        class_icon(&obj.class),
+                        &obj.name,
+                        sel,
+                        None,
+                    );
+                    if r.clicked || r.double_clicked {
                         actions.push(Action::Load(entry.path.clone(), Some(obj.clone())));
                     }
                     r.response.on_hover_text(&obj.class);
                 }
+                if total_matches > 500 {
+                    dim(
+                        ui,
+                        depth + 1,
+                        &format!("… {} more (refine search filter)", total_matches - 500),
+                        theme::text_dim(),
+                    );
+                }
             }
-            Some(Err(e)) => dim(ui, depth + 1, e, theme::ERROR),
-            None => {}
+            Some(Err(e)) => dim(ui, depth + 1, e, theme::error()),
+            None => dim(ui, depth + 1, "⏳ Reading exports…", theme::text_dim()),
         }
+    }
+}
+
+fn file_icon(path: &Path) -> &'static str {
+    match extension(path).as_str() {
+        "png" | "tga" | "jpg" | "jpeg" | "hdr" | "exr" => "🖼",
+        "wav" | "ogg" | "mp3" | "flac" | "opus" => "🔊",
+        "uc" | "uci" => "📜",
+        "ini" | "int" | "upl" | "t3d" | "json" => "⚙",
+        _ => "📄",
+    }
+}
+
+fn class_icon(class: &str) -> &'static str {
+    match class.to_ascii_lowercase().as_str() {
+        "staticmesh" => "◼",
+        "level" => "🗺",
+        "texture" | "texture2d" | "texturecube" | "cubemap" => "🖼",
+        "material" | "materialinstanceconstant" | "shader" | "finalblend" | "combiner" => "🎨",
+        "sound" | "soundnodewave" | "soundwave" | "music" => "🔊",
+        "class" => "📜",
+        _ => "🏃",
     }
 }
 
@@ -319,6 +536,7 @@ struct RowResponse {
     response: egui::Response,
     toggled: bool,
     clicked: bool,
+    double_clicked: bool,
 }
 
 /// One tree row: indent, optional expand arrow, icon + label, optional badge.
@@ -338,7 +556,7 @@ fn row(
         match open {
             Some(open) => {
                 let arrow = if open { "⏷" } else { "⏵" };
-                let b = egui::Button::new(RichText::new(arrow).size(10.0).color(theme::TEXT_DIM))
+                let b = egui::Button::new(RichText::new(arrow).size(10.0).color(theme::text_dim()))
                     .frame(false)
                     .min_size(egui::vec2(16.0, 16.0));
                 toggled = ui.add(b).clicked();
@@ -356,6 +574,7 @@ fn row(
     let response = inner.inner;
     RowResponse {
         clicked: response.clicked(),
+        double_clicked: response.double_clicked(),
         toggled,
         response,
     }

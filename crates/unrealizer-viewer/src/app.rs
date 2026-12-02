@@ -9,9 +9,10 @@ use eframe::egui::{self, Color32, RichText};
 use crate::anim::AnimPlayer;
 use crate::browser::{ContentTree, TreeEvent, TreeHighlight};
 use crate::builder::{BuilderEvent, CharacterBuilder};
-use crate::loaders::{self, PackageEntry};
+use crate::loaders::{self, LoadedAsset, PackageEntry, ViewAudio, ViewText, ViewTexture};
 use crate::mapbuilder::{MapBuilder, MapEvent};
 use crate::photo::panel::{PhotoEvent, PhotoPanel};
+use crate::prefs::ViewerPrefs;
 use crate::print_panel::{PrintAction, PrintPanel};
 use crate::scene::{Scene, ViewMesh};
 use crate::script_editor::ScriptEditor;
@@ -38,6 +39,7 @@ struct LogLine {
 struct LoadRequest {
     path: PathBuf,
     object: Option<PackageEntry>,
+    archive_entry: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,7 +51,239 @@ enum RightTab {
     Weapons,
 }
 
-type LoadResult = (LoadRequest, anyhow::Result<ViewMesh>, f32);
+type LoadResult = (LoadRequest, anyhow::Result<LoadedAsset>, f32);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChannelMode {
+    Rgba,
+    Rgb,
+    R,
+    G,
+    B,
+    A,
+}
+
+impl ChannelMode {
+    const ALL: [ChannelMode; 6] = [
+        ChannelMode::Rgba,
+        ChannelMode::Rgb,
+        ChannelMode::R,
+        ChannelMode::G,
+        ChannelMode::B,
+        ChannelMode::A,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            ChannelMode::Rgba => "RGBA",
+            ChannelMode::Rgb => "RGB",
+            ChannelMode::R => "R",
+            ChannelMode::G => "G",
+            ChannelMode::B => "B",
+            ChannelMode::A => "A",
+        }
+    }
+
+    fn map_pixels(self, rgba: &[u8]) -> Vec<u8> {
+        if self == ChannelMode::Rgba {
+            return rgba.to_vec();
+        }
+        let mut out = Vec::with_capacity(rgba.len());
+        for px in rgba.chunks_exact(4) {
+            match self {
+                ChannelMode::Rgba => unreachable!(),
+                ChannelMode::Rgb => out.extend_from_slice(&[px[0], px[1], px[2], 255]),
+                ChannelMode::R => out.extend_from_slice(&[px[0], px[0], px[0], 255]),
+                ChannelMode::G => out.extend_from_slice(&[px[1], px[1], px[1], 255]),
+                ChannelMode::B => out.extend_from_slice(&[px[2], px[2], px[2], 255]),
+                ChannelMode::A => out.extend_from_slice(&[px[3], px[3], px[3], 255]),
+            }
+        }
+        out
+    }
+}
+
+struct TextureViewState {
+    tex: ViewTexture,
+    mip: usize,
+    channel: ChannelMode,
+    /// `0.0` = auto-fit to canvas.
+    zoom: f32,
+    pan: egui::Vec2,
+    checkerboard: bool,
+    handle: Option<egui::TextureHandle>,
+    cached_key: Option<(usize, ChannelMode)>,
+}
+
+impl TextureViewState {
+    fn new(tex: ViewTexture) -> Self {
+        Self {
+            tex,
+            mip: 0,
+            channel: ChannelMode::Rgba,
+            zoom: 0.0,
+            pan: egui::Vec2::ZERO,
+            checkerboard: true,
+            handle: None,
+            cached_key: None,
+        }
+    }
+
+    fn ensure_handle(&mut self, ctx: &egui::Context) {
+        let key = (self.mip, self.channel);
+        if self.cached_key == Some(key) && self.handle.is_some() {
+            return;
+        }
+        let Some(img) = self.tex.mips.get(self.mip) else {
+            return;
+        };
+        let expected_len = (img.width as usize)
+            .checked_mul(img.height as usize)
+            .and_then(|n| n.checked_mul(4));
+        if expected_len != Some(img.pixels.len()) {
+            return;
+        }
+        let pixels = self.channel.map_pixels(&img.pixels);
+        let color = egui::ColorImage::from_rgba_unmultiplied(
+            [img.width as usize, img.height as usize],
+            &pixels,
+        );
+        self.handle = Some(ctx.load_texture(
+            format!(
+                "texview:{}:{}:{}",
+                self.tex.name,
+                self.mip,
+                self.channel.label()
+            ),
+            color,
+            egui::TextureOptions::NEAREST,
+        ));
+        self.cached_key = Some(key);
+    }
+}
+
+struct AudioViewState {
+    audio: ViewAudio,
+    child: Option<std::process::Child>,
+    temp_file: Option<PathBuf>,
+}
+
+impl AudioViewState {
+    fn new(audio: ViewAudio) -> Self {
+        Self {
+            audio,
+            child: None,
+            temp_file: None,
+        }
+    }
+
+    fn is_playing(&mut self) -> bool {
+        let Some(child) = &mut self.child else {
+            return false;
+        };
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => {
+                self.stop();
+                false
+            }
+            Ok(None) => true,
+        }
+    }
+
+    fn play(&mut self) -> Result<(), String> {
+        use std::io::Write;
+        static TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+        self.stop();
+        let ext = if self.audio.extension.is_empty() {
+            "bin"
+        } else {
+            self.audio.extension.as_str()
+        };
+        let pid = std::process::id();
+        let path = loop {
+            let seq = TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let candidate = std::env::temp_dir().join(format!("unrealizer-play-{pid}-{seq}.{ext}"));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&candidate)
+            {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(&self.audio.bytes) {
+                        let _ = std::fs::remove_file(&candidate);
+                        return Err(format!("temp write: {e}"));
+                    }
+                    break candidate;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("temp create: {e}")),
+            }
+        };
+
+        let mut candidates: Vec<(&str, Vec<&str>)> = vec![
+            ("pw-play", vec![]),
+            ("ffplay", vec!["-nodisp", "-autoexit", "-loglevel", "quiet"]),
+            ("paplay", vec![]),
+        ];
+        if ext.eq_ignore_ascii_case("wav") {
+            candidates.push(("aplay", vec![]));
+        } else {
+            candidates.push(("mpv", vec!["--no-video", "--really-quiet"]));
+        }
+
+        for (bin, args) in candidates {
+            let mut cmd = std::process::Command::new(bin);
+            for a in args {
+                cmd.arg(a);
+            }
+            cmd.arg(&path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Ok(child) = cmd.spawn() {
+                self.child = Some(child);
+                self.temp_file = Some(path);
+                return Ok(());
+            }
+        }
+        let _ = std::fs::remove_file(&path);
+        Err("No audio player found (install PipeWire `pw-play`, `ffplay`, or `paplay`). Use Save Audio to export.".into())
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        if let Some(path) = self.temp_file.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl Drop for AudioViewState {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+#[derive(Default)]
+enum ActiveView {
+    #[default]
+    Mesh,
+    Texture(TextureViewState),
+    Audio(AudioViewState),
+    Text(ViewText),
+}
+
+impl ActiveView {
+    fn stop_audio(&mut self) {
+        if let ActiveView::Audio(a) = self {
+            a.stop();
+        }
+    }
+}
 
 /// The top-level workspaces, switched from the menu bar.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -85,20 +319,29 @@ pub struct ViewerApp {
     print: PrintPanel,
     /// The asset scene while a print preview is shown.
     stashed_scene: Option<Scene>,
+    ue_version_input: String,
+    aes_key_input: String,
+    usmap_path_input: String,
+    active_view: ActiveView,
+    pending_load: Option<LoadRequest>,
+    prefs: ViewerPrefs,
 }
 
 impl ViewerApp {
     pub fn new(cc: &eframe::CreationContext<'_>, start: Option<PathBuf>) -> Self {
-        theme::apply(&cc.egui_ctx);
+        let mut prefs = ViewerPrefs::load();
+        theme::apply(&cc.egui_ctx, prefs.theme);
         let (tx, rx) = mpsc::channel();
         let folder = match &start {
             Some(p) if p.is_dir() => p.clone(),
             Some(p) => p.parent().map(Path::to_path_buf).unwrap_or_default(),
             None => default_folder(),
         };
+        let mut viewport = Viewport::default();
+        prefs.apply_to_options(&mut viewport.options);
         let mut app = ViewerApp {
             scene: Scene::default(),
-            viewport: Viewport::default(),
+            viewport,
             player: AnimPlayer::default(),
             builder: CharacterBuilder::default(),
             map_builder: {
@@ -123,6 +366,16 @@ impl ViewerApp {
             script: ScriptEditor::default(),
             print: PrintPanel::default(),
             stashed_scene: None,
+            ue_version_input: unrealizer_core::package::ue_version::default_version()
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            aes_key_input: loaders::aes_key().unwrap_or_default(),
+            usmap_path_input: unrealizer_core::assets::ue45::usmap::default_path()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            active_view: ActiveView::Mesh,
+            pending_load: None,
+            prefs,
         };
         app.log(LogLevel::Info, "Unrealizer viewer ready".into());
         if let Some(p) = start
@@ -156,30 +409,81 @@ impl ViewerApp {
         path: PathBuf,
         object: Option<PackageEntry>,
     ) {
-        let request = LoadRequest { path, object };
+        self.spawn_load(
+            ctx,
+            LoadRequest {
+                path,
+                object,
+                archive_entry: None,
+            },
+        );
+    }
+
+    /// Load one `.uasset` or `.umap` from inside a `.pak`/`.utoc` archive in the background.
+    pub fn request_load_archive(&mut self, ctx: &egui::Context, path: PathBuf, entry: String) {
+        self.spawn_load(
+            ctx,
+            LoadRequest {
+                path,
+                object: None,
+                archive_entry: Some(entry),
+            },
+        );
+    }
+
+    fn has_dirty_text(&self) -> bool {
+        matches!(
+            &self.active_view,
+            ActiveView::Text(txt) if txt.path.is_some() && txt.text != txt.saved
+        )
+    }
+
+    fn spawn_load(&mut self, ctx: &egui::Context, request: LoadRequest) {
+        if self.has_dirty_text() {
+            self.pending_load = Some(request);
+            self.log(
+                LogLevel::Warn,
+                "Unsaved edits in text view — Save or Discard in the toolbar first".into(),
+            );
+            return;
+        }
+        self.pending_load = None;
+        if self.loading.as_ref() == Some(&request) {
+            return;
+        }
         self.selected = Some(request.clone());
         self.loading = Some(request.clone());
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let t = Instant::now();
-            let result = loaders::load(&request.path, request.object.as_ref());
+            let result = match &request.archive_entry {
+                Some(entry) => loaders::load_asset_from_archive(&request.path, entry),
+                None => loaders::load_asset(&request.path, request.object.as_ref()),
+            };
             let _ = tx.send((request, result, t.elapsed().as_secs_f32()));
             ctx.request_repaint();
         });
     }
 
-    fn poll_loads(&mut self) {
+    fn poll_loads(&mut self, ctx: &egui::Context) {
         while let Ok((request, result, secs)) = self.rx.try_recv() {
             if self.loading.as_ref() == Some(&request) {
                 self.loading = None;
             }
-            let label = match &request.object {
-                Some(o) => format!("{} › {}", file_name(&request.path), o.name),
-                None => file_name(&request.path),
+            if self.selected.as_ref() != Some(&request) || self.has_dirty_text() {
+                continue;
+            }
+            let label = match (&request.archive_entry, &request.object) {
+                (Some(e), _) => format!("{} › {e}", file_name(&request.path)),
+                (None, Some(o)) => format!("{} › {}", file_name(&request.path), o.name),
+                (None, None) => file_name(&request.path),
             };
             match result {
-                Ok(mesh) => {
+                Ok(LoadedAsset::Mesh(mesh)) => {
+                    self.active_view.stop_audio();
+                    self.active_view = ActiveView::Mesh;
+                    self.workspace = Workspace::Viewer;
                     self.stashed_scene = None;
                     self.log(
                         LogLevel::Ok,
@@ -193,6 +497,61 @@ impl ViewerApp {
                     );
                     self.show_single(mesh);
                 }
+                Ok(LoadedAsset::Texture(tex)) => {
+                    self.active_view.stop_audio();
+                    self.stashed_scene = None;
+                    self.workspace = Workspace::Viewer;
+                    self.log(
+                        LogLevel::Ok,
+                        format!(
+                            "Opened texture {label}: {}×{}, {} mip(s) ({:.0} ms)",
+                            tex.width,
+                            tex.height,
+                            tex.mips.len(),
+                            secs * 1000.0
+                        ),
+                    );
+                    self.active_view = ActiveView::Texture(TextureViewState::new(tex));
+                }
+                Ok(LoadedAsset::Audio(audio)) => {
+                    self.active_view.stop_audio();
+                    self.stashed_scene = None;
+                    self.workspace = Workspace::Viewer;
+                    self.log(
+                        LogLevel::Ok,
+                        format!(
+                            "Opened audio {label}: {} ({} bytes, {:.0} ms)",
+                            audio.format,
+                            audio.bytes.len(),
+                            secs * 1000.0
+                        ),
+                    );
+                    self.active_view = ActiveView::Audio(AudioViewState::new(audio));
+                }
+                Ok(LoadedAsset::Text(text)) => {
+                    self.active_view.stop_audio();
+                    self.stashed_scene = None;
+                    self.workspace = Workspace::Viewer;
+                    self.log(
+                        LogLevel::Ok,
+                        format!(
+                            "Opened {} {label}: {} lines ({:.0} ms)",
+                            text.language,
+                            text.text.lines().count(),
+                            secs * 1000.0
+                        ),
+                    );
+                    self.active_view = ActiveView::Text(text);
+                }
+                Ok(LoadedAsset::Script { path, class }) => {
+                    self.active_view.stop_audio();
+                    self.workspace = Workspace::Script;
+                    self.script.open_package_class(ctx, &path, class);
+                    self.log(
+                        LogLevel::Ok,
+                        format!("Opened {label} in UnrealScript editor"),
+                    );
+                }
                 Err(e) => self.log(LogLevel::Error, format!("{label}: {e:#}")),
             }
         }
@@ -202,7 +561,7 @@ impl ViewerApp {
         egui::Panel::top("menu")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_DEEP)
+                    .fill(theme::bg_deep())
                     .inner_margin(egui::Margin::symmetric(8, 4)),
             )
             .show(ui, |ui| {
@@ -210,15 +569,17 @@ impl ViewerApp {
                     ui.label(
                         RichText::new("⚡ UNREALIZER")
                             .strong()
-                            .color(theme::TEXT_BRIGHT),
+                            .color(theme::text_bright()),
                     );
                     ui.add_space(12.0);
                     ui.selectable_value(&mut self.workspace, Workspace::Viewer, "👁 Viewer");
                     ui.selectable_value(&mut self.workspace, Workspace::Script, "📜 UnrealScript");
                     ui.add_space(12.0);
                     ui.menu_button("File", |ui| {
+                        let can_print =
+                            self.selected.is_some() && matches!(self.active_view, ActiveView::Mesh);
                         if ui
-                            .add_enabled(self.selected.is_some(), egui::Button::new("⬇ 3D Print…"))
+                            .add_enabled(can_print, egui::Button::new("⬇ 3D Print…"))
                             .on_hover_text(
                                 "Export the open asset for a 3D printer (STL / 3MF / OBJ)",
                             )
@@ -227,6 +588,8 @@ impl ViewerApp {
                             self.open_print(ui.ctx());
                         }
                         if ui.button("Clear viewport").clicked() {
+                            self.active_view.stop_audio();
+                            self.active_view = ActiveView::Mesh;
                             self.scene.clear();
                             self.selected = None;
                         }
@@ -249,19 +612,125 @@ impl ViewerApp {
                             self.right_tab = RightTab::Weapons;
                         }
                     });
+                    let mut view_update = crate::prefs::LookUpdate::default();
+                    let active_theme = self.prefs.theme;
                     ui.menu_button("View", |ui| {
+                        ui.label(RichText::new("Shading").color(theme::text_dim()));
                         for mode in crate::render::ViewMode::ALL {
-                            ui.radio_value(&mut self.viewport.options.mode, mode, mode.label());
+                            if ui
+                                .radio_value(&mut self.prefs.view_mode, mode, mode.label())
+                                .changed()
+                            {
+                                view_update.changed = true;
+                                view_update.commit = true;
+                            }
                         }
                         ui.separator();
-                        ui.checkbox(&mut self.viewport.options.show_grid, "Grid");
-                        ui.checkbox(&mut self.viewport.options.show_bones, "Skeleton");
+                        ui.label(RichText::new("Backdrop").color(theme::text_dim()));
+                        for preset in crate::render::BackdropPreset::ALL {
+                            if ui
+                                .radio_value(&mut self.prefs.backdrop, preset, preset.label())
+                                .changed()
+                            {
+                                view_update.changed = true;
+                                view_update.commit = true;
+                            }
+                        }
+                        ui.separator();
+                        let sub = self.prefs.draw_look_controls(ui, active_theme);
+                        view_update.changed |= sub.changed;
+                        view_update.commit |= sub.commit;
+                        ui.separator();
+                        if ui.checkbox(&mut self.prefs.show_grid, "Grid").changed() {
+                            view_update.changed = true;
+                            view_update.commit = true;
+                        }
+                        if ui
+                            .checkbox(&mut self.prefs.show_bones, "Skeleton")
+                            .changed()
+                        {
+                            view_update.changed = true;
+                            view_update.commit = true;
+                        }
                     });
+                    if view_update.changed {
+                        self.prefs.apply_to_options(&mut self.viewport.options);
+                    }
+                    if view_update.commit {
+                        self.prefs.save();
+                    }
+                    ui.menu_button("Theme", |ui| {
+                        ui.label(RichText::new("Interface theme").color(theme::text_dim()));
+                        for kind in theme::ThemeKind::ALL {
+                            let prev_theme = self.prefs.theme;
+                            if ui
+                                .radio_value(&mut self.prefs.theme, kind, kind.label())
+                                .changed()
+                            {
+                                theme::apply(ui.ctx(), kind);
+                                if self.prefs.backdrop == prev_theme.default_backdrop() {
+                                    self.prefs.backdrop = kind.default_backdrop();
+                                }
+                                self.prefs.apply_to_options(&mut self.viewport.options);
+                                self.prefs.save();
+                            }
+                        }
+                    });
+                    let mut apply_ue45 = false;
+                    ui.menu_button("UE4/5", |ui| {
+                        ui.label(
+                            RichText::new("Unversioned package settings").color(theme::text_dim()),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label("Version:");
+                            if ui.button("Auto").clicked() {
+                                self.ue_version_input.clear();
+                                apply_ue45 = true;
+                            }
+                            for preset in ["ut4", "4.18", "4.22", "4.27", "5.1", "5.4"] {
+                                if ui.button(preset).clicked() {
+                                    self.ue_version_input = preset.to_string();
+                                    apply_ue45 = true;
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Custom:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.ue_version_input)
+                                    .desired_width(140.0)
+                                    .hint_text("e.g. 4.18, 5.1, ut4"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("AES key:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.aes_key_input)
+                                    .desired_width(240.0)
+                                    .hint_text("hex or base64 (optional)"),
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label(".usmap:");
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.usmap_path_input)
+                                    .desired_width(240.0)
+                                    .hint_text("path/to/mappings.usmap (optional)"),
+                            );
+                        });
+                        if ui.button("Apply").clicked() {
+                            apply_ue45 = true;
+                            ui.close_kind(egui::UiKind::Menu);
+                        }
+                    });
+                    if apply_ue45 {
+                        self.apply_ue45_settings();
+                    }
                     ui.menu_button("Help", |ui| {
                         ui.label("Unrealizer asset viewer");
                         ui.label(
                             RichText::new("UT99 · UT2004 · UC2 · UT3 · UE4 · UE5")
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                     });
                 });
@@ -347,10 +816,56 @@ impl ViewerApp {
                 for event in events {
                     match event {
                         TreeEvent::Load(path, obj) => self.request_load(&ctx, path, obj),
+                        TreeEvent::LoadArchive(archive, entry) => {
+                            self.request_load_archive(&ctx, archive, entry)
+                        }
                         TreeEvent::Error(e) => self.log(LogLevel::Warn, e),
                     }
                 }
             });
+    }
+
+    fn apply_ue45_settings(&mut self) {
+        use unrealizer_core::assets::ue45::usmap;
+        use unrealizer_core::package::ue_version::{self, UeVersion};
+
+        let ver_text = self.ue_version_input.trim();
+        let parsed_ver = match if ver_text.is_empty() {
+            Ok(None)
+        } else {
+            ver_text.parse::<UeVersion>().map(Some)
+        } {
+            Ok(v) => v,
+            Err(e) => {
+                self.log(LogLevel::Error, format!("UE4/5 version: {e}"));
+                return;
+            }
+        };
+        let aes = self.aes_key_input.trim().to_string();
+        if !aes.is_empty() {
+            if let Err(e) = unrealizer_core::archive::AesKey::parse(&aes) {
+                self.log(LogLevel::Error, format!("AES key: {e}"));
+                return;
+            }
+        }
+        ue_version::set_default(parsed_ver);
+        loaders::set_aes_key((!aes.is_empty()).then_some(aes));
+        let usmap_text = self.usmap_path_input.trim();
+        if usmap_text.is_empty() {
+            usmap::clear_default_path();
+        } else {
+            usmap::set_default_path(PathBuf::from(usmap_text));
+        }
+        self.tree.clear_ue45_cache();
+        let ver_label = if ver_text.is_empty() {
+            "Auto"
+        } else {
+            ver_text
+        };
+        self.log(
+            LogLevel::Info,
+            format!("UE4/5 settings updated (version: {ver_label})"),
+        );
     }
 
     fn refresh_thumbnails(&mut self, ctx: &egui::Context) {
@@ -368,7 +883,10 @@ impl ViewerApp {
                     .iter()
                     .map(|mat| {
                         let img = mat.texture.as_ref()?;
-                        let pixels_ok = img.pixels.len() == (img.width * img.height * 4) as usize;
+                        let pixels_ok = (img.width as usize)
+                            .checked_mul(img.height as usize)
+                            .and_then(|n| n.checked_mul(4))
+                            == Some(img.pixels.len());
                         pixels_ok.then(|| {
                             ctx.load_texture(
                                 &img.name,
@@ -525,8 +1043,126 @@ impl ViewerApp {
     }
 
     fn details_body(&mut self, ui: &mut egui::Ui) {
+        match &self.active_view {
+            ActiveView::Texture(tv) => {
+                ui.label(
+                    RichText::new(&tv.tex.name)
+                        .size(17.0)
+                        .strong()
+                        .color(theme::text_bright()),
+                );
+                ui.horizontal(|ui| {
+                    theme::badge(ui, "Texture", theme::family_color("Image"));
+                    ui.label(
+                        RichText::new(&tv.tex.source)
+                            .color(theme::text_dim())
+                            .size(11.0),
+                    );
+                });
+                ui.add_space(6.0);
+                egui::Grid::new("tex_stats")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Dimensions").color(theme::text_dim()));
+                        ui.label(format!("{} × {} px", tv.tex.width, tv.tex.height));
+                        ui.end_row();
+                        ui.label(RichText::new("Format").color(theme::text_dim()));
+                        ui.label(&tv.tex.format);
+                        ui.end_row();
+                        ui.label(RichText::new("Mip levels").color(theme::text_dim()));
+                        ui.label(tv.tex.mips.len().to_string());
+                        ui.end_row();
+                        ui.label(RichText::new("Channel view").color(theme::text_dim()));
+                        ui.label(tv.channel.label());
+                        ui.end_row();
+                    });
+                return;
+            }
+            ActiveView::Audio(av) => {
+                ui.label(
+                    RichText::new(&av.audio.name)
+                        .size(17.0)
+                        .strong()
+                        .color(theme::text_bright()),
+                );
+                ui.horizontal(|ui| {
+                    theme::badge(ui, "Audio", theme::family_color("Audio"));
+                    ui.label(
+                        RichText::new(&av.audio.source)
+                            .color(theme::text_dim())
+                            .size(11.0),
+                    );
+                });
+                ui.add_space(6.0);
+                egui::Grid::new("audio_stats")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Container").color(theme::text_dim()));
+                        ui.label(format!("{} (.{})", av.audio.format, av.audio.extension));
+                        ui.end_row();
+                        ui.label(RichText::new("Size").color(theme::text_dim()));
+                        ui.label(format!("{} bytes", av.audio.bytes.len()));
+                        ui.end_row();
+                        if let Some(sr) = av.audio.sample_rate {
+                            ui.label(RichText::new("Sample rate").color(theme::text_dim()));
+                            ui.label(format!("{sr} Hz"));
+                            ui.end_row();
+                        }
+                        if let Some(ch) = av.audio.channels {
+                            ui.label(RichText::new("Channels").color(theme::text_dim()));
+                            ui.label(ch.to_string());
+                            ui.end_row();
+                        }
+                        if let Some(dur) = av.audio.duration_secs {
+                            ui.label(RichText::new("Duration").color(theme::text_dim()));
+                            ui.label(format!("{dur:.2} s"));
+                            ui.end_row();
+                        }
+                    });
+                return;
+            }
+            ActiveView::Text(txt) => {
+                ui.label(
+                    RichText::new(&txt.name)
+                        .size(17.0)
+                        .strong()
+                        .color(theme::text_bright()),
+                );
+                ui.horizontal(|ui| {
+                    theme::badge(ui, &txt.language, theme::family_color("Config"));
+                    ui.label(
+                        RichText::new(&txt.source)
+                            .color(theme::text_dim())
+                            .size(11.0),
+                    );
+                });
+                ui.add_space(6.0);
+                egui::Grid::new("text_stats")
+                    .num_columns(2)
+                    .striped(true)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Lines").color(theme::text_dim()));
+                        ui.label(txt.text.lines().count().to_string());
+                        ui.end_row();
+                        ui.label(RichText::new("Bytes").color(theme::text_dim()));
+                        ui.label(txt.text.len().to_string());
+                        ui.end_row();
+                        ui.label(RichText::new("Editable").color(theme::text_dim()));
+                        ui.label(if txt.path.is_some() {
+                            "Yes"
+                        } else {
+                            "Read-only summary"
+                        });
+                        ui.end_row();
+                    });
+                return;
+            }
+            ActiveView::Mesh => {}
+        }
         let Some(model) = self.scene.models().first() else {
-            ui.label(RichText::new("Nothing selected").color(theme::TEXT_DIM));
+            ui.label(RichText::new("Nothing selected").color(theme::text_dim()));
             return;
         };
         let mesh = model.mesh.clone();
@@ -534,13 +1170,13 @@ impl ViewerApp {
             RichText::new(&mesh.name)
                 .size(17.0)
                 .strong()
-                .color(theme::TEXT_BRIGHT),
+                .color(theme::text_bright()),
         );
         ui.horizontal(|ui| {
-            theme::badge(ui, mesh.kind.label(), theme::ACCENT_WARM);
+            theme::badge(ui, mesh.kind.label(), theme::accent_warm());
             ui.label(
                 RichText::new(&mesh.source)
-                    .color(theme::TEXT_DIM)
+                    .color(theme::text_dim())
                     .size(11.0),
             );
         });
@@ -554,7 +1190,7 @@ impl ViewerApp {
                     .striped(true)
                     .show(ui, |ui| {
                         let mut row = |k: &str, v: String| {
-                            ui.label(RichText::new(k).color(theme::TEXT_DIM));
+                            ui.label(RichText::new(k).color(theme::text_dim()));
                             ui.label(v);
                             ui.end_row();
                         };
@@ -602,12 +1238,12 @@ impl ViewerApp {
                             }
                         }
                         ui.vertical(|ui| {
-                            ui.label(RichText::new(&mat.name).color(theme::TEXT_BRIGHT));
+                            ui.label(RichText::new(&mat.name).color(theme::text_bright()));
                             let detail = match &mat.texture {
                                 Some(t) => format!("Slot {i} · {}×{}", t.width, t.height),
                                 None => format!("Slot {i} · no texture"),
                             };
-                            ui.label(RichText::new(detail).size(11.0).color(theme::TEXT_DIM));
+                            ui.label(RichText::new(detail).size(11.0).color(theme::text_dim()));
                         });
                     });
                 }
@@ -686,10 +1322,10 @@ impl ViewerApp {
                             .show(ui, |ui| {
                                 for line in &self.log {
                                     let (tag, color) = match line.level {
-                                        LogLevel::Info => ("Log", theme::TEXT),
-                                        LogLevel::Ok => ("Log", theme::OK),
-                                        LogLevel::Warn => ("Warning", theme::WARN),
-                                        LogLevel::Error => ("Error", theme::ERROR),
+                                        LogLevel::Info => ("Log", theme::text()),
+                                        LogLevel::Ok => ("Log", theme::ok()),
+                                        LogLevel::Warn => ("Warning", theme::warn()),
+                                        LogLevel::Error => ("Error", theme::error()),
                                     };
                                     ui.label(
                                         RichText::new(format!(
@@ -710,21 +1346,37 @@ impl ViewerApp {
         egui::Panel::bottom("status")
             .frame(
                 egui::Frame::new()
-                    .fill(theme::BG_DEEP)
+                    .fill(theme::bg_deep())
                     .inner_margin(egui::Margin::symmetric(8, 3)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let text = match &self.loading {
                         Some(l) => format!("Loading {}…", file_name(&l.path)),
-                        None => format!("{} asset(s) in scene", self.scene.models().len()),
+                        None => match &self.active_view {
+                            ActiveView::Mesh => {
+                                format!("{} asset(s) in scene", self.scene.models().len())
+                            }
+                            ActiveView::Texture(tv) => {
+                                format!(
+                                    "Texture: {} ({}×{})",
+                                    tv.tex.name, tv.tex.width, tv.tex.height
+                                )
+                            }
+                            ActiveView::Audio(av) => {
+                                format!("Audio: {} ({})", av.audio.name, av.audio.format)
+                            }
+                            ActiveView::Text(t) => {
+                                format!("Document: {} ({})", t.name, t.language)
+                            }
+                        },
                     };
-                    ui.label(RichText::new(text).size(11.0).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(text).size(11.0).color(theme::text_dim()));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(
                             RichText::new(format!("Unrealizer {}", env!("CARGO_PKG_VERSION")))
                                 .size(11.0)
-                                .color(theme::TEXT_DIM),
+                                .color(theme::text_dim()),
                         );
                     });
                 });
@@ -767,7 +1419,7 @@ impl ViewerApp {
 impl eframe::App for ViewerApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.poll_loads();
+        self.poll_loads(&ctx);
         let dt = ctx.input(|i| i.stable_dt).min(0.1);
         if self.player.tick(dt, &mut self.scene) {
             ctx.request_repaint();
@@ -790,46 +1442,512 @@ impl eframe::App for ViewerApp {
         self.details(ui, frame);
         self.output_log(ui);
 
+        let mut logs: Vec<(LogLevel, String)> = Vec::new();
+        let mut open_in_script: Option<PathBuf> = None;
+        let mut proceed_pending = false;
+
         egui::CentralPanel::no_frame()
-            .frame(egui::Frame::new().fill(theme::BG_DEEP))
-            .show(ui, |ui| {
-                theme::header_frame().show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.horizontal(|ui| {
-                        self.viewport.toolbar(ui, &self.scene);
-                        ui.separator();
-                        if ui
-                            .add_enabled(self.selected.is_some(), egui::Button::new("⬇ 3D Print"))
-                            .on_hover_text("Make a printable STL / 3MF / OBJ of this asset")
-                            .clicked()
-                        {
-                            self.open_print(&ctx);
-                        }
+            .frame(egui::Frame::new().fill(theme::bg_deep()))
+            .show(ui, |ui| match &mut self.active_view {
+                ActiveView::Mesh => {
+                    theme::header_frame().show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            let upd = self.viewport.toolbar_with_prefs(
+                                ui,
+                                &self.scene,
+                                Some(&mut self.prefs),
+                            );
+                            if upd.changed {
+                                self.prefs.apply_to_options(&mut self.viewport.options);
+                            }
+                            if upd.commit {
+                                self.prefs.save();
+                            }
+                            ui.separator();
+                            if ui
+                                .add_enabled(
+                                    self.selected.is_some(),
+                                    egui::Button::new("⬇ 3D Print"),
+                                )
+                                .on_hover_text("Make a printable STL / 3MF / OBJ of this asset")
+                                .clicked()
+                            {
+                                self.open_print(&ctx);
+                            }
+                        });
                     });
-                });
-                let skin = self
-                    .scene
-                    .models()
-                    .first()
-                    .and_then(|m| m.mesh.skin.clone());
-                if skin.is_some() {
-                    egui::Panel::bottom("transport")
-                        .frame(theme::header_frame())
-                        .show(ui, |ui| self.player.ui(ui, skin.as_deref()));
+                    let skin = self
+                        .scene
+                        .models()
+                        .first()
+                        .and_then(|m| m.mesh.skin.clone());
+                    if skin.is_some() {
+                        egui::Panel::bottom("transport")
+                            .frame(theme::header_frame())
+                            .show(ui, |ui| self.player.ui(ui, skin.as_deref()));
+                    }
+                    let rect = ui.available_rect_before_wrap();
+                    self.viewport.ui(ui, frame, &self.scene);
+                    if self.photo.is_active() {
+                        self.photo
+                            .preview_ui(ui, frame, rect, &self.scene, &self.viewport.camera);
+                    }
                 }
-                let rect = ui.available_rect_before_wrap();
-                self.viewport.ui(ui, frame, &self.scene);
-                if self.photo.is_active() {
-                    self.photo
-                        .preview_ui(ui, frame, rect, &self.scene, &self.viewport.camera);
+                ActiveView::Texture(tv) => {
+                    draw_texture_view(ui, &ctx, tv, &mut logs);
+                }
+                ActiveView::Audio(av) => {
+                    if draw_audio_view(ui, av, &mut logs) {
+                        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                    }
+                }
+                ActiveView::Text(txt) => {
+                    proceed_pending = draw_text_view(
+                        ui,
+                        &ctx,
+                        txt,
+                        &mut self.pending_load,
+                        &mut logs,
+                        &mut open_in_script,
+                    );
                 }
             });
+
+        for (lvl, msg) in logs {
+            self.log(lvl, msg);
+        }
+        if proceed_pending {
+            if let Some(req) = self.pending_load.take() {
+                self.spawn_load(&ctx, req);
+            }
+        }
+        if let Some(p) = open_in_script {
+            self.workspace = Workspace::Script;
+            self.script.open_path(&ctx, &p);
+        }
+
         self.print_window(&ctx);
         // Keep the viewport live while a load runs in the background.
         if self.loading.is_some() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
+}
+
+fn draw_texture_view(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    tv: &mut TextureViewState,
+    logs: &mut Vec<(LogLevel, String)>,
+) {
+    tv.ensure_handle(ctx);
+    theme::header_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(&tv.tex.name)
+                    .strong()
+                    .color(theme::text_bright()),
+            );
+            ui.separator();
+            if ui.button("Fit").clicked() {
+                tv.zoom = 0.0;
+                tv.pan = egui::Vec2::ZERO;
+            }
+            if ui.button("100%").clicked() {
+                tv.zoom = 1.0;
+                tv.pan = egui::Vec2::ZERO;
+            }
+            if ui.button("−").clicked() {
+                let cur = if tv.zoom <= 0.0 { 1.0 } else { tv.zoom };
+                tv.zoom = (cur / 1.25).max(0.05);
+            }
+            if ui.button("+").clicked() {
+                let cur = if tv.zoom <= 0.0 { 1.0 } else { tv.zoom };
+                tv.zoom = (cur * 1.25).min(32.0);
+            }
+            ui.separator();
+            for ch in ChannelMode::ALL {
+                ui.selectable_value(&mut tv.channel, ch, ch.label());
+            }
+            ui.separator();
+            ui.checkbox(&mut tv.checkerboard, "Checker");
+            if tv.tex.mips.len() > 1 {
+                ui.separator();
+                let label = tv
+                    .tex
+                    .mips
+                    .get(tv.mip)
+                    .map(|m| format!("Mip {} ({}×{})", tv.mip, m.width, m.height))
+                    .unwrap_or_else(|| format!("Mip {}", tv.mip));
+                egui::ComboBox::from_id_salt("tex_mip")
+                    .selected_text(label)
+                    .show_ui(ui, |ui| {
+                        for (i, m) in tv.tex.mips.iter().enumerate() {
+                            ui.selectable_value(
+                                &mut tv.mip,
+                                i,
+                                format!("Mip {i} ({}×{})", m.width, m.height),
+                            );
+                        }
+                    });
+            }
+            ui.separator();
+            if ui.button("💾 Save PNG").clicked() {
+                if let Some(img) = tv.tex.mips.get(tv.mip) {
+                    let clean: String = tv
+                        .tex
+                        .name
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    let stem = if clean.is_empty() {
+                        "texture"
+                    } else {
+                        clean.as_str()
+                    };
+                    let dest = std::env::current_dir()
+                        .unwrap_or_else(|_| std::env::temp_dir())
+                        .join(format!("{stem}.png"));
+                    match image::RgbaImage::from_raw(img.width, img.height, img.pixels.clone()) {
+                        Some(buf) => match buf.save(&dest) {
+                            Ok(()) => {
+                                logs.push((LogLevel::Ok, format!("Saved {}", dest.display())))
+                            }
+                            Err(e) => logs.push((LogLevel::Error, format!("Save PNG failed: {e}"))),
+                        },
+                        None => logs.push((LogLevel::Error, "Invalid RGBA buffer size".into())),
+                    }
+                }
+            }
+        });
+    });
+
+    let avail = ui.available_rect_before_wrap();
+    let resp = ui.allocate_rect(avail, egui::Sense::click_and_drag());
+    ui.painter().rect_filled(avail, 0.0, theme::bg_deep());
+
+    if resp.hovered() {
+        let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
+        if scroll.abs() > 0.01 {
+            let factor = (1.0 + scroll * 0.002).clamp(0.5, 2.0);
+            let cur = if tv.zoom <= 0.0 {
+                let w = tv
+                    .tex
+                    .mips
+                    .get(tv.mip)
+                    .map_or(1.0, |m| m.width.max(1) as f32);
+                let h = tv
+                    .tex
+                    .mips
+                    .get(tv.mip)
+                    .map_or(1.0, |m| m.height.max(1) as f32);
+                ((avail.width() - 32.0) / w)
+                    .min((avail.height() - 32.0) / h)
+                    .clamp(0.05, 16.0)
+            } else {
+                tv.zoom
+            };
+            tv.zoom = (cur * factor).clamp(0.05, 32.0);
+        }
+    }
+    if resp.dragged() {
+        tv.pan += resp.drag_delta();
+    }
+
+    let Some(handle) = &tv.handle else {
+        return;
+    };
+    let size_px = handle.size_vec2();
+    let scale = if tv.zoom <= 0.0 {
+        ((avail.width() - 32.0) / size_px.x.max(1.0))
+            .min((avail.height() - 32.0) / size_px.y.max(1.0))
+            .max(0.05)
+    } else {
+        tv.zoom
+    };
+    let draw_size = size_px * scale;
+    let center = avail.center() + tv.pan;
+    let draw_rect = egui::Rect::from_center_size(center, draw_size);
+
+    let painter = ui.painter_at(avail);
+    if tv.checkerboard {
+        let step = 12.0f32;
+        let light = Color32::from_rgb(0x46, 0x46, 0x46);
+        let dark = Color32::from_rgb(0x2C, 0x2C, 0x2C);
+        painter.rect_filled(draw_rect, 0.0, dark);
+        let cols = (draw_rect.width() / step).ceil() as i32;
+        let rows = (draw_rect.height() / step).ceil() as i32;
+        if cols * rows <= 20_000 {
+            for r in 0..rows {
+                for c in 0..cols {
+                    if (r + c) % 2 == 0 {
+                        let x0 = draw_rect.left() + c as f32 * step;
+                        let y0 = draw_rect.top() + r as f32 * step;
+                        let tile = egui::Rect::from_min_max(
+                            egui::pos2(x0, y0),
+                            egui::pos2(
+                                (x0 + step).min(draw_rect.right()),
+                                (y0 + step).min(draw_rect.bottom()),
+                            ),
+                        );
+                        painter.rect_filled(tile, 0.0, light);
+                    }
+                }
+            }
+        }
+    }
+    painter.image(
+        handle.id(),
+        draw_rect,
+        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+        Color32::WHITE,
+    );
+    painter.rect_stroke(
+        draw_rect,
+        0.0,
+        egui::Stroke::new(1.0, theme::border()),
+        egui::StrokeKind::Outside,
+    );
+}
+
+fn draw_audio_view(
+    ui: &mut egui::Ui,
+    av: &mut AudioViewState,
+    logs: &mut Vec<(LogLevel, String)>,
+) -> bool {
+    let playing = av.is_playing();
+    theme::header_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("🔊 {}", av.audio.name))
+                    .strong()
+                    .color(theme::text_bright()),
+            );
+            theme::badge(ui, &av.audio.format, theme::family_color("Audio"));
+            ui.separator();
+            if playing {
+                if ui.button("⏹ Stop").clicked() {
+                    av.stop();
+                }
+            } else if ui.button("▶ Play").clicked() {
+                if let Err(e) = av.play() {
+                    logs.push((LogLevel::Warn, e));
+                }
+            }
+            if ui.button("💾 Save Audio").clicked() {
+                let clean: String = av
+                    .audio
+                    .name
+                    .chars()
+                    .map(|c| {
+                        if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect();
+                let stem = if clean.is_empty() {
+                    "sound"
+                } else {
+                    clean.as_str()
+                };
+                let ext = if av.audio.extension.is_empty() {
+                    "bin"
+                } else {
+                    av.audio.extension.as_str()
+                };
+                let dest = std::env::current_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir())
+                    .join(format!("{stem}.{ext}"));
+                match std::fs::write(&dest, &av.audio.bytes) {
+                    Ok(()) => logs.push((LogLevel::Ok, format!("Saved {}", dest.display()))),
+                    Err(e) => logs.push((LogLevel::Error, format!("Save audio failed: {e}"))),
+                }
+            }
+        });
+    });
+
+    let avail = ui.available_rect_before_wrap();
+    let painter = ui.painter_at(avail);
+    painter.rect_filled(avail, 0.0, theme::bg_deep());
+
+    let wave_rect = avail.shrink2(egui::vec2(32.0, 64.0));
+    if wave_rect.width() > 40.0 && wave_rect.height() > 40.0 {
+        painter.rect_filled(wave_rect, 4.0, theme::bg_panel());
+        painter.rect_stroke(
+            wave_rect,
+            4.0,
+            egui::Stroke::new(1.0, theme::border()),
+            egui::StrokeKind::Inside,
+        );
+        let mid_y = wave_rect.center().y;
+        painter.line_segment(
+            [
+                egui::pos2(wave_rect.left() + 8.0, mid_y),
+                egui::pos2(wave_rect.right() - 8.0, mid_y),
+            ],
+            egui::Stroke::new(1.0, theme::bg_widget()),
+        );
+        if av.audio.waveform.is_empty() {
+            painter.text(
+                wave_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                format!(
+                    "{} compressed payload ({} bytes)\nPress ▶ Play or Save Audio to export",
+                    av.audio.format,
+                    av.audio.bytes.len()
+                ),
+                egui::FontId::proportional(14.0),
+                theme::text_dim(),
+            );
+        } else {
+            let n = av.audio.waveform.len() as f32;
+            let usable_w = (wave_rect.width() - 24.0).max(1.0);
+            let bar_w = (usable_w / n).max(1.5);
+            let half_h = (wave_rect.height() * 0.42).max(4.0);
+            for (i, &peak) in av.audio.waveform.iter().enumerate() {
+                let x = wave_rect.left() + 12.0 + (i as f32 + 0.5) * (usable_w / n);
+                let h = (peak * half_h).max(2.0);
+                let rect = egui::Rect::from_center_size(
+                    egui::pos2(x, mid_y),
+                    egui::vec2((bar_w * 0.72).max(1.0), h * 2.0),
+                );
+                painter.rect_filled(
+                    rect,
+                    1.0,
+                    if playing {
+                        theme::accent_warm()
+                    } else {
+                        theme::accent()
+                    },
+                );
+            }
+        }
+    }
+    playing
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unrealizer");
+    let tmp = parent.join(format!(".{stem}.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, bytes)?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+fn draw_text_view(
+    ui: &mut egui::Ui,
+    ctx: &egui::Context,
+    txt: &mut ViewText,
+    pending_load: &mut Option<LoadRequest>,
+    logs: &mut Vec<(LogLevel, String)>,
+    open_in_script: &mut Option<PathBuf>,
+) -> bool {
+    let dirty = txt.text != txt.saved;
+    let save_shortcut =
+        txt.path.is_some() && ctx.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
+    let mut do_save = save_shortcut;
+    let mut proceed_pending = false;
+
+    theme::header_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.horizontal(|ui| {
+            let title = if dirty {
+                format!("● {}", txt.name)
+            } else {
+                txt.name.clone()
+            };
+            ui.label(RichText::new(title).strong().color(theme::text_bright()));
+            theme::badge(ui, &txt.language, theme::family_color("Config"));
+            ui.separator();
+            if txt.path.is_some()
+                && ui
+                    .add_enabled(dirty, egui::Button::new("💾 Save (Ctrl+S)"))
+                    .clicked()
+            {
+                do_save = true;
+            }
+            if let Some(p) = &txt.path {
+                if ui.button("📜 Open in Script Editor").clicked() {
+                    *open_in_script = Some(p.clone());
+                }
+            }
+            if let Some(next) = pending_load {
+                ui.separator();
+                ui.label(
+                    RichText::new(format!("Open {}?", file_name(&next.path))).color(theme::warn()),
+                );
+                if ui.button("Save & Open").clicked() {
+                    do_save = true;
+                    proceed_pending = true;
+                }
+                if ui.button("Discard & Open").clicked() {
+                    txt.saved = txt.text.clone();
+                    proceed_pending = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    *pending_load = None;
+                }
+            }
+        });
+    });
+
+    if do_save {
+        if let Some(p) = &txt.path {
+            match write_atomic(p, txt.text.as_bytes()) {
+                Ok(()) => {
+                    txt.saved = txt.text.clone();
+                    logs.push((LogLevel::Ok, format!("Saved {}", p.display())));
+                }
+                Err(e) => {
+                    proceed_pending = false;
+                    logs.push((LogLevel::Error, format!("Save failed: {e}")));
+                }
+            }
+        }
+    }
+
+    let editable = txt.path.is_some();
+    egui::ScrollArea::both()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if editable {
+                ui.add_sized(
+                    ui.available_size(),
+                    egui::TextEdit::multiline(&mut txt.text)
+                        .font(egui::TextStyle::Monospace)
+                        .code_editor()
+                        .desired_width(f32::INFINITY),
+                );
+            } else {
+                let mut ro = txt.text.as_str();
+                ui.add_sized(
+                    ui.available_size(),
+                    egui::TextEdit::multiline(&mut ro)
+                        .font(egui::TextStyle::Monospace)
+                        .code_editor()
+                        .desired_width(f32::INFINITY),
+                );
+            }
+        });
+    proceed_pending
 }
 
 fn file_name(path: &Path) -> String {

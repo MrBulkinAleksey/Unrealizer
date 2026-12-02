@@ -118,7 +118,7 @@ fn kind_of_class(class: &str) -> Option<AssetKind> {
         "Level" | "World" => AssetKind::Maps,
         "StaticMesh" => AssetKind::StaticMeshes,
         "Texture" | "Texture2D" => AssetKind::Textures,
-        "Sound" | "SoundNodeWave" => AssetKind::Sounds,
+        "Sound" | "SoundNodeWave" | "SoundWave" => AssetKind::Sounds,
         _ => return None,
     })
 }
@@ -172,9 +172,16 @@ fn scan_archive(path: &Path, report: &mut FileReport) {
         }
     };
     let packages = g.packages();
+    let prev_ver = unrealizer_core::package::ue_version::default_version();
+    if prev_ver.is_none() && g.detect_ut4() {
+        unrealizer_core::package::ue_version::set_default(Some(
+            unrealizer_core::package::ue_version::UT4,
+        ));
+    }
     let mut groups: std::collections::BTreeMap<&str, Vec<String>> = Default::default();
     for pkg in &packages {
         let name = &pkg[..pkg.rfind('.').unwrap_or(pkg.len())];
+        let lower = name.to_ascii_lowercase();
         let stem = name.rsplit('/').next().unwrap_or(name);
         let kind = if pkg.to_ascii_lowercase().ends_with(".umap") {
             "Maps"
@@ -184,6 +191,13 @@ fn scan_archive(path: &Path, report: &mut FileReport) {
             "Static meshes"
         } else if stem.starts_with("T_") {
             "Textures"
+        } else if stem.starts_with("A_")
+            || stem.starts_with("SW_")
+            || stem.starts_with("SC_")
+            || lower.contains("/audio/")
+            || lower.contains("/sounds/")
+        {
+            "Sounds"
         } else {
             "Other packages"
         };
@@ -195,13 +209,15 @@ fn scan_archive(path: &Path, report: &mut FileReport) {
         let how = match kind {
             "Maps" => format!("unrealizer convert --game {p} {first} --to gltf -o {stem}"),
             "Textures" => format!("unrealizer export-texture --game {p} {first} -o {stem}.png"),
+            "Sounds" => format!("unrealizer export-sound --game {p} {first} -o {stem}.wav"),
             "Other packages" => format!(
-                "unrealizer export-mesh --game {p} {first} -o {stem}.gltf   (or export-texture for a texture)"
+                "unrealizer export-mesh --game {p} {first} -o {stem}.gltf   (or export-texture / export-sound)"
             ),
             _ => format!("unrealizer export-mesh --game {p} {first} -o {stem}.gltf"),
         };
         report.groups.push(Group { kind, names, how });
     }
+    unrealizer_core::package::ue_version::set_default(prev_ver);
     if !has_key && g.skipped.iter().any(|(_, msg)| msg.contains("--aes-key")) {
         report.advice.push(format!(
             "Some UE4/UE5 archives are encrypted and were skipped. Pass the game's AES key:\n    unrealizer scan {p} --aes-key <KEY>\n  (Unrealizer never guesses or downloads keys.)"

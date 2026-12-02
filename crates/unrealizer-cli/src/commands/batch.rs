@@ -92,7 +92,10 @@ struct WorkerProblem {
 
 pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<()> {
     let started = Instant::now();
-    if super::ue45::using_game() || has_archives(source) {
+    if super::ue45::using_game()
+        || unrealizer_core::archive::vfs::is_archive(source)
+        || (has_archives(source) && scan(source).map(|v| v.is_empty()).unwrap_or(false))
+    {
         return run_archives(source, output, opts, started);
     }
     let files = scan(source)?;
@@ -231,7 +234,7 @@ fn run_archives(
     opts: &BatchOptions,
     started: Instant,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::assets::common::export_class_name;
+    let prev_ver = unrealizer_core::package::ue_version::default_version();
     let opened;
     let g = match super::ue45::game()? {
         Some(g) => g,
@@ -241,9 +244,27 @@ fn run_archives(
                 super::ue45::key()?,
             )
             .with_context(|| format!("failed to open the archives under {}", source.display()))?;
+            if prev_ver.is_none() && opened.detect_ut4() {
+                unrealizer_core::package::ue_version::set_default(Some(
+                    unrealizer_core::package::ue_version::UT4,
+                ));
+            }
             &opened
         }
     };
+    let res = run_archives_inner(source, g, output, opts, started);
+    unrealizer_core::package::ue_version::set_default(prev_ver);
+    res
+}
+
+fn run_archives_inner(
+    source: &Path,
+    g: &unrealizer_core::archive::GameFiles,
+    output: &Path,
+    opts: &BatchOptions,
+    started: Instant,
+) -> anyhow::Result<()> {
+    use unrealizer_core::assets::common::export_class_name;
     std::fs::create_dir_all(output)
         .with_context(|| format!("failed to create {}", output.display()))?;
     let output = output
@@ -301,9 +322,10 @@ fn run_archives(
             .iter()
             .any(|c| c == "StaticMesh" || c == "SkeletalMesh");
         let texture = classes.iter().any(|c| c == "Texture2D");
+        let sound = classes.iter().any(|c| c == "SoundWave");
         if opts.check_only {
             rep.status = "readable";
-        } else if mesh || texture {
+        } else if mesh || texture || sound {
             let Some(safe_path) = unrealizer_core::archive::sanitize_archive_path(path) else {
                 rep.status = "failed";
                 rep.notes.push(format!("unsafe archive path `{path}`"));
@@ -316,14 +338,30 @@ fn run_archives(
                 std::fs::create_dir_all(out.parent().unwrap_or(&output))?;
                 if mesh {
                     let m = super::ue45::read_mesh(&loaded)?;
-                    let gltf = out.with_extension("gltf");
+                    let mut os = out.as_os_str().to_os_string();
+                    os.push(".gltf");
+                    let gltf = PathBuf::from(os);
                     super::export_mesh::write_gltf(&m, &gltf)?;
                     Ok(gltf)
-                } else {
+                } else if texture {
                     let t = super::ue45::read_texture(&loaded, None)?;
-                    let png = out.with_extension("png");
+                    let mut os = out.as_os_str().to_os_string();
+                    os.push(".png");
+                    let png = PathBuf::from(os);
                     std::fs::write(&png, unrealizer_core::export::png::encode_texture_png(&t)?)?;
                     Ok(png)
+                } else {
+                    let s = unrealizer_core::assets::sound::read_first_sound_with_bulk(
+                        &loaded.package,
+                        &loaded.data,
+                        loaded.bulk.as_deref(),
+                    )?;
+                    let mut os = out.as_os_str().to_os_string();
+                    os.push(".");
+                    os.push(s.format.extension());
+                    let dest = PathBuf::from(os);
+                    std::fs::write(&dest, &s.data)?;
+                    Ok(dest)
                 }
             }));
             match result {
@@ -570,6 +608,12 @@ fn run_worker(
     cmd.arg("batch-package").arg(file).arg("-o").arg(dest);
     for dir in search {
         cmd.arg("--search").arg(dir);
+    }
+    if let Some(ue) = unrealizer_core::package::ue_version::default_version() {
+        cmd.env("UNREALIZER_UE_VERSION", ue.to_string());
+    }
+    if let Some(usmap) = unrealizer_core::assets::ue45::usmap::default_path() {
+        cmd.env("UNREALIZER_USMAP", usmap);
     }
     cmd.env("RUST_BACKTRACE", "0")
         .env("RUST_LIB_BACKTRACE", "0")
@@ -840,10 +884,18 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
     };
     let src = decompressed.as_deref().unwrap_or(source);
 
+    let is_ue45 = matches!(
+        pkg.header.generation,
+        EngineGeneration::Ue4 | EngineGeneration::Ue5
+    );
     if !contents.maps.is_empty() {
         // A map pulls in its own textures and meshes.
         item(&mut result, "the map", || {
-            super::convert_map::run(src, &output.join("map"), None, search, false)
+            if is_ue45 {
+                super::ue45::convert_map(src, &output.join("map"))
+            } else {
+                super::convert_map::run(src, &output.join("map"), None, search, false)
+            }
         });
     } else {
         convert_items(&pkg, &raw, src, output, &mut result);
@@ -861,10 +913,22 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
 
 fn convert_items(pkg: &Package, raw: &[u8], src: &Path, output: &Path, result: &mut WorkerResult) {
     let generation = pkg.header.generation;
+    let is_ue45 = matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5);
     let mesh_capable = matches!(
         generation,
-        EngineGeneration::Ue1 | EngineGeneration::Ue2 | EngineGeneration::Ue3
+        EngineGeneration::Ue1
+            | EngineGeneration::Ue2
+            | EngineGeneration::Ue3
+            | EngineGeneration::Ue4
+            | EngineGeneration::Ue5
     );
+    let bulk = if is_ue45 {
+        std::fs::read(src.with_extension("ubulk"))
+            .or_else(|_| std::fs::read(src.with_extension("uptnl")))
+            .ok()
+    } else {
+        None
+    };
     let mut procedural = 0usize;
     // Exports are addressed by index: a package may hold a Palette and a
     // Texture with the same name.
@@ -881,13 +945,29 @@ fn convert_items(pkg: &Package, raw: &[u8], src: &Path, output: &Path, result: &
             ExportKind::SkeletalMesh | ExportKind::VertexMesh => {
                 let dest = output.join("meshes").join(&file);
                 item(result, &format!("mesh {name}"), || {
-                    super::convert::run(src, Some(name), "gltf", &dest, None, &[], &[], false)
+                    super::convert::run(src, Some(name), "gltf", &dest, None, &[], &[], &[], false)
                 });
             }
-            ExportKind::StaticMesh if generation != EngineGeneration::Ue2 => {
+            ExportKind::StaticMesh
+                if !matches!(
+                    generation,
+                    EngineGeneration::Ue2 | EngineGeneration::Ue4 | EngineGeneration::Ue5
+                ) =>
+            {
                 result.notes.push(format!(
                     "Static mesh {name} skipped: {generation} static meshes aren't supported yet."
                 ));
+            }
+            ExportKind::StaticMesh if is_ue45 => {
+                item(result, &format!("static mesh {name}"), || {
+                    super::ue45::export_textured_gltf(
+                        src,
+                        Some(name),
+                        &[],
+                        &output.join("static-meshes").join(&file),
+                        false,
+                    )
+                })
             }
             ExportKind::StaticMesh => item(result, &format!("static mesh {name}"), || {
                 let mesh = unrealizer_core::assets::ue2::read_static_mesh_export(pkg, export, raw)?;
@@ -900,7 +980,16 @@ fn convert_items(pkg: &Package, raw: &[u8], src: &Path, output: &Path, result: &
                 Ok(())
             }),
             ExportKind::Texture => item(result, &format!("texture {name}"), || {
-                let texture = unrealizer_core::assets::read_texture(raw, pkg, index)?;
+                let texture = if is_ue45 {
+                    unrealizer_core::assets::ue45::texture::read_texture(
+                        pkg,
+                        export,
+                        raw,
+                        bulk.as_deref(),
+                    )?
+                } else {
+                    unrealizer_core::assets::read_texture(raw, pkg, index)?
+                };
                 let png = unrealizer_core::export::encode_texture_png(&texture)?;
                 let dir = output.join("textures");
                 std::fs::create_dir_all(&dir)?;
@@ -908,7 +997,7 @@ fn convert_items(pkg: &Package, raw: &[u8], src: &Path, output: &Path, result: &
                 Ok(())
             }),
             ExportKind::Sound => item(result, &format!("sound {name}"), || {
-                let sound = read_sound_export(pkg, index, raw, None)?;
+                let sound = read_sound_export(pkg, index, raw, bulk.as_deref())?;
                 let dir = output.join("sounds");
                 std::fs::create_dir_all(&dir)?;
                 let ext = sound.format.extension();

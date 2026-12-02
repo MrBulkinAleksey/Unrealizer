@@ -13,15 +13,38 @@ use std::sync::RwLock;
 pub struct UeVersion {
     pub major: u8,
     pub minor: u8,
+    pub ut4: bool,
 }
 
 pub const fn ue(major: u8, minor: u8) -> UeVersion {
-    UeVersion { major, minor }
+    UeVersion {
+        major,
+        minor,
+        ut4: false,
+    }
+}
+
+/// Unreal Tournament 4 (`++UT+Release-Next`, CL 3525360): hybrid UE4.16
+/// export table (`file_version_ue4 = 513`) with pre-split skeletal mesh v5.
+pub const UT4: UeVersion = UeVersion {
+    major: 4,
+    minor: 16,
+    ut4: true,
+};
+
+impl UeVersion {
+    pub const fn is_ut4(self) -> bool {
+        self.ut4
+    }
 }
 
 impl std::fmt::Display for UeVersion {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}.{}", self.major, self.minor)
+        if self.ut4 {
+            write!(f, "ut4")
+        } else {
+            write!(f, "{}.{}", self.major, self.minor)
+        }
     }
 }
 
@@ -29,6 +52,9 @@ impl std::str::FromStr for UeVersion {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, String> {
         let t = s.trim().to_ascii_lowercase();
+        if matches!(t.as_str(), "ut4" | "ue4_ut4") {
+            return Ok(UT4);
+        }
         let t = t.trim_start_matches("ue").trim_start_matches('_');
         let mut it = t.split(['.', '_']);
         let major: u8 = it
@@ -45,7 +71,7 @@ impl std::str::FromStr for UeVersion {
 }
 
 fn bad(s: &str) -> String {
-    format!("`{s}` is not an engine version; use e.g. 4.15, 4.27, 5.1 or 5.4")
+    format!("`{s}` is not an engine version; use e.g. 4.15, 4.27, 5.1, 5.4 or ut4")
 }
 
 impl UeVersion {

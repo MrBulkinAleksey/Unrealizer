@@ -16,8 +16,32 @@ STATIC_CLASSES = {"staticmesh"}  # export-mesh
 MAP_CLASSES = {"level"}  # convert --to gltf (whole map)
 
 PACKAGE_EXTENSIONS = (
-    ".ukx", ".u", ".usx", ".unr", ".ut2", ".un2", ".upk", ".udk", ".ut3", ".3d",
+    ".ukx", ".u", ".usx", ".unr", ".ut2", ".un2", ".upk", ".udk", ".ut3",
+    ".uasset", ".umap", ".3d",
 )
+
+
+def is_ue45_package(package):
+    """True when `package` points to a UE4/UE5 asset or archive path."""
+    lower = package.lower()
+    return (
+        lower.endswith((".uasset", ".umap"))
+        or package.startswith("/Game/")
+        or package.startswith("/Engine/")
+    )
+
+
+def _global_args(package="", game="", ue_version="", usmap=""):
+    if package and not is_ue45_package(package):
+        return []
+    args = []
+    if game and game.strip():
+        args += ["--game", game.strip()]
+    if ue_version and ue_version.strip():
+        args += ["--ue", ue_version.strip()]
+    if usmap and usmap.strip():
+        args += ["--usmap", usmap.strip()]
+    return args
 
 
 class UnrealizerError(RuntimeError):
@@ -45,10 +69,12 @@ def find_binary(configured=""):
     )
 
 
-def _run(binary, args):
+def _run(binary, args, aes_key=""):
     env = dict(os.environ, RUST_BACKTRACE="0", RUST_LIB_BACKTRACE="0")
+    if aes_key and aes_key.strip():
+        env["UNREALIZER_AES_KEY"] = aes_key.strip()
     proc = subprocess.run(
-        [binary, *args], capture_output=True, text=True, env=env,
+        [binary, *args], capture_output=True, text=True, env=env, timeout=120,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     if proc.returncode != 0:
@@ -59,9 +85,11 @@ def _run(binary, args):
     return proc.stdout
 
 
-def list_exports(binary, package):
+def list_exports(binary, package, *, game="", ue_version="", usmap="", aes_key=""):
     """[(index, class, object)] for every export in `package`."""
-    data = json.loads(_run(binary, ["--json", "list", package]))
+    gargs = _global_args(package, game=game, ue_version=ue_version, usmap=usmap)
+    key = aes_key if is_ue45_package(package) else ""
+    data = json.loads(_run(binary, [*gargs, "--json", "list", package], aes_key=key))
     return [(e["index"], e["class"], e["object"]) for e in data["exports"]]
 
 
@@ -87,31 +115,49 @@ def output_dir_for(cache_root, package, asset=None):
     return os.path.join(cache_root, f"{stem}-{asset}" if asset else stem)
 
 
-def convert(binary, package, out_dir, kind=None, asset=None, skins=(), search=()):
+def convert(
+    binary,
+    package,
+    out_dir,
+    kind=None,
+    asset=None,
+    skins=(),
+    search=(),
+    anims=(),
+    game="",
+    ue_version="",
+    usmap="",
+    aes_key="",
+):
     """Run the matching CLI route and return the path of the written .gltf.
 
     `kind` comes from `importable_assets`; None lets the CLI auto-detect.
     """
     os.makedirs(out_dir, exist_ok=True)
+    is_ue45 = is_ue45_package(package)
+    gargs = _global_args(package, game=game, ue_version=ue_version, usmap=usmap)
+    key = aes_key if is_ue45 else ""
     if package.lower().endswith(".3d"):
         if package.lower().endswith("_a.3d"):  # the CLI wants the data half; it finds _a.3d itself
             package = package[: -len("_a.3d")] + "_d.3d"
         out = os.path.join(out_dir, os.path.basename(package)[: -len(".3d")] + ".gltf")
-        _run(binary, ["export-mesh3d", package, "-o", out])
+        _run(binary, [*gargs, "export-mesh3d", package, "-o", out], aes_key=key)
         return out
-    if kind == "static":
+    if kind == "static" and not is_ue45:
         out = os.path.join(out_dir, os.path.splitext(os.path.basename(package))[0] + ".gltf")
-        _run(binary, ["export-mesh", package, "-o", out])
+        _run(binary, [*gargs, "export-mesh", package, "-o", out], aes_key=key)
         return out
 
-    args = ["--json", "convert", package, "--to", "gltf", "-o", out_dir]
+    args = [*gargs, "--json", "convert", package, "--to", "gltf", "-o", out_dir]
     if asset:
         args += ["--asset", asset]
     for skin in skins:
         args += ["--skins", skin]
     for folder in search:
         args += ["--search", folder]
-    stdout = _run(binary, args)
+    for anim in anims:
+        args += ["--anim", anim]
+    stdout = _run(binary, args, aes_key=key)
     try:
         out = json.loads(stdout).get("output")
     except ValueError:

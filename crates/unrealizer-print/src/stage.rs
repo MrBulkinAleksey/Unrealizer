@@ -5,10 +5,10 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context};
-use unrealizer_core::assets::{ue1, ue2};
+use anyhow::Context;
+use unrealizer_core::assets::{ue1, ue2, ue45};
 use unrealizer_core::convert::character::{
-    load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure,
+    load_ue1_vertex_closure, load_ue2_closure, load_ue3_closure, load_ue45_closure,
 };
 use unrealizer_core::export::encode_texture_png;
 use unrealizer_core::export::gltf::{closure_texture_files, export_closure, export_mesh};
@@ -40,6 +40,7 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
         "gltf" | "glb" => return Ok(path.clone()),
         "json" => return stage_recipe(path, work_dir),
         "3d" => return stage_vertex_mesh(path, work_dir),
+        "gem" => return stage_golem(path, source.asset.as_deref(), &source.skins, work_dir),
         _ => {}
     }
     let (pkg, data) =
@@ -96,35 +97,112 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
             &data,
             asset,
         ),
-        other => bail!(
-            "{other} packages cannot be printed directly yet; convert the asset to glTF first"
+        EngineGeneration::Ue4 | EngineGeneration::Ue5 => load_ue45_closure(
+            CharacterSource::Ue45Package {
+                path: path.display().to_string(),
+                package_name: package_name.clone(),
+                object_name: asset.map(String::from),
+            },
+            path,
+            asset,
         ),
     };
     match closure {
         Ok(c) => write_closure(&c, asset.unwrap_or(&c.character.name).to_string(), work_dir),
         Err(char_err) if pkg.header.generation == EngineGeneration::Ue2 => {
             // Static meshes (.usx) have no character closure.
-            let mesh = ue2::read_static_mesh(&pkg, &data).map_err(|_| {
+            let sm_export = unrealizer_core::assets::common::find_static_mesh_export(&pkg, asset)
+                .ok_or_else(|| {
                 anyhow::anyhow!(
                     "no printable skeletal or static mesh in {}: {char_err}",
                     path.display()
                 )
             })?;
-            std::fs::create_dir_all(work_dir)?;
-            let name = asset.unwrap_or(&mesh.name).to_string();
-            let bin = format!("{name}.bin");
-            let doc = export_mesh(&mesh, &bin).context("failed to build glTF")?;
-            let gltf = work_dir.join(format!("{name}.gltf"));
-            std::fs::write(&gltf, &doc.json)?;
-            std::fs::write(work_dir.join(&bin), &doc.bin)?;
-            Ok(gltf)
+            let mesh = ue2::read_static_mesh_export(&pkg, sm_export, &data).map_err(|e| {
+                anyhow::anyhow!(
+                    "no printable skeletal or static mesh in {}: {char_err}; {e}",
+                    path.display()
+                )
+            })?;
+            write_static_mesh(&mesh, asset, work_dir)
+        }
+        Err(char_err) if pkg.header.generation == EngineGeneration::Ue3 => {
+            use unrealizer_core::assets::{common::find_static_mesh_export, ue3};
+
+            let sm_export = find_static_mesh_export(&pkg, asset).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no printable skeletal or static mesh in {}: {char_err}",
+                    path.display()
+                )
+            })?;
+            let parsed =
+                ue3::static_mesh::parse_static_mesh(&pkg, sm_export, &data).map_err(|e| {
+                    anyhow::anyhow!(
+                        "no printable skeletal or static mesh in {}: {char_err}; {e}",
+                        path.display()
+                    )
+                })?;
+            write_static_mesh(
+                &parsed.mesh,
+                asset.or(Some(&sm_export.object_name)),
+                work_dir,
+            )
+        }
+        Err(char_err)
+            if matches!(
+                pkg.header.generation,
+                EngineGeneration::Ue4 | EngineGeneration::Ue5
+            ) =>
+        {
+            let lp = unrealizer_core::archive::LoadedPackage::open(path).map_err(|_| {
+                anyhow::anyhow!(
+                    "no printable skeletal or static mesh in {}: {char_err}",
+                    path.display()
+                )
+            })?;
+            let export =
+                unrealizer_core::assets::common::find_static_mesh_export(&lp.package, asset)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "no printable skeletal or static mesh in {}: {char_err}",
+                            path.display()
+                        )
+                    })?;
+            let mesh = ue45::static_mesh::read_static_mesh(
+                &lp.package,
+                export,
+                &lp.data,
+                lp.bulk.as_deref(),
+            )
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "no printable skeletal or static mesh in {}: {char_err}; {e}",
+                    path.display()
+                )
+            })?;
+            write_static_mesh(&mesh, asset, work_dir)
         }
         Err(e) => Err(e).with_context(|| format!("no printable mesh in {}", path.display())),
     }
 }
 
-fn write_closure(closure: &CharacterClosure, name: String, dir: &Path) -> anyhow::Result<PathBuf> {
-    let name: String = name
+fn write_static_mesh(
+    mesh: &unrealizer_core::ir::IrSkeletalMesh,
+    asset: Option<&str>,
+    work_dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    std::fs::create_dir_all(work_dir)?;
+    let name = safe_stem(asset.unwrap_or(&mesh.name));
+    let bin = format!("{name}.bin");
+    let doc = export_mesh(mesh, &bin).context("failed to build glTF")?;
+    let gltf = work_dir.join(format!("{name}.gltf"));
+    std::fs::write(&gltf, &doc.json)?;
+    std::fs::write(work_dir.join(&bin), &doc.bin)?;
+    Ok(gltf)
+}
+
+fn safe_stem(name: &str) -> String {
+    let cleaned: String = name
         .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
@@ -134,6 +212,15 @@ fn write_closure(closure: &CharacterClosure, name: String, dir: &Path) -> anyhow
             }
         })
         .collect();
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '_') {
+        "asset".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn write_closure(closure: &CharacterClosure, name: String, dir: &Path) -> anyhow::Result<PathBuf> {
+    let name = safe_stem(&name);
     std::fs::create_dir_all(dir.join("textures"))?;
     let bin = format!("{name}.bin");
     let doc = export_closure(closure, &bin, "textures").context("failed to build glTF")?;
@@ -145,6 +232,46 @@ fn write_closure(closure: &CharacterClosure, name: String, dir: &Path) -> anyhow
         std::fs::write(dir.join("textures").join(file), png)?;
     }
     Ok(gltf)
+}
+
+fn stage_golem(
+    path: &Path,
+    asset: Option<&str>,
+    skins: &[PathBuf],
+    dir: &Path,
+) -> anyhow::Result<PathBuf> {
+    use unrealizer_core::convert::character::load_golem_closure;
+    use unrealizer_core::convert::map::default_search_dirs;
+
+    let bytes =
+        std::fs::read(path).with_context(|| format!("failed to read {}", path.display()))?;
+    let mut search_dirs = default_search_dirs(path, &[]);
+    if let Some(parent) = path.parent() {
+        for anc in parent.ancestors().take(4) {
+            for sub in ["textures", "Textures", "StaticMeshes", "staticmeshes"] {
+                let cand = anc.join(sub);
+                if cand.is_dir() && !search_dirs.contains(&cand) {
+                    search_dirs.push(cand);
+                }
+            }
+        }
+    }
+    let skins_loaded: Vec<(Package, Vec<u8>)> = skins
+        .iter()
+        .filter_map(|p| {
+            let bytes = Package::read_bytes(p).ok()?;
+            let pkg = Package::parse(&bytes).ok()?;
+            Some((pkg, bytes))
+        })
+        .collect();
+    let skin_refs: Vec<(&Package, &[u8])> = skins_loaded
+        .iter()
+        .map(|(p, d)| (p, d.as_slice()))
+        .collect();
+    let closure = load_golem_closure(path, &bytes, asset, &[], &skin_refs, &search_dirs)
+        .with_context(|| format!("failed to load Golem model {}", path.display()))?;
+    let name = asset.unwrap_or(&closure.character.name).to_string();
+    write_closure(&closure, name, dir)
 }
 
 fn stage_vertex_mesh(path: &Path, dir: &Path) -> anyhow::Result<PathBuf> {

@@ -53,6 +53,7 @@ enum Command {
     /// What converts for each Unreal game, plus known per-game quirks
     Support {
         /// Game id (unreal, ut99, ut99ps2, ut2003, unreal2, ut2004, uc1, uc2, ut3, udk, ut4, ue5); omit for the table
+        #[arg(id = "support_game", value_name = "GAME")]
         game: Option<String>,
         /// Print the page as Markdown (this is docs/games.md)
         #[arg(long)]
@@ -105,6 +106,9 @@ enum Command {
         /// Directory to search for packages a map imports (Textures/, System/, StaticMeshes/...); repeatable. `--to gltf` maps only
         #[arg(long)]
         search: Vec<PathBuf>,
+        /// UE4/UE5 `AnimSequence` package(s) to bake into `--to gltf` character animations; repeatable
+        #[arg(long)]
+        anim: Vec<PathBuf>,
     },
     /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0
     Export {
@@ -218,9 +222,6 @@ enum Command {
         /// Start from the starter arena with this map name instead (e.g. DM-MyMap)
         #[arg(long, conflicts_with = "project")]
         starter: Option<String>,
-        /// Target game: ut99 or ut2004 (overrides the project's)
-        #[arg(long)]
-        game: Option<String>,
         /// Output folder for <Map>.t3d, <Map>.map.json and the glTF scene
         #[arg(short, long)]
         output: PathBuf,
@@ -352,6 +353,7 @@ fn main() -> anyhow::Result<()> {
             report,
             skins,
             search,
+            anim,
         } => {
             let output = output.unwrap_or_else(|| {
                 let name = asset.clone().unwrap_or_else(|| {
@@ -371,6 +373,7 @@ fn main() -> anyhow::Result<()> {
                 report.as_deref(),
                 &skins,
                 &search,
+                &anim,
                 cli.json,
             )
         }
@@ -453,12 +456,11 @@ fn main() -> anyhow::Result<()> {
         Command::BuildMap {
             project,
             starter,
-            game,
             output,
         } => commands::build_map::run(
             project.as_deref(),
             starter.as_deref(),
-            game.as_deref(),
+            cli.game.as_deref().and_then(|p| p.to_str()),
             &output,
             cli.json,
         ),
@@ -497,4 +499,26 @@ Also useful:
   unrealizer --help              every command",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        <Cli as clap::CommandFactory>::command().debug_assert();
+        assert!(Cli::try_parse_from(["unrealizer", "support", "ut4"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "unrealizer",
+            "build-map",
+            "--starter",
+            "DM-Test",
+            "--game",
+            "ut2004",
+            "-o",
+            "out",
+        ])
+        .is_ok());
+    }
 }

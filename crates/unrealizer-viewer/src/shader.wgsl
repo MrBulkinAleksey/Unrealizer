@@ -3,15 +3,16 @@
 struct Frame {
     view_proj: mat4x4<f32>,
     // xyz = direction towards the key light (render space), w = mode
-    // mode: 0 lit, 1 unlit, 2 normals
+    // mode: 0 lit, 1 unlit, 2 normals, 3 clay
     light_dir: vec4<f32>,
     eye: vec4<f32>,
     // rgb = key colour x intensity, w = specular strength
     key: vec4<f32>,
     // rgb = sky ambient, w = toon bands (0 = smooth)
     sky: vec4<f32>,
+    // rgb = ground ambient, w = soft camera-axis fill light strength
     ground: vec4<f32>,
-    // rgb = rim colour x intensity
+    // rgb = rim colour x intensity, w = viewport exposure multiplier
     rim: vec4<f32>,
 };
 
@@ -75,10 +76,13 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         n = -n;
     }
     let mode = frame.light_dir.w;
-    if (mode > 1.5) {
+    let exposure = max(frame.rim.w, 0.01);
+    if (mode > 2.5) {
+        // Clay mode: uniform neutral sculptor surface so geometry & details stand out clearly.
+        albedo = vec4<f32>(0.68, 0.69, 0.71, albedo.a);
+    } else if (mode > 1.5) {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
-    }
-    if (mode > 0.5) {
+    } else if (mode > 0.5) {
         return vec4<f32>(albedo.rgb, 1.0);
     }
     let l = normalize(frame.light_dir.xyz);
@@ -92,9 +96,11 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         spec = step(0.5, spec / max(frame.key.w, 1e-4) * 4.0) * frame.key.w;
         rim = step(0.55, rim);
     }
+    // Soft camera-axis fill light keeps crevices and dark undersides readable when orbiting.
+    let headlight = max(dot(n, to_eye), 0.0) * frame.ground.w;
     // Sky/ground hemisphere ambient, like the editor's default lighting.
     let hemi = mix(frame.ground.rgb, frame.sky.rgb, n.z * 0.5 + 0.5);
-    let color = albedo.rgb * (hemi + frame.key.rgb * diffuse) + vec3<f32>(spec) + frame.rim.rgb * rim;
+    let color = (albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + vec3<f32>(spec) + frame.rim.rgb * rim) * exposure;
     return vec4<f32>(color, 1.0);
 }
 

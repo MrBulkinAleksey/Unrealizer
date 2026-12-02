@@ -17,7 +17,7 @@ use crate::assets::common::{
     skip_property_list, PkgReader,
 };
 use crate::codecs::texture::{
-    decode_texture_data, pvr, resolve_format, TEXF_DXT1, TEXF_P8, TEXF_RGB8, TEXF_RGBA8,
+    decode_texture_data, pvr, resolve_format_for_package, TEXF_DXT1, TEXF_P8, TEXF_RGB8, TEXF_RGBA8,
 };
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
@@ -222,7 +222,7 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
                 })?
             }
         };
-        let format = resolve_format(pkg.header.generation, raw_format)?;
+        let format = resolve_format_for_package(&pkg.header, raw_format)?;
 
         let palette = match props.palette {
             Some(ObjectRef::Export(index)) => Some(read_palette_export(pkg, data, index)?),

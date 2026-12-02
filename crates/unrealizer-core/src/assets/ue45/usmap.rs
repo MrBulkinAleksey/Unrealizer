@@ -335,6 +335,20 @@ pub fn set_default_path(p: PathBuf) {
     *DEFAULT_PATH.lock().unwrap_or_else(|e| e.into_inner()) = Some(p);
 }
 
+/// Clears the `.usmap` path override (e.g. from GUI settings).
+pub fn clear_default_path() {
+    *DEFAULT_PATH.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// Returns the `.usmap` path configured via `--usmap` / GUI (if any).
+pub fn default_path() -> Option<PathBuf> {
+    DEFAULT_PATH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+        .or_else(|| std::env::var_os("UNREALIZER_USMAP").map(PathBuf::from))
+}
+
 /// The `.usmap` from `--usmap` / `UNREALIZER_USMAP`, loaded once.
 pub fn default_mappings() -> Option<Result<Arc<Usmap>>> {
     let path = DEFAULT_PATH

@@ -961,9 +961,9 @@ fn export_texture_all_writes_every_texture() {
 }
 
 #[test]
-fn export_texture_all_rejects_unsupported_generation() {
-    // UE4/UE5 texture export is not implemented; batch mode must fail cleanly
-    // rather than writing an empty directory. (Distinct filename from
+fn export_texture_all_rejects_package_without_texture2d() {
+    // A UE4/UE5 package with no Texture2D exports must fail cleanly without
+    // creating an empty output directory. (Distinct filename from
     // `info_and_list_ue4`'s `ue4.uasset` — tests share one temp dir and run
     // in parallel.)
     let path = temp_file("ue4-tex.uasset");
@@ -982,8 +982,11 @@ fn export_texture_all_rejects_unsupported_generation() {
 
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("not implemented"));
-    assert!(!dir.exists() || std::fs::read_dir(&dir).unwrap().count() == 0);
+    assert!(
+        stderr.contains("no Texture2D exports found"),
+        "stderr: {stderr}"
+    );
+    assert!(!dir.exists());
 }
 
 // ---------------------------------------------------------------------------

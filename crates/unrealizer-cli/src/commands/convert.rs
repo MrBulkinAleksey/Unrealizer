@@ -81,17 +81,49 @@ pub fn run(
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
     search: &[std::path::PathBuf],
+    anims: &[std::path::PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
     let target_desc = describe_target(target).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     if target == "gltf" {
+        let warn_ignored_anims = || {
+            if !anims.is_empty() {
+                eprintln!(
+                    "warning: --anim is only supported when converting UE4/UE5 skeletal meshes to glTF"
+                );
+            }
+        };
         let umap = source
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("umap"));
         if umap {
+            warn_ignored_anims();
             return super::ue45::convert_map(source, _output);
         }
+        if super::ue45::using_game() {
+            let loaded = super::ue45::load(source)?;
+            let is_world = loaded.path.to_ascii_lowercase().ends_with(".umap")
+                || loaded.package.exports.iter().any(|e| {
+                    matches!(
+                        unrealizer_core::assets::common::export_class_name(&loaded.package, e)
+                            .as_str(),
+                        "World" | "Level"
+                    )
+                });
+            if is_world && asset.is_none() {
+                warn_ignored_anims();
+                return super::ue45::convert_map(source, _output);
+            }
+            return super::ue45::export_textured_gltf(source, asset, anims, _output, json);
+        }
+        if source
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
+        {
+            return super::ue45::export_textured_gltf(source, asset, anims, _output, json);
+        }
+        warn_ignored_anims();
         if unrealizer_core::games::catalog::sniff_file(source).ok()
             == Some(unrealizer_core::games::catalog::FileKind::Golem)
         {
@@ -116,7 +148,13 @@ pub fn run(
         return run_gltf_closure(source, asset, _output, report_path, skins, json);
     }
     if target == "ut2004" {
+        if !anims.is_empty() {
+            eprintln!("warning: --anim is ignored for --to ut2004");
+        }
         return run_ut2004_static_mesh(source, asset, _output, json);
+    }
+    if !anims.is_empty() {
+        eprintln!("warning: --anim is ignored for --to {target}");
     }
 
     let warnings: Vec<String> = Vec::new();
@@ -388,12 +426,15 @@ fn run_gltf_closure(
     let (pkg, data) =
         Package::open(source).with_context(|| format!("failed to parse {}", source.display()))?;
     let generation = pkg.header.generation;
+    if matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5) {
+        return super::ue45::export_textured_gltf(source, asset, &[], output_dir, json);
+    }
     if !matches!(
         generation,
         EngineGeneration::Ue1 | EngineGeneration::Ue2 | EngineGeneration::Ue3
     ) {
         bail!(
-            "gltf conversion is implemented for UE1/UE2/UE3 meshes; {} is {}",
+            "gltf conversion is implemented for UE1-UE5 meshes; {} is {}",
             source.display(),
             generation
         );

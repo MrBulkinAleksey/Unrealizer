@@ -255,7 +255,7 @@ impl CharacterBuilder {
         ui.label(
             RichText::new("Mix body parts from any loaded characters. The base supplies the skeleton and animations.")
                 .size(11.0)
-                .color(theme::TEXT_DIM),
+                .color(theme::text_dim()),
         );
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -295,9 +295,9 @@ impl CharacterBuilder {
                     ui.horizontal(|ui| {
                         ui.radio_value(&mut self.base, i, "")
                             .on_hover_text("Use as base (skeleton + animations)");
-                        ui.label(RichText::new(&s.label).color(theme::TEXT_BRIGHT));
+                        ui.label(RichText::new(&s.label).color(theme::text_bright()));
                         if !s.summary.missing_core.is_empty() {
-                            theme::badge(ui, "rig?", theme::WARN)
+                            theme::badge(ui, "rig?", theme::warn())
                                 .on_hover_text(format!("Missing {:?}", s.summary.missing_core));
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -314,7 +314,7 @@ impl CharacterBuilder {
                     ui.label(
                         RichText::new("The selected radio button is the base character")
                             .size(10.5)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                     );
                 }
             });
@@ -366,8 +366,8 @@ impl CharacterBuilder {
 
             ui.add_space(4.0);
             let build =
-                egui::Button::new(RichText::new("🔨 Build character").color(theme::TEXT_BRIGHT))
-                    .fill(theme::ACCENT);
+                egui::Button::new(RichText::new("🔨 Build character").color(theme::text_bright()))
+                    .fill(theme::accent());
             if ui.add(build).clicked() {
                 match self.build() {
                     Ok(view) => {
@@ -446,7 +446,7 @@ impl CharacterBuilder {
                     ui.label(
                         RichText::new("No installs detected")
                             .size(11.0)
-                            .color(theme::TEXT_DIM),
+                            .color(theme::text_dim()),
                     );
                     return;
                 }
@@ -463,8 +463,8 @@ impl CharacterBuilder {
                 let plan = self.plan(&inst);
                 for f in &plan.files {
                     let (icon, color, why) = match &f.status {
-                        FileStatus::Ready => ("✔", theme::OK, String::new()),
-                        FileStatus::Blocked(r) => ("⛔", theme::ERROR, format!(" — {r}")),
+                        FileStatus::Ready => ("✔", theme::ok(), String::new()),
+                        FileStatus::Blocked(r) => ("⛔", theme::error(), format!(" — {r}")),
                     };
                     ui.label(
                         RichText::new(format!("{icon} {}{why}", f.path.display()))
@@ -473,7 +473,7 @@ impl CharacterBuilder {
                     );
                 }
                 for note in &plan.notes {
-                    ui.label(RichText::new(note).size(11.0).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(note).size(11.0).color(theme::text_dim()));
                 }
                 if ui
                     .add_enabled(plan.is_installable(), egui::Button::new("📥 Install"))

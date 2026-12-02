@@ -9,10 +9,10 @@ come across as they are in the glTF.
 bl_info = {
     "name": "Unrealizer Importer",
     "author": "Unrealizer contributors",
-    "version": (0, 1, 0),
+    "version": (0, 2, 0),
     "blender": (4, 2, 0),
     "location": "File > Import > Unreal Package (Unrealizer)",
-    "description": "Import UT99, UT2004, Unreal II and UT3 characters, weapons, meshes and maps",
+    "description": "Import UT99, UT2004, Unreal II, UT3, UE4 and UE5 characters, weapons, meshes and maps",
     "category": "Import-Export",
 }
 
@@ -39,13 +39,41 @@ def _prefs(context):
     return context.preferences.addons[__package__].preferences
 
 
-def _cached_assets(binary, package):
-    key = (package, os.path.getmtime(package))
+def _ue45_opts(op, context):
+    prefs = _prefs(context)
+    game = (getattr(op, "game_dir", "") or prefs.game_dir or "").strip()
+    if game:
+        game = bpy.path.abspath(game)
+    ue_version = (getattr(op, "ue_version", "") or prefs.ue_version or "").strip()
+    usmap = (getattr(op, "usmap", "") or prefs.usmap or "").strip()
+    if usmap:
+        usmap = bpy.path.abspath(usmap)
+    aes_key = (getattr(op, "aes_key", "") or prefs.aes_key or "").strip()
+    return {
+        "game": game,
+        "ue_version": ue_version,
+        "usmap": usmap,
+        "aes_key": aes_key,
+    }
+
+
+def _cached_assets(binary, package, game="", ue_version="", usmap="", aes_key=""):
+    mtime = os.path.getmtime(package) if os.path.isfile(package) else None
+    key = (package, mtime, game, ue_version, usmap, aes_key)
     if key not in _exports_cache:
         try:
-            _exports_cache[key] = cli.importable_assets(cli.list_exports(binary, package))
-        except (cli.UnrealizerError, OSError, ValueError):
-            _exports_cache[key] = (None, [])
+            _exports_cache[key] = cli.importable_assets(
+                cli.list_exports(
+                    binary,
+                    package,
+                    game=game,
+                    ue_version=ue_version,
+                    usmap=usmap,
+                    aes_key=aes_key,
+                )
+            )
+        except (cli.UnrealizerError, OSError, ValueError, KeyError, TypeError):
+            return (None, [])
     return _exports_cache[key]
 
 
@@ -63,10 +91,11 @@ def _asset_items(self, context):
         (ASSET_ALL, "All meshes", "Every skeletal / vertex mesh in the package, each in its own collection"),
     ]
     package = _selected_package(self, context)
-    if package and os.path.isfile(package):
+    opts = _ue45_opts(self, context)
+    if package and (os.path.isfile(package) or opts["game"]):
         try:
             binary = cli.find_binary(_prefs(context).binary)
-            _, meshes = _cached_assets(binary, package)
+            _, meshes = _cached_assets(binary, package, **opts)
         except (cli.UnrealizerError, OSError):
             meshes = []
         items += [(name, name, f"Import {name}") for name in meshes]
@@ -91,12 +120,36 @@ class UnrealizerPreferences(AddonPreferences):
         name="Game folders",
         description="';'-separated game install folders searched for packages a map or mesh imports",
     )
+    game_dir: StringProperty(
+        name="UE4/UE5 game folder",
+        description="Game install, Content/Paks folder, or .pak/.utoc archive for --game",
+        subtype="DIR_PATH",
+    )
+    ue_version: StringProperty(
+        name="UE version (--ue)",
+        description="Default UE4/UE5 release for unversioned cooked assets (e.g. 4.18, 4.27, 5.1, ut4)",
+    )
+    usmap: StringProperty(
+        name=".usmap mappings",
+        description="Optional .usmap file for unversioned UE4/UE5 properties",
+        subtype="FILE_PATH",
+    )
+    aes_key: StringProperty(
+        name="AES-256 key",
+        description="Optional AES-256 key (hex or base64) for encrypted .pak/.utoc archives",
+    )
 
     def draw(self, context):
         layout = self.layout
         layout.prop(self, "binary")
         layout.prop(self, "cache_dir")
         layout.prop(self, "search_dirs")
+        box = layout.box()
+        box.label(text="UE4 / UE5 defaults")
+        box.prop(self, "game_dir")
+        box.prop(self, "ue_version")
+        box.prop(self, "usmap")
+        box.prop(self, "aes_key")
         try:
             layout.label(text=f"Using: {cli.find_binary(self.binary)}", icon="CHECKMARK")
         except cli.UnrealizerError as err:
@@ -125,6 +178,28 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
         name="Search folders",
         description="';'-separated folders searched for packages this one imports (added to the preferences' game folders)",
     )
+    anims: StringProperty(
+        name="UE4/5 Animations",
+        description="';'-separated UE4/UE5 AnimSequence .uasset packages (or /Game/... paths with --game) to bake into the character",
+    )
+    game_dir: StringProperty(
+        name="UE4/5 Game (--game)",
+        description="Override add-on preference: game install, Content/Paks folder, or .pak/.utoc",
+        subtype="DIR_PATH",
+    )
+    ue_version: StringProperty(
+        name="UE Version (--ue)",
+        description="Override add-on preference (e.g. 4.18, 4.27, 5.1, ut4)",
+    )
+    usmap: StringProperty(
+        name=".usmap (--usmap)",
+        description="Override add-on preference: path to .usmap type mappings",
+        subtype="FILE_PATH",
+    )
+    aes_key: StringProperty(
+        name="AES Key",
+        description="Override add-on preference: AES-256 hex or base64 key",
+    )
     scale: FloatProperty(
         name="Scale",
         description="Scale applied to imported objects. 1 keeps Unreal units; 0.02 is roughly meters",
@@ -151,10 +226,11 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
         layout.use_property_split = True
         layout.use_property_decorate = False
         package = _selected_package(self, context)
+        opts = _ue45_opts(self, context)
         kind = None
-        if package and os.path.isfile(package) and not package.lower().endswith(".3d"):
+        if package and (os.path.isfile(package) or opts["game"]) and not package.lower().endswith(".3d"):
             try:
-                kind, _ = _cached_assets(cli.find_binary(_prefs(context).binary), package)
+                kind, _ = _cached_assets(cli.find_binary(_prefs(context).binary), package, **opts)
             except (cli.UnrealizerError, OSError):
                 pass
         if kind:
@@ -162,10 +238,17 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
         if kind == "mesh":
             layout.prop(self, "asset")
             layout.prop(self, "skins")
+            layout.prop(self, "anims")
         layout.prop(self, "search")
         layout.prop(self, "scale")
         layout.prop(self, "bone_heuristic")
         layout.prop(self, "pack_images")
+        box = layout.box()
+        box.label(text="UE4 / UE5 options")
+        box.prop(self, "game_dir")
+        box.prop(self, "ue_version")
+        box.prop(self, "usmap")
+        box.prop(self, "aes_key")
 
     def execute(self, context):
         prefs = _prefs(context)
@@ -179,13 +262,17 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
         cache_root = bpy.path.abspath(prefs.cache_dir) or os.path.join(tempfile.gettempdir(), "unrealizer-blender")
         skins = cli.split_paths(self.skins)
         search = cli.split_paths(self.search) + cli.split_paths(prefs.search_dirs)
+        anims = cli.split_paths(self.anims)
+        ue45_opts = _ue45_opts(self, context)
 
         imported, failed = [], []
         wm = context.window_manager
         wm.progress_begin(0, len(packages))
         for i, package in enumerate(packages):
             try:
-                for name in self._import_package(context, binary, package, cache_root, skins, search):
+                for name in self._import_package(
+                    context, binary, package, cache_root, skins, search, anims, ue45_opts
+                ):
                     imported.append(name)
             except (cli.UnrealizerError, OSError, RuntimeError) as err:
                 failed.append(os.path.basename(package))
@@ -202,11 +289,11 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
         self.report({"INFO"}, summary)
         return {"FINISHED"}
 
-    def _import_package(self, context, binary, package, cache_root, skins, search):
+    def _import_package(self, context, binary, package, cache_root, skins, search, anims, ue45_opts):
         if package.lower().endswith(".3d"):
             kind, assets = None, [None]
         else:
-            kind, meshes = _cached_assets(binary, package)
+            kind, meshes = _cached_assets(binary, package, **ue45_opts)
             if kind is None:
                 raise cli.UnrealizerError("no map, skeletal, vertex or static mesh in this package")
             if kind == "mesh" and self.asset == ASSET_ALL:
@@ -219,7 +306,17 @@ class IMPORT_SCENE_OT_unrealizer(Operator, ImportHelper):
         names = []
         for asset in assets:
             out_dir = cli.output_dir_for(cache_root, package, asset)
-            gltf = cli.convert(binary, package, out_dir, kind=kind, asset=asset, skins=skins, search=search)
+            gltf = cli.convert(
+                binary,
+                package,
+                out_dir,
+                kind=kind,
+                asset=asset,
+                skins=skins,
+                search=search,
+                anims=anims,
+                **ue45_opts,
+            )
             names.append(self._import_gltf(context, gltf))
         return names
 

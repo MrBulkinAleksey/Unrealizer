@@ -210,7 +210,22 @@ fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
         .unwrap_or("")
         .to_ascii_lowercase();
     let is_package = !matches!(ext.as_str(), "gltf" | "glb" | "json" | "3d");
-    let gltf = if is_package && super::convert_map::is_map(&a.input).unwrap_or(false) {
+    let gltf = if super::ue45::using_game() && is_package && !a.input.is_file() {
+        if ext == "umap" {
+            let dir = work.join("map");
+            super::ue45::convert_map(&a.input, &dir).context("failed to convert the map")?;
+            find_gltf(&dir)?
+        } else {
+            let dir = work.join("ue45");
+            std::fs::create_dir_all(&dir)?;
+            super::ue45::export_textured_gltf(&a.input, a.asset.as_deref(), &[], &dir, false)?;
+            find_gltf(&dir)?
+        }
+    } else if ext == "umap" {
+        let dir = work.join("map");
+        super::ue45::convert_map(&a.input, &dir).context("failed to convert the map")?;
+        find_gltf(&dir)?
+    } else if is_package && super::convert_map::is_map(&a.input).unwrap_or(false) {
         let dir = work.join("map");
         super::convert_map::run(&a.input, &dir, None, &a.search, true)
             .context("failed to convert the map")?;

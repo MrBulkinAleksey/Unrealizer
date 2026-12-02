@@ -189,6 +189,16 @@ impl PackageHeader {
             && self.licensee_version <= 1
     }
 
+    /// Unreal Championship 2 (UE2X, package versions 135-151, licensee 0/1).
+    /// Early UC2 builds (e.g. v140) still use compact indices in package tables
+    /// (`uses_int32_indices` begins at v145), but already write the UE2X
+    /// StaticMesh quantization header (>= 135 / >= 137) and strip indices.
+    pub fn is_uc2(&self) -> bool {
+        self.generation == EngineGeneration::Ue2
+            && (135..=151).contains(&self.version)
+            && self.licensee_version <= 1
+    }
+
     /// UC2 from version 150 stores the import/export `PackageIndex` as int16.
     pub fn uses_int16_package_index(&self) -> bool {
         self.uses_int32_indices() && self.version >= 150
@@ -1051,5 +1061,58 @@ mod tests {
             assert_eq!(offsets.compression_flags_offset, Some(comp_flags_off));
             assert_eq!(offsets.compressed_chunk_count_offset, Some(chunk_cnt_off));
         }
+    }
+
+    #[test]
+    fn uc2_v140_uses_uc2_layout_with_compact_indices() {
+        let mut h = PackageHeader {
+            tag: 0x9E2A_83C1,
+            generation: EngineGeneration::Ue2,
+            version: 140,
+            licensee_version: 0,
+            legacy_file_version: 0,
+            file_version_ue4: 0,
+            file_version_ue5: 0,
+            total_header_size: 0,
+            custom_versions: Vec::new(),
+            folder_name: String::new(),
+            package_flags: 1,
+            name_count: 0,
+            name_offset: 0,
+            export_count: 0,
+            export_offset: 0,
+            import_count: 0,
+            import_offset: 0,
+            depends_offset: None,
+            guid: None,
+            generations: Vec::new(),
+            engine_version: None,
+            cooker_version: None,
+            compression_flags: None,
+            compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
+            unversioned: false,
+            soft_object_path_count: 0,
+        };
+        assert!(h.is_uc2());
+        assert!(!h.uses_int32_indices());
+        h.version = 151;
+        assert!(h.is_uc2());
+        assert!(h.uses_int32_indices());
+        h.version = 134;
+        assert!(!h.is_uc2());
+        h.version = 152;
+        assert!(!h.is_uc2());
+        h.version = 140;
+        h.licensee_version = 2;
+        assert!(!h.is_uc2());
+        h.licensee_version = 0;
+        h.generation = EngineGeneration::Ue1;
+        assert!(!h.is_uc2());
+        h.generation = EngineGeneration::Ue3;
+        assert!(!h.is_uc2());
+        h.generation = EngineGeneration::Ue2;
+        h.version = 126; // UT2004
+        assert!(!h.is_uc2());
     }
 }

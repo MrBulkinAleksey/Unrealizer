@@ -82,14 +82,12 @@ pub(super) fn parse_static_mesh(
     // Serialized a second time (UPrimitive field duplicated in the stream).
     let _bounds2 = crate::assets::common::read_fbox(&mut r)?;
 
-    if pkg.header.uses_int32_indices() {
-        // UC2 adds a quantization header: f120, VectorScale, four ints (>= 135)
-        // and VectorBase (>= 137).
-        if r.version >= 135 {
-            r.skip(12 + 12 + 16)?;
-            if r.version >= 137 {
-                r.skip(12)?;
-            }
+    if pkg.header.is_uc2() {
+        // UC2 adds a quantization header (`is_uc2` guarantees version >= 135):
+        // f120, VectorScale, four ints (>= 135) and VectorBase (>= 137).
+        r.skip(12 + 12 + 16)?;
+        if r.version >= 137 {
+            r.skip(12)?;
         }
         // Licensee 1 packs vertices and moves the streams to .xpr files
         // (UEViewer); licensee 0 packages keep the plain UE2 layout.
@@ -144,7 +142,7 @@ pub(super) fn parse_static_mesh(
 
     // UC2 index buffers are triangle strips, and a section's `NumFaces`
     // counts indices (UEViewer: "UE2X uses NumFaces as LastIndex").
-    let (sections, indices) = if pkg.header.uses_int32_indices() {
+    let (sections, indices) = if pkg.header.is_uc2() {
         strips_to_lists(&sections, &indices)
     } else {
         (sections, indices)
