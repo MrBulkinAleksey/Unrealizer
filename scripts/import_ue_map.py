@@ -102,6 +102,145 @@ def _player_starts(editor, actors, start_class):
         yield actor
 
 
+def _build_navigation(editor, world, actors):
+    volumes = unreal.GameplayStatics.get_all_actors_of_class(world, unreal.NavMeshBoundsVolume)
+    walkable = {'pathnode', 'playerstart', 'utteamplayerstart', 'liftcenter',
+                'liftexit', 'utjumpliftexit', 'utteleporter', 'teleporter', 'utjumppad'}
+    anchors = [actor['location'] for actor in actors if actor['class'].lower() in walkable]
+    created = False
+    if not volumes:
+        if not anchors:
+            return created, 0, 0
+        bounds = [(min(axis), max(axis)) for axis in zip(*anchors)]
+        center = unreal.Vector(*[(low + high) / 2 for low, high in bounds])
+        volume = editor.spawn_actor_from_class(unreal.NavMeshBoundsVolume, center)
+        if volume is None:
+            raise RuntimeError('Could not create navigation bounds for the imported level')
+        _, extent = volume.get_actor_bounds(False)
+        if min(extent.x, extent.y, extent.z) <= 0:
+            editor.destroy_actor(volume)
+            raise RuntimeError('The navigation bounds volume has no brush geometry')
+        volume.set_actor_scale3d(unreal.Vector(*[
+            ((high - low) / 2 + margin) / original
+            for (low, high), margin, original in zip(bounds, (250, 250, 220), (extent.x, extent.y, extent.z))]))
+        volume.set_actor_label('Unrealizer Navigation Bounds')
+        created = True
+
+    unreal.SystemLibrary.execute_console_command(world, 'BUILDPATHS')
+    projected = sum(unreal.NavigationSystemV1.project_point_to_navigation(
+        world, unreal.Vector(*point), None, None, unreal.Vector(80, 80, 150)) is not None
+                    for point in anchors)
+    if anchors and not projected:
+        unreal.log_warning('Navigation build could not project any source gameplay anchors')
+    return created, projected, len(anchors)
+
+
+def _create_decal_material(tools, root, destination, slot, source):
+    texture_file = root / source['texture']
+    name = re.sub(r'[^a-zA-Z0-9_]', '_', source['name'])
+    mat_name = f'M_Decal_{name}_{slot}'
+    if unreal.EditorAssetLibrary.does_asset_exist(f'{destination}/{mat_name}'):
+        return unreal.load_asset(f'{destination}/{mat_name}')
+
+    task = unreal.AssetImportTask()
+    task.filename = str(texture_file)
+    task.destination_path = destination
+    task.automated = True
+    tools.import_asset_tasks([task])
+    if len(task.imported_object_paths) != 1:
+        raise RuntimeError(f'Could not import decal texture {texture_file}')
+    texture = unreal.load_asset(task.imported_object_paths[0])
+    texture.set_editor_property('srgb', source['srgb'])
+    texture.set_editor_property('address_x', unreal.TextureAddress.TA_CLAMP)
+    texture.set_editor_property('address_y', unreal.TextureAddress.TA_CLAMP)
+
+    mat = tools.create_asset(mat_name, destination, unreal.Material, unreal.MaterialFactoryNew())
+    if mat is None:
+        raise RuntimeError(f'Could not create decal material {mat_name}')
+    mat.set_editor_property('material_domain', unreal.MaterialDomain.MD_DEFERRED_DECAL)
+    mat.set_editor_property('blend_mode', unreal.BlendMode.BLEND_TRANSLUCENT)
+    materials = unreal.MaterialEditingLibrary
+    expr = materials.create_material_expression
+    connect = materials.connect_material_expressions
+
+    uv = expr(mat, unreal.MaterialExpressionTextureCoordinate, -920, -120)
+    oriented_uv = expr(mat, unreal.MaterialExpressionCustom, -720, -120)
+    oriented_uv.set_editor_property('description', 'UE3 decal tangent and binormal')
+    oriented_uv.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT2)
+    oriented_uv.set_editor_property('code', 'return float2(1.0 - UV.y, UV.x);')
+    uv_input = unreal.CustomInput()
+    uv_input.set_editor_property('input_name', 'UV')
+    oriented_uv.set_editor_property('inputs', [uv_input])
+    connect(uv, '', oriented_uv, 'UV')
+
+    sample = expr(mat, unreal.MaterialExpressionTextureSample, -480, -120)
+    sample.set_editor_property('texture', texture)
+    sample.set_editor_property('sampler_type', unreal.MaterialSamplerType.SAMPLERTYPE_COLOR
+                               if source['srgb'] else unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
+    connect(oriented_uv, '', sample, 'Coordinates')
+
+    tint = source['tint']
+    color = expr(mat, unreal.MaterialExpressionConstant3Vector, -480, 170)
+    color.set_editor_property('constant', unreal.LinearColor(r=tint[0], g=tint[1], b=tint[2], a=1.0))
+    multiply = expr(mat, unreal.MaterialExpressionMultiply, -210, -120)
+    connect(sample, 'RGB', multiply, 'A')
+    connect(color, '', multiply, 'B')
+    materials.connect_material_property(multiply, '', unreal.MaterialProperty.MP_BASE_COLOR)
+
+    opacity = expr(mat, unreal.MaterialExpressionMultiply, -210, 170)
+    opacity.set_editor_property('const_b', tint[3])
+    connect(sample, 'A', opacity, 'A')
+    cutoff = source.get('alpha_cutoff')
+    if cutoff is not None:
+        masked = expr(mat, unreal.MaterialExpressionStep, 0, 170)
+        masked.set_editor_property('const_y', cutoff)
+        connect(opacity, '', masked, 'X')
+        opacity = masked
+    materials.connect_material_property(opacity, '', unreal.MaterialProperty.MP_OPACITY)
+    if '-nullrhi' not in unreal.SystemLibrary.get_command_line().lower().split():
+        materials.recompile_material(mat)
+    return mat
+
+
+def _import_decals(editor, root, destination, actors, material_sources):
+    tools = unreal.AssetToolsHelpers.get_asset_tools()
+    materials = {}
+    installed = unresolved = 0
+    for actor in actors:
+        projection = actor.get('decal')
+        if not projection:
+            unresolved += int(actor['class'].lower() == 'decalactor')
+            continue
+        slot = str(projection.get('material_slot'))
+        source = material_sources.get(slot)
+        if source is None or not source.get('texture'):
+            unreal.log_warning(f'Could not resolve UE3 decal {actor["id"]} material {projection["material"]}')
+            unresolved += 1
+            continue
+        if slot not in materials:
+            materials[slot] = _create_decal_material(tools, root, f'{destination}/Decals', slot, source)
+
+        pitch, yaw, roll = (value * (360.0 / 65536.0) for value in projection['rotation'])
+        rotation = unreal.Rotator(pitch=pitch, yaw=yaw, roll=roll)
+        near, far = projection['near_plane'], projection['far_plane']
+        # UE5 fades at the projector box edges, so a mark on the UE3 near plane
+        # needs some room before the start of the original projection volume.
+        near -= (far - near) / 7.0
+        center = unreal.Vector(*projection['location']) + unreal.MathLibrary.get_forward_vector(rotation) * (
+            (near + far) * 0.5)
+        decal = editor.spawn_actor_from_class(unreal.DecalActor, center, rotation)
+        if decal is None:
+            raise RuntimeError(f'Could not spawn UE3 decal {actor["id"]}')
+        decal.set_actor_label(f'{actor["name"]}_{actor["id"]}')
+        component = decal.get_component_by_class(unreal.DecalComponent)
+        component.set_editor_property('decal_size', unreal.Vector(
+            (far - near) * 0.5, projection['width'] * 0.5, projection['height'] * 0.5))
+        component.set_editor_property('sort_order', projection['sort_order'])
+        component.set_decal_material(materials[slot])
+        installed += 1
+    return installed, unresolved, len(materials)
+
+
 def _import_lifts(editor, actors, gltf, components, modes):
     motions = [actor for actor in actors if actor.get('lift_motion')]
     if not motions:
@@ -217,7 +356,7 @@ def import_blocking_volumes(editor, actors, destination):
 
 
 def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
-               directional_mesh_lighting=True, player_start_class=None):
+               directional_mesh_lighting=True, player_start_class=None, build_navigation=True):
     """Import into the open level and restore the map's UE3 settings."""
     gltf_path = Path(gltf_path).resolve()
     gltf = json.loads(gltf_path.read_text(encoding='utf-8'))
@@ -334,21 +473,30 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     baked_count = 0
     bsp_count = 0
     baked = sidecar.get('baked_lighting')
+    decal_sources = sidecar.get('decal_materials', {})
     if baked_lighting and baked:
         helper = runpy.run_path(str(gltf_path.with_name('apply_ue_lightmaps.py')))
         atlas_assets = {}
+        decal_options = {'receive_decals': True} if any(
+            source.get('texture') for source in decal_sources.values()) else {}
         baked_count = helper['apply_baked_lighting'](
             gltf_path.parent, destination, gltf, baked, by_node, atlas_assets=atlas_assets,
-            directional=directional_mesh_lighting)
+            directional=directional_mesh_lighting, **decal_options)
         if 'bsp' in baked:
             bsp_count = helper['apply_bsp_lighting'](
-                gltf_path, destination, gltf, baked['bsp'], by_node, atlas_assets)
+                gltf_path, destination, gltf, baked['bsp'], by_node, atlas_assets, **decal_options)
 
     map_actors = sidecar.get('map_actors', [])
     start_count = sum(1 for _ in _player_starts(
         editor, map_actors, player_start_class or unreal.PlayerStart))
     volume_count = import_blocking_volumes(editor, map_actors, destination)
     lift_count, lift_exit_count = _import_lifts(editor, map_actors, gltf, by_node, modes)
+    decal_count, unresolved_decals, decal_materials = _import_decals(
+        editor, gltf_path.parent, destination, map_actors, decal_sources)
+    nav_bounds_created, nav_projected, nav_anchors = False, 0, 0
+    if build_navigation:
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+        nav_bounds_created, nav_projected, nav_anchors = _build_navigation(editor, world, map_actors)
 
     if save:
         levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
@@ -365,6 +513,12 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             'blocking_volumes': volume_count,
             'lifts': lift_count,
             'lift_exits': lift_exit_count,
+            'decals': decal_count,
+            'unresolved_decals': unresolved_decals,
+            'decal_materials': decal_materials,
+            'navigation_bounds_created': nav_bounds_created,
+            'navigation_anchors': nav_anchors,
+            'navigation_anchors_projected': nav_projected,
             'spotlight_ranges': len(spots_by_node),
             'baked_lightmaps': baked_count,
             'bsp_lightmap_sections': bsp_count,

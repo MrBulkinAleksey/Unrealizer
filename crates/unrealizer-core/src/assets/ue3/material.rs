@@ -144,6 +144,8 @@ pub(crate) fn channel_source(
     }
 
     let mut referenced = Vec::new();
+    let is_decal = class.eq_ignore_ascii_case("DecalMaterial");
+    let mut emissive = None;
     for (tag, payload) in &tags {
         if tag.name == channel.input() {
             if let Some(found) = input_expression(pkg, payload)
@@ -153,6 +155,8 @@ pub(crate) fn channel_source(
             }
         } else if tag.name == "ReferencedTextures" {
             referenced = obj_array(pkg, payload);
+        } else if is_decal && tag.name == "EmissiveColor" {
+            emissive = input_expression(pkg, payload);
         }
     }
     let candidates = referenced
@@ -161,6 +165,18 @@ pub(crate) fn channel_source(
         .filter(|&t| channel.accepts_texture(pkg, t));
     let named = candidates.clone().find(|&t| channel.looks_like(pkg, t));
     let texture = match channel {
+        Channel::Diffuse if is_decal => named
+            .or_else(|| {
+                candidates.clone().find(|&reference| {
+                    let name =
+                        object_name(pkg, ObjectRef::from_raw(reference)).to_ascii_lowercase();
+                    name.contains("decal") && !name.contains("blend")
+                })
+            })
+            .or_else(|| {
+                emissive.and_then(|e| texture_in_expression(pkg, data, e, channel, depth + 1))
+            })
+            .or_else(|| candidates.into_iter().next()),
         Channel::Diffuse => named.or_else(|| candidates.into_iter().next()),
         Channel::Normal => named,
     }?;
@@ -191,11 +207,12 @@ pub(crate) enum OpacityInput {
 pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Option<SurfaceSource> {
     let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
     let class = export_class_name(pkg, export);
-    if class != "Material" && !class.starts_with("MaterialInstance") {
+    let is_base = matches!(class.as_str(), "Material" | "DecalMaterial");
+    if !is_base && !class.starts_with("MaterialInstance") {
         return None;
     }
     let tags = tagged(pkg, export_bytes(pkg, data, reference)?.get(4..)?)?;
-    if class != "Material" {
+    if !is_base {
         let (_, payload) = tags.iter().find(|(t, _)| t.name == "Parent")?;
         return object_value(pkg, payload)
             .filter(|r| *r != 0)

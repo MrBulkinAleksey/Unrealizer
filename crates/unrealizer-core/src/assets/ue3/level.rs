@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet};
 use crate::assets::common::{export_class_name, export_reader, object_name, PkgReader};
 use crate::binary::Endianness;
 use crate::error::{ParseError, Result};
-use crate::ir::level::{IrBspLightmap, IrMapActor};
+use crate::ir::level::{IrBspLightmap, IrDecal, IrMapActor};
 use crate::ir::math::{rotate_by_axes, rotator_axes};
 use crate::ir::{IrActor, IrBspPoly, IrLevel, IrLight, IrLightKind};
 use crate::package::{ExportEntry, ObjectRef, Package};
@@ -314,6 +314,7 @@ fn read_map_actor(
         lift: None,
         base: None,
         lift_motion: None,
+        decal: None,
         brush: None,
         brush_faces: Vec::new(),
     };
@@ -321,6 +322,7 @@ fn read_map_actor(
     let mut scale = 1.0;
     let mut scale3d = [1.0; 3];
     let mut collision_enabled = true;
+    let mut decal_component = ObjectRef::Null;
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         if tag.is_type("BoolProperty") {
             if is_blocking_collision_flag(&tag.name) {
@@ -343,6 +345,9 @@ fn read_map_actor(
                 if reference != ObjectRef::Null {
                     actor.weapon = Some(object_name(pkg, reference));
                 }
+            }
+            ("Decal", 4) if tag.is_type("ObjectProperty") => {
+                decal_component = ObjectRef::from_raw(r.read_i32()?);
             }
             ("URL", size) if size >= 4 && tag.is_type("StrProperty") => {
                 // UE3 actor properties serialize the FString count as int32.
@@ -371,6 +376,20 @@ fn read_map_actor(
             _ => {}
         }
         r.seek(end)?;
+    }
+    if let ObjectRef::Export(index) = decal_component {
+        let component = pkg.exports.get(index as usize).filter(|component| {
+            component.outer == ObjectRef::Export(id - 1)
+                && export_class_name(pkg, component).eq_ignore_ascii_case("DecalComponent")
+        });
+        if let Some(component) = component {
+            match read_decal(pkg, component, data, &actor) {
+                Ok(decal) => actor.decal = decal,
+                Err(error) => {
+                    tracing::warn!(actor = %actor.name, %error, "could not read UE3 decal")
+                }
+            }
+        }
     }
     if actor.location.iter().any(|value| !value.is_finite()) {
         return Err(ParseError::InvalidData {
@@ -419,6 +438,78 @@ fn read_map_actor(
         }
     }
     Ok(actor)
+}
+
+fn read_decal(
+    pkg: &Package,
+    component: &ExportEntry,
+    data: &[u8],
+    actor: &IrMapActor,
+) -> Result<Option<IrDecal>> {
+    if component.flags & RF_COMPONENT_TEMPLATE_NAME != 0 {
+        return Ok(None);
+    }
+    let mut r = export_reader(pkg, component, data)?;
+    skip_component_prefix_ue3(&mut r)?;
+    let mut decal = IrDecal {
+        material: String::new(),
+        material_ref: ObjectRef::Null,
+        material_slot: None,
+        location: actor.location,
+        rotation: actor.rotation,
+        width: 200.0,
+        height: 200.0,
+        near_plane: 0.0,
+        far_plane: 300.0,
+        sort_order: 0,
+        project_on_bsp: true,
+        project_on_static_meshes: true,
+        project_on_skeletal_meshes: true,
+        project_on_terrain: true,
+        project_on_backfaces: false,
+    };
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        if tag.is_type("BoolProperty") {
+            let value = props::read_bool_value(&tag)?;
+            match tag.name.as_str() {
+                "bProjectOnBSP" => decal.project_on_bsp = value,
+                "bProjectOnStaticMeshes" => decal.project_on_static_meshes = value,
+                "bProjectOnSkeletalMeshes" => decal.project_on_skeletal_meshes = value,
+                "bProjectOnTerrain" => decal.project_on_terrain = value,
+                "bProjectOnBackfaces" => decal.project_on_backfaces = value,
+                _ => {}
+            }
+            continue;
+        }
+        let end = payload_end(&r, &tag)?;
+        match (tag.name.as_str(), tag.size) {
+            ("DecalMaterial", 4) if tag.is_type("ObjectProperty") => {
+                decal.material_ref = ObjectRef::from_raw(r.read_i32()?);
+            }
+            ("Width", 4) => decal.width = r.read_f32()?,
+            ("Height", 4) => decal.height = r.read_f32()?,
+            ("NearPlane", 4) => decal.near_plane = r.read_f32()?,
+            ("FarPlane", 4) => decal.far_plane = r.read_f32()?,
+            ("SortOrder", 4) => decal.sort_order = r.read_i32()?,
+            ("Location", 12) => decal.location = read_vec3(&mut r)?,
+            ("Orientation", 12) => decal.rotation = read_rot3(&mut r)?,
+            _ => {}
+        }
+        r.seek(end)?;
+    }
+    if decal.material_ref.is_null()
+        || ![decal.width, decal.height, decal.near_plane, decal.far_plane]
+            .into_iter()
+            .chain(decal.location)
+            .all(f32::is_finite)
+        || decal.width <= 0.0
+        || decal.height <= 0.0
+        || decal.far_plane <= decal.near_plane
+    {
+        return Ok(None);
+    }
+    decal.material = object_name(pkg, decal.material_ref);
+    Ok(Some(decal))
 }
 
 fn axes_to_rotator(xa: [f32; 3], ya: [f32; 3], za: [f32; 3]) -> [i32; 3] {

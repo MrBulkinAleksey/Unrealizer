@@ -220,6 +220,28 @@ pub fn run(
     if !closure.level.map_actors.is_empty() {
         manifest["map_actors"] = serde_json::json!(&closure.level.map_actors);
     }
+    let mut decal_materials = serde_json::Map::new();
+    for actor in &closure.level.map_actors {
+        let Some(slot) = actor.decal.as_ref().and_then(|decal| decal.material_slot) else {
+            continue;
+        };
+        decal_materials.entry(slot.to_string()).or_insert_with(|| {
+            let material = closure.materials[slot].as_ref().expect("resolved UE3 slot");
+            let texture = closure.textures[slot].as_ref();
+            serde_json::json!({
+                "name": material.source_name,
+                "blend": material.blend_mode,
+                "tint": material.base_color_tint,
+                "alpha_cutoff": material.alpha_cutoff,
+                "texture": texture.map(|texture| format!("textures/{}", tex_alloc.file_name_for(&texture.name).0)),
+                "srgb": texture.is_some_and(|texture| texture.srgb),
+                "note": material.fidelity_note,
+            })
+        });
+    }
+    if !decal_materials.is_empty() {
+        manifest["decal_materials"] = serde_json::Value::Object(decal_materials);
+    }
     if let Some(collision) = collision {
         manifest["collision"] = collision;
         manifest["transparent_materials"] = serde_json::json!(transparent_materials);

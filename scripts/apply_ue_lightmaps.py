@@ -36,9 +36,11 @@ def _atlas(tools, path, destination, kind):
     return texture
 
 
-def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas):
+def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals):
     materials = unreal.MaterialEditingLibrary
     name = f'M_Lightmap_{kind}_{channel}_{int(two_sided)}'
+    if receive_decals:
+        name += '_Decals'
     existing = unreal.load_asset(f'{destination}/{name}') if unreal.EditorAssetLibrary.does_asset_exist(
         f'{destination}/{name}') else None
     if existing is not None:
@@ -209,6 +211,15 @@ return lerp(Simple, weights.x * Light0 + weights.y * Light1 + weights.z * Light2
     color = sample('DiffuseTexture', diffuse, unreal.MaterialSamplerType.SAMPLERTYPE_COLOR, -420, -180)
     tint = vector_param('DiffuseTint', _vector(1, 1, 1, 1), -420, 20)
     base = binary(unreal.MaterialExpressionMultiply, color, tint, 80, -110)
+    if receive_decals:
+        # The preview writes emissive, so UE's standard Base Color decal response
+        # cannot see it. Composite the premultiplied DBuffer color before lighting.
+        mat.set_editor_property('material_decal_response', unreal.MaterialDecalResponse.MDR_NONE)
+        dbuffer = expression(unreal.MaterialExpressionDBufferTexture, -140, -250)
+        decal_rgb = mask(dbuffer, 'rgb', 80, -280)
+        remaining = mask(dbuffer, 'a', 80, -200)
+        under = binary(unreal.MaterialExpressionMultiply, base, remaining, 255, -130)
+        base = binary(unreal.MaterialExpressionAdd, under, decal_rgb, 390, -155)
     out = binary(unreal.MaterialExpressionMultiply, base, irradiance, 505, 50)
     if not materials.connect_material_property(out, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR):
         raise RuntimeError(f'Could not connect emissive color for {name}')
@@ -244,14 +255,14 @@ def _opaque_lit(source):
 
 
 def _instance(tools, destination, name, master_key, original, source, atlas, *,
-              directional_atlases=(), normal=None):
+              directional_atlases=(), normal=None, receive_decals=False):
     materials = unreal.MaterialEditingLibrary
     diffuse = materials.get_material_instance_texture_parameter_value(original, 'BaseColorTexture')
     if diffuse is None:
         diffuse = unreal.load_asset('/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture')
     if diffuse is None:
         raise RuntimeError(f'Could not resolve base color for {original.get_name()}')
-    parent = _preview_material(tools, destination, *master_key, diffuse, atlas)
+    parent = _preview_material(tools, destination, *master_key, diffuse, atlas, receive_decals=receive_decals)
     path = f'{destination}/{name}'
     instance = (unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path)
                 else tools.create_asset(name, destination, unreal.MaterialInstanceConstant,
@@ -287,7 +298,7 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
 
 
 def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atlas_assets=None,
-                         directional=True):
+                         directional=True, receive_decals=False):
     """Apply per-instance lightmaps and return the number of updated placements."""
     if manifest.get('version') != 1:
         raise ValueError('Unsupported Unrealizer baked lighting manifest')
@@ -349,7 +360,8 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
                     name += '_' + '_'.join(Path(file).stem for file in coefficient_files)
                 instances[key] = _instance(tools, destination, name, master_key, original, source,
                                            atlas_assets[filename],
-                                           directional_atlases=[atlas_assets[file] for file in coefficient_files])
+                                           directional_atlases=[atlas_assets[file] for file in coefficient_files],
+                                           receive_decals=receive_decals)
             overrides.append((slot, instances[key]))
         if overrides:
             component.modify()
@@ -360,7 +372,7 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
     return applied
 
 
-def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_assets):
+def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_assets, *, receive_decals=False):
     """Render the BSP atlas sections while retaining the original collision body."""
     original = components.get(bsp['source_node'])
     filename = bsp['gltf']
@@ -413,7 +425,8 @@ def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_asse
                     normal = atlas_assets[normal_name]
             material = _instance(tools, lighting_path, f'MI_bsp_{index}',
                                  (kind, 1, source.get('doubleSided', False)), material, source,
-                                 atlas_assets[atlas_name], directional_atlases=coefficients, normal=normal)
+                                 atlas_assets[atlas_name], directional_atlases=coefficients, normal=normal,
+                                 receive_decals=receive_decals)
             count += 1
         replacement.append(material)
 

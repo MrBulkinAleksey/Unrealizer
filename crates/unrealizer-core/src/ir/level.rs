@@ -159,10 +159,34 @@ pub struct IrMapActor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lift_motion: Option<IrLiftMotion>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub decal: Option<IrDecal>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<u32>,
     /// Brush faces in world-space Unreal units, including the actor transform.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub brush_faces: Vec<Vec<[f32; 3]>>,
+}
+
+/// A UE3 projector in Unreal world coordinates, before material resolution.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct IrDecal {
+    pub material: String,
+    #[serde(skip)]
+    pub material_ref: ObjectRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub material_slot: Option<usize>,
+    pub location: [f32; 3],
+    pub rotation: [i32; 3],
+    pub width: f32,
+    pub height: f32,
+    pub near_plane: f32,
+    pub far_plane: f32,
+    pub sort_order: i32,
+    pub project_on_bsp: bool,
+    pub project_on_static_meshes: bool,
+    pub project_on_skeletal_meshes: bool,
+    pub project_on_terrain: bool,
+    pub project_on_backfaces: bool,
 }
 
 /// Supported two-stop lift motion, relative to the imported mover transform.

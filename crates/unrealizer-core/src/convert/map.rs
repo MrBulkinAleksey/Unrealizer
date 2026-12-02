@@ -1358,7 +1358,7 @@ fn load_ue3_map(
     data: &[u8],
     search: &mut PackageSearch,
 ) -> Result<MapClosure> {
-    let level = crate::assets::ue3::level::read_level(pkg, data)?;
+    let mut level = crate::assets::ue3::level::read_level(pkg, data)?;
     let mut report = FidelityReport::new(crate::ir::closure::redact_home_path(source), "gltf");
     let mut slots = Ue3SlotTable::default();
 
@@ -1494,6 +1494,14 @@ fn load_ue3_map(
                 ));
             }
         }
+    }
+    for decal in level
+        .map_actors
+        .iter_mut()
+        .filter_map(|actor| actor.decal.as_mut())
+    {
+        let slot = slots.slot(None, decal.material_ref, (pkg, data), search);
+        decal.material_slot = Some(slot);
     }
     let texture_animations = vec![None; slots.materials.len()];
     Ok(MapClosure {
