@@ -150,10 +150,20 @@ on the UT3 light-beam and fog-sheet meshes. Save the imported assets and level
 from the editor. Meshes that have neither a supported simple shape nor matching
 source collision triangles are listed as `unavailable` in `map.json`.
 
+The importer creates player starts and restores authored blocking brush faces
+as hidden collision geometry. The `map_actors` entries also carry source
+transforms, class names and links for pickups, teleporters and lift endpoints
+so a game project can map them to its own gameplay classes. Translucent and
+additive meshes use their fallback geometry when Nanite is enabled.
+
 For supported UT3 PC maps the same export also includes `lightmaps/` and
-`apply_ue_lightmaps.py`. Keep them beside `map.json` and run the importer
-with rendering enabled. The importer previews diffuse vertex and texture
-lightmaps on the placed static meshes, sharing the original mesh assets.
+`apply_ue_lightmaps.py`. Keep them beside `map.json`. The importer previews
+baked diffuse light on the placed static meshes, sharing the original mesh
+assets. It uses directional texture and vertex lightmaps wherever present.
+Use `MeshDirectionalAmount` on a mesh material instance or pass
+`directional_mesh_lighting=False` to the importer to compare the simple
+lightmaps. For a headless import with `-nullrhi`, reopen with rendering enabled
+to compile and preview the materials.
 When available, keep the exported `*-bsp-light.gltf` and `*-bsp-light.bin`
 alongside the main glTF. It keeps BSP material UVs in channel 0, atlas UVs
 in channel 1, and diffuse RGB scales in channels 2 and 3. The importer uses

@@ -9,8 +9,17 @@ use crate::package::{ObjectRef, Package};
 use super::props;
 
 pub(crate) enum Lightmap {
-    Vertex { bgra: Vec<u8>, rgb_scale: [f32; 3] },
+    Vertex {
+        bgra: Vec<u8>,
+        rgb_scale: [f32; 3],
+        directional: Option<VertexCoefficients>,
+    },
     Texture(TextureLightmap),
+}
+
+pub(crate) struct VertexCoefficients {
+    pub bgra: [Vec<u8>; 3],
+    pub rgb_scales: [[f32; 3]; 3],
 }
 
 #[derive(Clone, Copy)]
@@ -87,16 +96,33 @@ pub(crate) fn read(pkg: &Package, data: &[u8], component: ObjectRef) -> Option<L
                 return None;
             }
             let (count, size) = inline_bulk(&mut r, 12)?;
-            r.skip(size as u64).ok()?; // Three directional coefficients per vertex.
-            r.skip(36).ok()?; // Directional RGB scales.
+            let samples = r.read_bytes(size).ok()?;
+            let mut rgb_scales = [[0.0; 3]; 3];
+            for value in rgb_scales.iter_mut().flatten() {
+                *value = r.read_f32().ok()?;
+            }
             let rgb_scale = read_vec(&mut r)?;
             let (simple_count, size) = inline_bulk(&mut r, 4)?;
             if count == 0 || count != simple_count {
                 return None;
             }
+            let directional = rgb_scales
+                .iter()
+                .flatten()
+                .all(|v| v.is_finite() && *v >= 0.0)
+                .then(|| {
+                    let mut bgra = std::array::from_fn(|_| Vec::with_capacity(count * 4));
+                    for vertex in samples.chunks_exact(12) {
+                        for (dst, src) in bgra.iter_mut().zip(vertex.chunks_exact(4)) {
+                            dst.extend_from_slice(src);
+                        }
+                    }
+                    VertexCoefficients { bgra, rgb_scales }
+                });
             Some(Lightmap::Vertex {
                 bgra: r.read_bytes(size).ok()?.to_vec(),
                 rgb_scale,
+                directional,
             })
         }
         2 => read_texture_lightmap(pkg, &mut r)?.map(Lightmap::Texture),

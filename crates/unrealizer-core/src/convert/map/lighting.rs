@@ -52,6 +52,15 @@ pub struct BakedLightBinding {
     pub uv_scale: [f32; 2],
     pub uv_bias: [f32; 2],
     pub rgb_scale: [f32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directional: Option<MeshDirectional>,
+}
+
+#[derive(Serialize)]
+pub struct MeshDirectional {
+    pub atlases: [String; 3],
+    pub rgb_scales: [[f32; 3]; 3],
+    pub uv_bias: [f32; 2],
 }
 
 #[derive(Serialize)]
@@ -61,18 +70,26 @@ pub enum BakedLightKind {
     Vertex,
 }
 
-#[derive(Default)]
 struct VertexPages {
+    prefix: String,
     page: usize,
     pixels: Vec<u8>,
 }
 
 impl VertexPages {
+    fn new(prefix: String) -> Self {
+        Self {
+            prefix,
+            page: 0,
+            pixels: Vec::new(),
+        }
+    }
+
     fn flush(&mut self, textures: &mut Vec<IrTexture>) -> Result<()> {
         if self.pixels.is_empty() {
             return Ok(());
         }
-        let mut texture = IrTexture::new(format!("ue3_vertex_{}", self.page));
+        let mut texture = IrTexture::new(format!("{}_{}", self.prefix, self.page));
         texture.srgb = false;
         self.pixels.resize(PAGE_SIZE * PAGE_SIZE * 4, 0);
         texture.push_mip(IrTextureMip::new(
@@ -100,7 +117,7 @@ impl VertexPages {
         }
         self.pixels.resize(offset + byte_count, 0);
         Ok((
-            format!("ue3_vertex_{}.png", self.page),
+            format!("{}_{}.png", self.prefix, self.page),
             [0.0, (offset / stride) as f32 / PAGE_SIZE as f32],
         ))
     }
@@ -268,7 +285,9 @@ pub(super) fn collect(
 ) -> Result<Option<MapBakedLighting>> {
     let mut bindings = Vec::new();
     let mut atlases = Atlases::default();
-    let mut pages = VertexPages::default();
+    let mut pages = VertexPages::new("ue3_vertex".into());
+    let mut coefficient_pages: [VertexPages; 3] =
+        std::array::from_fn(|i| VertexPages::new(format!("ue3_vertex_direction_{i}")));
     let mut lookup_uvs = vec![None; meshes.len()];
 
     for (actor_index, (actor, mesh_index)) in actors.iter().enumerate() {
@@ -286,7 +305,11 @@ pub(super) fn collect(
 
         let node = first_actor_node + actor_index;
         match lightmap::read(pkg, data, component) {
-            Some(Lightmap::Vertex { bgra, rgb_scale }) => {
+            Some(Lightmap::Vertex {
+                bgra,
+                rgb_scale,
+                directional,
+            }) => {
                 let count = bgra.len() / 4;
                 let vertices = &mesh.vertices;
                 let matches_mesh = count == vertices.len()
@@ -315,6 +338,19 @@ pub(super) fn collect(
                     lookup_uvs[mesh_index] = Some(uv_channel);
                 }
                 let (texture, uv_bias) = pages.add(&bgra, &mut atlases.textures)?;
+                let directional = if let Some(coefficients) = directional {
+                    let [a, b, c] = &mut coefficient_pages;
+                    let (a, bias) = a.add(&coefficients.bgra[0], &mut atlases.textures)?;
+                    let (b, _) = b.add(&coefficients.bgra[1], &mut atlases.textures)?;
+                    let (c, _) = c.add(&coefficients.bgra[2], &mut atlases.textures)?;
+                    Some(MeshDirectional {
+                        atlases: [a, b, c],
+                        rgb_scales: coefficients.rgb_scales,
+                        uv_bias: bias,
+                    })
+                } else {
+                    None
+                };
                 bindings.push(BakedLightBinding {
                     node,
                     texture,
@@ -323,6 +359,7 @@ pub(super) fn collect(
                     uv_scale: [1.0; 2],
                     uv_bias,
                     rgb_scale,
+                    directional,
                 });
             }
             Some(Lightmap::Texture(lm)) => {
@@ -333,6 +370,18 @@ pub(super) fn collect(
                 let Some(texture) = atlases.load(pkg, data, lm.texture) else {
                     continue;
                 };
+                let directional = lm.directional.and_then(|coefficients| {
+                    let [a, b, c] = coefficients;
+                    Some(MeshDirectional {
+                        atlases: [
+                            atlases.load(pkg, data, a.texture)?,
+                            atlases.load(pkg, data, b.texture)?,
+                            atlases.load(pkg, data, c.texture)?,
+                        ],
+                        rgb_scales: coefficients.map(|c| c.rgb_scale),
+                        uv_bias: lm.uv_bias,
+                    })
+                });
                 bindings.push(BakedLightBinding {
                     node,
                     texture,
@@ -341,6 +390,7 @@ pub(super) fn collect(
                     uv_scale: lm.uv_scale,
                     uv_bias: lm.uv_bias,
                     rgb_scale: lm.rgb_scale,
+                    directional,
                 });
             }
             None => {}
@@ -348,6 +398,9 @@ pub(super) fn collect(
     }
 
     pages.flush(&mut atlases.textures)?;
+    for page in &mut coefficient_pages {
+        page.flush(&mut atlases.textures)?;
+    }
     let bsp = preview_bsp(bsp.0, bsp.1, materials, |index| {
         atlases.load(pkg, data, index)
     });
@@ -483,7 +536,7 @@ mod tests {
 
     #[test]
     fn vertex_placements_use_distinct_rows_and_preserve_rgb() {
-        let mut pages = VertexPages::default();
+        let mut pages = VertexPages::new("ue3_vertex".into());
         let mut textures = Vec::new();
         let first = pages.add(&[1, 2, 3, 0, 4, 5, 6, 0], &mut textures).unwrap();
         let second = pages.add(&[7, 8, 9, 0], &mut textures).unwrap();

@@ -133,6 +133,31 @@ pub struct IrLight {
     pub lower_brightness: Option<f32>,
 }
 
+/// A placed gameplay or effects actor. References use one-based package export
+/// indices so links remain unique when several instances share a base name.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct IrMapActor {
+    pub id: u32,
+    pub name: String,
+    pub class: String,
+    pub location: [f32; 3],
+    /// Pitch, yaw, roll in Unreal rotation units (65536 per turn).
+    pub rotation: [i32; 3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub weapon: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lift: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub brush: Option<u32>,
+    /// Brush faces in world-space Unreal units, including the actor transform.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub brush_faces: Vec<Vec<[f32; 3]>>,
+}
+
 /// A level: world geometry, actors, and lights.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct IrLevel {
@@ -140,6 +165,7 @@ pub struct IrLevel {
     pub bsp: Vec<IrBspPoly>,
     pub actors: Vec<IrActor>,
     pub lights: Vec<IrLight>,
+    pub map_actors: Vec<IrMapActor>,
 }
 
 /// UE1/UE2 `EPolyFlags` that matter for export.

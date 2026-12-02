@@ -79,7 +79,73 @@ def _spotlight_ranges(gltf):
     return ranges
 
 
-def import_map(gltf_path, destination, *, save=False, baked_lighting=True):
+def _transparent_meshes(gltf):
+    materials = gltf.get('materials', [])
+    blended = {i for i, mat in enumerate(materials)
+               if mat.get('alphaMode') == 'BLEND'
+               or mat.get('extras', {}).get('unrealizer_ue3_blend') == 'additive'}
+    return {i for i, mesh in enumerate(gltf['meshes'])
+            if any(primitive.get('material') in blended for primitive in mesh['primitives'])}
+
+
+def _player_starts(editor, actors, start_class):
+    for source in actors:
+        if source['class'].lower() not in ('playerstart', 'utteamplayerstart'):
+            continue
+        pitch, yaw, roll = (value * (360.0 / 65536.0) for value in source['rotation'])
+        actor = editor.spawn_actor_from_class(
+            start_class, unreal.Vector(*source['location']),
+            unreal.Rotator(pitch=pitch, yaw=yaw, roll=roll))
+        if actor is None:
+            raise RuntimeError(f'Could not spawn player start {source["id"]}')
+        actor.set_actor_label(f'{source["name"]}_{source["id"]}')
+        yield actor
+
+
+def import_blocking_volumes(editor, actors, destination):
+    """Build hidden collision from the authored BlockingVolume faces."""
+    brushes = [actor for actor in actors
+               if actor['class'].lower() == 'blockingvolume' and actor.get('brush_faces')]
+    if not brushes:
+        return 0
+    path = destination + '/SM_UT3BlockingVolumes'
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        raise RuntimeError(f'Blocking-volume mesh already exists: {path}')
+    vertices = []
+    triangles = []
+    for brush in brushes:
+        for points in brush['brush_faces']:
+            first = len(vertices)
+            vertices.extend(unreal.Vector(*point) for point in points)
+            # Keep disconnected brush faces separate so intersecting volumes do not
+            # invalidate the mesh as non-manifold.
+            triangles.extend(unreal.IntVector(first, first + i, first + i + 1)
+                             for i in range(1, len(points) - 1))
+    data = unreal.GeometryScriptSimpleMeshBuffers()
+    data.vertices = vertices
+    data.uv0 = [unreal.Vector2D()] * len(vertices)  # StaticMesh build requires a UV channel.
+    data.triangles = triangles
+    dynamic_mesh = unreal.DynamicMesh()
+    dynamic_mesh.append_buffers_to_mesh(data)
+    options = unreal.GeometryScriptCreateNewStaticMeshAssetOptions()
+    options.collision_mode = unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE
+    mesh, _ = unreal.GeometryScript_NewAssetUtils.create_new_static_mesh_asset_from_mesh(
+        dynamic_mesh, path, options)
+    if mesh is None:
+        raise RuntimeError('Could not create blocking-volume collision')
+    mesh.get_editor_property('body_setup').set_editor_property('double_sided_geometry', True)
+    actor = editor.spawn_actor_from_class(unreal.StaticMeshActor, unreal.Vector())
+    actor.set_actor_label('UT3 Blocking Volumes')
+    component = actor.get_component_by_class(unreal.StaticMeshComponent)
+    component.set_static_mesh(mesh)
+    component.set_collision_profile_name('BlockAll')
+    component.set_visibility(False)
+    actor.set_actor_hidden_in_game(True)
+    return len(brushes)
+
+
+def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
+               directional_mesh_lighting=True, player_start_class=None):
     """Import into the open level and restore the map's UE3 settings."""
     gltf_path = Path(gltf_path).resolve()
     gltf = json.loads(gltf_path.read_text(encoding='utf-8'))
@@ -99,6 +165,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True):
         raise RuntimeError('Enable the Geometry Script plugin to import the source convex hulls')
 
     spot_ranges = _spotlight_ranges(gltf)
+    transparent = _transparent_meshes(gltf)
     shapes = {index: _convex_shapes(entry['hulls']) for index, entry in enumerate(modes)
               if entry['mode'] == 'convex'}
     editor = unreal.get_editor_subsystem(unreal.EditorActorSubsystem)
@@ -162,8 +229,12 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True):
             body.set_editor_property('collision_trace_flag', unreal.CollisionTraceFlag.CTF_USE_COMPLEX_AS_SIMPLE)
 
     disabled_count = 0
+    fallback_count = 0
     for index, component in by_node.items():
         mode = modes[nodes[index]]['mode']
+        if nodes[index] in transparent:
+            component.set_editor_property('disallow_nanite', True)
+            fallback_count += 1
         if index in disabled or mode == 'none':
             component.set_collision_profile_name('NoCollision')
             disabled_count += 1
@@ -190,10 +261,16 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True):
         helper = runpy.run_path(str(gltf_path.with_name('apply_ue_lightmaps.py')))
         atlas_assets = {}
         baked_count = helper['apply_baked_lighting'](
-            gltf_path.parent, destination, gltf, baked, by_node, atlas_assets=atlas_assets)
+            gltf_path.parent, destination, gltf, baked, by_node, atlas_assets=atlas_assets,
+            directional=directional_mesh_lighting)
         if 'bsp' in baked:
             bsp_count = helper['apply_bsp_lighting'](
                 gltf_path, destination, gltf, baked['bsp'], by_node, atlas_assets)
+
+    map_actors = sidecar.get('map_actors', [])
+    start_count = sum(1 for _ in _player_starts(
+        editor, map_actors, player_start_class or unreal.PlayerStart))
+    volume_count = import_blocking_volumes(editor, map_actors, destination)
 
     if save:
         levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
@@ -205,6 +282,9 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True):
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),
             'disabled_actors': disabled_count, 'additive_materials': len(additive_materials),
+            'transparent_actors_using_fallback': fallback_count,
+            'player_starts': start_count,
+            'blocking_volumes': volume_count,
             'spotlight_ranges': len(spots_by_node),
             'baked_lightmaps': baked_count,
             'bsp_lightmap_sections': bsp_count,

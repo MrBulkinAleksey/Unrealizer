@@ -217,6 +217,9 @@ pub fn run(
         "actors": actors,
         "report": closure.report,
     });
+    if !closure.level.map_actors.is_empty() {
+        manifest["map_actors"] = serde_json::json!(&closure.level.map_actors);
+    }
     if let Some(collision) = collision {
         manifest["collision"] = collision;
         manifest["transparent_materials"] = serde_json::json!(transparent_materials);

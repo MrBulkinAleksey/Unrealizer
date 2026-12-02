@@ -91,6 +91,7 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
         return uv
 
     coordinates = texcoords(channel, -970, 250)
+    lookup_uv = coordinates
     if kind in ('bsp', 'bsp_directional'):
         red_green = texcoords(2, -970, 425)
         blue = mask(texcoords(3, -1020, 575), 'r', -795, 570)
@@ -103,14 +104,45 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
         scaled = binary(unreal.MaterialExpressionMultiply, coordinates, scale, -735, 260)
         coordinates = binary(unreal.MaterialExpressionAdd, scaled, bias, -525, 255)
         gain = vector_param('AtlasRGBScale', _vector(1, 1, 1, 1), -105, 410, 8)
-    raw = sample('SourceAtlas', atlas, unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR, -350, 240)
+    is_vertex = kind.startswith('vertex')
+    linear_color = unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR
+
+    def decode_light(raw, gain, row):
+        decode = expression(unreal.MaterialExpressionPower, -110, row)
+        decode.set_editor_property('const_exponent', 2.2)
+        connect(raw, decode, 'Base')
+        light = binary(unreal.MaterialExpressionMultiply, decode, gain, 100, row)
+        if not is_vertex:
+            return light
+        # Decode each vertex's texel before interpolation across the triangle.
+        raw.set_editor_property('mip_value_mode', unreal.TextureMipValueMode.TMVM_MIP_LEVEL)
+        raw.set_editor_property('const_mip_value', 0)
+        raw.set_editor_property('automatic_view_mip_bias', False)
+        interpolator = expression(unreal.MaterialExpressionVertexInterpolator, 295, row)
+        connect(light, interpolator, 'VS')
+        return interpolator
+
+    def scalar(name, value, x, y):
+        param = expression(unreal.MaterialExpressionScalarParameter, x, y)
+        param.set_editor_property('parameter_name', name)
+        param.set_editor_property('default_value', value)
+        return param
+
+    raw = sample('SourceAtlas', atlas, linear_color, -350, 240)
     connect(coordinates, raw, 'Coordinates')
-    decode = expression(unreal.MaterialExpressionPower, -110, 270)
-    decode.set_editor_property('const_exponent', 2.2)
-    connect(raw, decode, 'Base')
-    irradiance = binary(unreal.MaterialExpressionMultiply, decode, gain, 100, 235)
+    if kind not in ('bsp', 'bsp_directional'):
+        gain = mask(gain, 'rgb', 10, 410)
+    irradiance = decode_light(raw, gain, 270)
+    # Basis columns match UT3's tangent-space base pass.
+    direction_weights = """
+float3 projected = saturate(float3(
+    0.816496581 * tangentNormal.y + 0.577350269 * tangentNormal.z,
+   -0.707106781 * tangentNormal.x - 0.408248290 * tangentNormal.y + 0.577350269 * tangentNormal.z,
+    0.707106781 * tangentNormal.x - 0.408248290 * tangentNormal.y + 0.577350269 * tangentNormal.z));
+float3 weights = projected * projected;
+"""
+    inputs = []
     if kind == 'bsp_directional':
-        linear_color = unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR
         # Instance overrides supply the authored normal and the three coefficient atlases.
         normal = sample('BspSourceNormal', atlas, linear_color, -770, -720)
         coefficients = []
@@ -118,12 +150,6 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
             entry = sample(f'DirectionalAtlas{i}', atlas, linear_color, -770, -520 + i * 120)
             connect(coordinates, entry, 'Coordinates')
             coefficients.append(entry)
-
-        def scalar(name, value, x, y):
-            param = expression(unreal.MaterialExpressionScalarParameter, x, y)
-            param.set_editor_property('parameter_name', name)
-            param.set_editor_property('default_value', value)
-            return param
 
         inputs = [
             ('Simple', irradiance),
@@ -133,23 +159,43 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
             *[(f'Coefficient{i}', entry) for i, entry in enumerate(coefficients)],
             *[(f'UV{i}', texcoords(i, -390, -545 + (i - 3) * 100)) for i in range(3, 8)],
         ]
-        directional = expression(unreal.MaterialExpressionCustom, 210, -480)
-        directional.set_editor_property('description', 'UT3 directional diffuse')
-        directional.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT3)
-        # Basis columns match UT3's tangent-space base pass. Each coefficient
-        # is RGB radiance, weighted by the squared positive normal projection.
-        directional.set_editor_property('code', """
+        code = """
 float3 tangentNormal = normalize(lerp(float3(0, 0, 1), NormalRGB * 2 - 1, HasNormal));
-float3 projected = saturate(float3(
-    0.816496581 * tangentNormal.y + 0.577350269 * tangentNormal.z,
-   -0.707106781 * tangentNormal.x - 0.408248290 * tangentNormal.y + 0.577350269 * tangentNormal.z,
-    0.707106781 * tangentNormal.x - 0.408248290 * tangentNormal.y + 0.577350269 * tangentNormal.z));
-float3 weights = projected * projected;
+""" + direction_weights + """
 float3 light0 = pow(Coefficient0, 2.2) * float3(UV3.y, UV4);
 float3 light1 = pow(Coefficient1, 2.2) * float3(UV5, UV6.x);
 float3 light2 = pow(Coefficient2, 2.2) * float3(UV6.y, UV7);
 return lerp(Simple, weights.x * light0 + weights.y * light1 + weights.z * light2, DirectionalAmount);
-""".strip())
+"""
+    elif kind.endswith('_directional'):
+        default_normal = unreal.load_asset('/Engine/EngineMaterials/DefaultNormal.DefaultNormal')
+        normal = sample('MeshSourceNormal', default_normal, unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL,
+                        -770, -720)
+        direction_bias = mask(
+            vector_param('DirectionalUVBias', _vector(0, 0, 0, 0), -1200, -180, 24),
+            'rg', -960, -180)
+        direction_uv = binary(unreal.MaterialExpressionAdd, scaled, direction_bias, -720, -180)
+        if is_vertex:
+            direction_uv = binary(unreal.MaterialExpressionAdd, lookup_uv, direction_bias, -500, -180)
+        inputs = [('Simple', irradiance), ('SourceNormal', normal),
+                  ('DirectionalAmount', scalar('MeshDirectionalAmount', 1.0, -440, -840))]
+        for i in range(3):
+            row = -525 + i * 120
+            entry = sample(f'DirectionalAtlas{i}', atlas, linear_color, -510, row)
+            connect(direction_uv, entry, 'Coordinates')
+            rgb_gain = mask(vector_param(f'DirectionalGain{i}', _vector(1, 1, 1, 1),
+                                         -770, row, 12 + i * 4), 'rgb', -290, row)
+            inputs.append((f'Light{i}', decode_light(entry, rgb_gain, row)))
+        code = """
+float3 tangentNormal = normalize(SourceNormal);
+""" + direction_weights + """
+return lerp(Simple, weights.x * Light0 + weights.y * Light1 + weights.z * Light2, DirectionalAmount);
+"""
+    if inputs:
+        directional = expression(unreal.MaterialExpressionCustom, 520, -480)
+        directional.set_editor_property('description', 'UT3 directional diffuse')
+        directional.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+        directional.set_editor_property('code', code.strip())
         custom_inputs = []
         for name, _ in inputs:
             custom_input = unreal.CustomInput()
@@ -159,15 +205,6 @@ return lerp(Simple, weights.x * light0 + weights.y * light1 + weights.z * light2
         for name, value in inputs:
             connect(value, directional, name)
         irradiance = directional
-    if kind == 'vertex':
-        # Read one texel at each vertex, decode there, then interpolate light
-        # over the triangle. Interpolating lookup UVs would mix unrelated texels.
-        raw.set_editor_property('mip_value_mode', unreal.TextureMipValueMode.TMVM_MIP_LEVEL)
-        raw.set_editor_property('const_mip_value', 0)
-        raw.set_editor_property('automatic_view_mip_bias', False)
-        interpolator = expression(unreal.MaterialExpressionVertexInterpolator, 295, 250)
-        connect(irradiance, interpolator, 'VS')
-        irradiance = interpolator
 
     color = sample('DiffuseTexture', diffuse, unreal.MaterialSamplerType.SAMPLERTYPE_COLOR, -420, -180)
     tint = vector_param('DiffuseTint', _vector(1, 1, 1, 1), -420, 20)
@@ -175,7 +212,8 @@ return lerp(Simple, weights.x * light0 + weights.y * light1 + weights.z * light2
     out = binary(unreal.MaterialExpressionMultiply, base, irradiance, 505, 50)
     if not materials.connect_material_property(out, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR):
         raise RuntimeError(f'Could not connect emissive color for {name}')
-    materials.recompile_material(mat)
+    if '-nullrhi' not in unreal.SystemLibrary.get_command_line().lower().split():
+        materials.recompile_material(mat)
     return mat
 
 
@@ -230,17 +268,26 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
     for i, coefficient in enumerate(directional_atlases):
         if not materials.set_material_instance_texture_parameter_value(instance, f'DirectionalAtlas{i}', coefficient):
             raise RuntimeError(f'Could not configure directional coefficient {i} on {path}')
-    if normal is not None and not materials.set_material_instance_texture_parameter_value(
-            instance, 'BspSourceNormal', normal):
-        raise RuntimeError(f'Could not configure the normal map on {path}')
-    if directional_atlases and not materials.set_material_instance_scalar_parameter_value(
-            instance, 'BspHasNormal', float(normal is not None)):
-        raise RuntimeError(f'Could not configure the normal source on {path}')
+    if directional_atlases:
+        bsp = master_key[0] == 'bsp_directional'
+        if not bsp:
+            normal = materials.get_material_instance_texture_parameter_value(original, 'NormalTexture')
+            if normal is not None and normal.get_editor_property(
+                    'compression_settings') != unreal.TextureCompressionSettings.TC_NORMALMAP:
+                normal = None
+        parameter = 'BspSourceNormal' if bsp else 'MeshSourceNormal'
+        if normal is not None and not materials.set_material_instance_texture_parameter_value(
+                instance, parameter, normal):
+            raise RuntimeError(f'Could not configure the normal map on {path}')
+        if bsp and not materials.set_material_instance_scalar_parameter_value(
+                instance, 'BspHasNormal', float(normal is not None)):
+            raise RuntimeError(f'Could not configure the normal source on {path}')
     materials.update_material_instance(instance)
     return instance
 
 
-def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atlas_assets=None):
+def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atlas_assets=None,
+                         directional=True):
     """Apply per-instance lightmaps and return the number of updated placements."""
     if manifest.get('version') != 1:
         raise ValueError('Unsupported Unrealizer baked lighting manifest')
@@ -264,6 +311,21 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
             raise ValueError(f'Invalid lightmap binding for glTF node {node}')
         seen.add(node)
         data = _placement_data(binding)
+        coefficient_files = ()
+        if directional and (coefficients := binding.get('directional')):
+            coefficient_files = tuple(coefficients['atlases'])
+            gains = coefficients['rgb_scales']
+            bias = coefficients['uv_bias']
+            pattern = (r'ue3_vertex_direction_[012]_\d+\.png' if kind == 'vertex'
+                       else r'ue3_atlas_\d+\.png')
+            if (len(coefficient_files) != 3 or any(not re.fullmatch(pattern, file) for file in coefficient_files)
+                    or len(gains) != 3 or any(len(gain) != 3 for gain in gains)
+                    or len(bias) != 2 or not all(math.isfinite(x) for gain in gains for x in gain)
+                    or not all(math.isfinite(x) for x in bias)):
+                raise ValueError(f'Invalid directional lightmap binding for glTF node {node}')
+            for gain in gains:
+                data.extend((*gain, 1.0))
+            data.extend((*bias, 0.0, 0.0))
         component = components[node]
         overrides = []
         for slot in range(component.get_num_materials()):
@@ -274,15 +336,20 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
             source = document_materials[source_index]
             if not _opaque_lit(source):
                 continue
-            master_key = (kind, channel, source.get('doubleSided', False))
-            key = (*master_key, filename, source_index)
+            mode = kind + '_directional' if coefficient_files else kind
+            master_key = (mode, channel, source.get('doubleSided', False))
+            key = (*master_key, filename, source_index, coefficient_files)
             if key not in instances:
-                if filename not in atlas_assets:
-                    atlas_assets[filename] = _atlas(tools, Path(folder) / 'lightmaps' / filename,
-                                                    destination, kind)
-                name = f'MI_{kind}_{channel}_{int(master_key[2])}_{Path(filename).stem}_{source_index}'
+                for file in (filename, *coefficient_files):
+                    if file not in atlas_assets:
+                        atlas_assets[file] = _atlas(tools, Path(folder) / 'lightmaps' / file,
+                                                   destination, kind)
+                name = f'MI_{mode}_{channel}_{int(master_key[2])}_{Path(filename).stem}_{source_index}'
+                if coefficient_files:
+                    name += '_' + '_'.join(Path(file).stem for file in coefficient_files)
                 instances[key] = _instance(tools, destination, name, master_key, original, source,
-                                           atlas_assets[filename])
+                                           atlas_assets[filename],
+                                           directional_atlases=[atlas_assets[file] for file in coefficient_files])
             overrides.append((slot, instances[key]))
         if overrides:
             component.modify()

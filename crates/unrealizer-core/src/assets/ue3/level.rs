@@ -12,10 +12,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::assets::common::{export_class_name, export_reader, PkgReader};
+use crate::assets::common::{export_class_name, export_reader, object_name, PkgReader};
 use crate::binary::Endianness;
 use crate::error::{ParseError, Result};
-use crate::ir::level::IrBspLightmap;
+use crate::ir::level::{IrBspLightmap, IrMapActor};
 use crate::ir::math::{rotate_by_axes, rotator_axes};
 use crate::ir::{IrActor, IrBspPoly, IrLevel, IrLight, IrLightKind};
 use crate::package::{ExportEntry, ObjectRef, Package};
@@ -261,6 +261,159 @@ fn read_actor_props(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<
         r.seek(end)?;
     }
     Ok(out)
+}
+
+fn is_map_actor_class(class: &str) -> bool {
+    let class = class.to_ascii_lowercase();
+    matches!(
+        class.as_str(),
+        "playerstart"
+            | "utteamplayerstart"
+            | "utweaponpickupfactory"
+            | "utteleporter"
+            | "teleporter"
+            | "liftcenter"
+            | "liftexit"
+            | "utjumpliftexit"
+            | "interpactor"
+            | "blockingvolume"
+            | "utslimevolume"
+            | "pathnode"
+            | "decalactor"
+            | "emitter"
+            | "utjumppad"
+            | "utdroppedpickup"
+    ) || [
+        "utammo_",
+        "utammopickup",
+        "utpickupfactory_",
+        "utarmorpickup_",
+    ]
+    .iter()
+    .any(|prefix| class.starts_with(prefix))
+}
+
+fn read_map_actor(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    id: u32,
+    class: String,
+) -> Result<IrMapActor> {
+    let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame_ue3(&mut r, export)?;
+    let mut actor = IrMapActor {
+        id,
+        name: export.object_name.clone(),
+        class,
+        location: [0.0; 3],
+        rotation: [0; 3],
+        tag: None,
+        weapon: None,
+        url: None,
+        lift: None,
+        brush: None,
+        brush_faces: Vec::new(),
+    };
+    let mut pivot = [0.0; 3];
+    let mut scale = 1.0;
+    let mut scale3d = [1.0; 3];
+    let mut collision_enabled = true;
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        if tag.is_type("BoolProperty") {
+            if is_blocking_collision_flag(&tag.name) {
+                collision_enabled &= props::read_bool_value(&tag)?;
+            }
+            continue;
+        }
+        let end = payload_end(&r, &tag)?;
+        match (tag.name.as_str(), tag.size) {
+            ("Location", 12) => actor.location = read_vec3(&mut r)?,
+            ("Rotation", 12) => actor.rotation = read_rot3(&mut r)?,
+            ("PrePivot", 12) => pivot = read_vec3(&mut r)?,
+            ("DrawScale", 4) => scale = r.read_f32()?,
+            ("DrawScale3D", 12) => scale3d = read_vec3(&mut r)?,
+            ("Tag", 8) if tag.is_type("NameProperty") => {
+                actor.tag = Some(props::read_fname_value(&mut r, pkg, &tag)?);
+            }
+            ("WeaponPickupClass", 4) if tag.is_type("ObjectProperty") => {
+                let reference = ObjectRef::from_raw(r.read_i32()?);
+                if reference != ObjectRef::Null {
+                    actor.weapon = Some(object_name(pkg, reference));
+                }
+            }
+            ("URL", size) if size >= 4 && tag.is_type("StrProperty") => {
+                // UE3 actor properties serialize the FString count as int32.
+                let mut value = crate::binary::BinaryReader::with_endianness(
+                    r.read_bytes(size as usize)?,
+                    if pkg.reverse_bytes {
+                        Endianness::Big
+                    } else {
+                        Endianness::Little
+                    },
+                );
+                actor.url = Some(crate::package::primitives::read_fstring_fixed(&mut value)?);
+            }
+            ("MyLift" | "MyLiftCenter" | "Brush", 4) if tag.is_type("ObjectProperty") => {
+                if let ObjectRef::Export(index) = ObjectRef::from_raw(r.read_i32()?) {
+                    if tag.name == "Brush" {
+                        actor.brush = Some(index + 1);
+                    } else {
+                        actor.lift = Some(index + 1);
+                    }
+                }
+            }
+            _ => {}
+        }
+        r.seek(end)?;
+    }
+    if actor.location.iter().any(|value| !value.is_finite()) {
+        return Err(ParseError::InvalidData {
+            offset: r.pos(),
+            message: "non-finite actor location".into(),
+        });
+    }
+    let model = actor
+        .brush
+        .and_then(|id| pkg.exports.get((id - 1) as usize))
+        .filter(|model| collision_enabled && export_class_name(pkg, model) == "Model");
+    if let Some(model) = model {
+        match read_ue3_model_polys(pkg, model, data) {
+            Ok(polys) => {
+                let [pitch, yaw, roll] = actor.rotation;
+                let axes = rotator_axes(pitch, yaw, roll);
+                let mirrored = scale * scale3d.iter().product::<f32>() < 0.0;
+                actor.brush_faces = polys
+                    .into_iter()
+                    .filter_map(|poly| {
+                        let mut points: Vec<_> = poly
+                            .vertices
+                            .into_iter()
+                            .map(|point| {
+                                let local = std::array::from_fn(|i| {
+                                    (point[i] - pivot[i]) * scale * scale3d[i]
+                                });
+                                let rotated = rotate_by_axes(&axes, local);
+                                std::array::from_fn(|i| rotated[i] + actor.location[i])
+                            })
+                            .collect();
+                        if mirrored {
+                            points.reverse();
+                        }
+                        points
+                            .iter()
+                            .flatten()
+                            .all(|value| value.is_finite())
+                            .then_some(points)
+                    })
+                    .collect();
+            }
+            Err(error) => {
+                tracing::warn!(actor = %actor.name, %error, "could not read UE3 brush faces")
+            }
+        }
+    }
+    Ok(actor)
 }
 
 fn axes_to_rotator(xa: [f32; 3], ya: [f32; 3], za: [f32; 3]) -> [i32; 3] {
@@ -1134,9 +1287,23 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
     let mut light_components: HashMap<i32, LightComponentProps> = HashMap::new();
     let mut light_by_outer: HashMap<usize, i32> = HashMap::new();
     let mut candidate_light_actors: HashSet<usize> = HashSet::new();
+    let mut map_actors = Vec::new();
 
     for (idx, export) in pkg.exports.iter().enumerate() {
         let class = export_class_name(pkg, export);
+        if is_map_actor_class(&class)
+            && matches!(export.outer, ObjectRef::Export(i)
+                if pkg.exports.get(i as usize)
+                    .is_some_and(|outer| export_class_name(pkg, outer) == "Level"))
+            && !export.object_name.starts_with("Default__")
+        {
+            match read_map_actor(pkg, export, data, idx as u32 + 1, class.clone()) {
+                Ok(actor) => map_actors.push(actor),
+                Err(error) => {
+                    tracing::warn!(actor = %export.object_name, %error, "could not read UE3 map actor")
+                }
+            }
+        }
         if class.eq_ignore_ascii_case("StaticMeshComponent") {
             if export.flags & RF_COMPONENT_TEMPLATE_NAME != 0 {
                 continue;
@@ -1406,6 +1573,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         bsp,
         actors,
         lights,
+        map_actors,
     })
 }
 
