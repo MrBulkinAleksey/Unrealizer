@@ -685,6 +685,7 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
                 1.0,
             ],
             texture: None,
+            normal_map: None,
             masked: false,
             one_sided: false,
         })
@@ -693,6 +694,7 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
         name: "Too thin".into(),
         base_color: [0.9, 0.15, 0.15, 1.0],
         texture: None,
+        normal_map: None,
         masked: false,
         one_sided: false,
     });

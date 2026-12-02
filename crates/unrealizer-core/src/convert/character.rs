@@ -2,7 +2,9 @@
 
 use crate::assets::common::export_class_name;
 use crate::assets::common::object_name;
+use crate::assets::ue3::material::Channel;
 use crate::assets::{ue1, ue2, ue3};
+use crate::convert::map::{package_search_dirs, ue3_texture, PackageSearch};
 use crate::error::Result;
 use crate::ir::closure::{CharacterClosure, CharacterSource, ClosureManifestEntry};
 use crate::ir::material::translate_legacy_to_pbr;
@@ -95,7 +97,8 @@ pub fn resolve_ue2_slots_from_search(
 
 /// Load a named UE3 skeletal mesh (first one when `mesh_name` is `None`),
 /// every `AnimSet` in the package whose tracks all name bones of the mesh's
-/// skeleton, and each slot's diffuse texture found through its material.
+/// skeleton, and each slot's diffuse and normal textures. Materials and textures
+/// can come from the package itself or from neighboring cooked packages.
 /// A weapon package holds several meshes (1P, 3P, pickup) and anim sets for
 /// each, plus the 1P arms' sets, which this filter leaves out.
 pub fn load_ue3_closure(
@@ -161,23 +164,25 @@ pub fn load_ue3_closure(
         ));
     }
 
-    // Slots hold material references; swap in each material's diffuse
-    // texture, and keep its normal map.
-    closure.normal_textures = closure
-        .character
-        .mesh
-        .materials
-        .iter()
-        .map(|slot| {
-            let normal = ue3::material::normal_texture(pkg, data, slot.texture_ref)?;
-            let name = object_name(pkg, ObjectRef::from_raw(normal));
-            pkg.texture_by_name(&name, data).ok()?.to_gltf_normal()
-        })
-        .collect();
-    for slot in &mut closure.character.mesh.materials {
-        slot.texture_ref = ue3::material::diffuse_texture(pkg, data, slot.texture_ref).unwrap_or(0);
+    let search_dirs = pkg
+        .source_dir
+        .as_deref()
+        .map_or_else(Vec::new, |dir| package_search_dirs(dir, &[]));
+    let mut search = PackageSearch::new(search_dirs);
+    for i in 0..closure.character.mesh.materials.len() {
+        let reference = ObjectRef::from_raw(closure.character.mesh.materials[i].texture_ref);
+        let (name, diffuse) = ue3_texture(reference, (pkg, data), &mut search, Channel::Diffuse);
+        let (_, normal) = ue3_texture(reference, (pkg, data), &mut search, Channel::Normal);
+        record_slot_texture(
+            &mut closure,
+            i,
+            name.unwrap_or_else(|| object_name(pkg, reference)),
+            diffuse,
+        );
+        closure
+            .normal_textures
+            .push(normal.and_then(|texture| texture.to_gltf_normal()));
     }
-    resolve_slot_textures(&mut closure, pkg, data, &[]);
     Ok(closure)
 }
 
@@ -508,7 +513,8 @@ fn resolve_slot_textures(
     closure.textures = Vec::with_capacity(slot_count);
     closure.materials = Vec::with_capacity(slot_count);
 
-    for (i, slot) in closure.character.mesh.materials.iter().enumerate() {
+    for i in 0..slot_count {
+        let slot = &closure.character.mesh.materials[i];
         let mut tex_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
         let mut resolved = resolve_texture(&tex_name, pkg, data, skin_packages);
         // UC2 meshes keep no skin reference (the character class assigns it),
@@ -526,34 +532,43 @@ fn resolve_slot_textures(
                 }
             }
         }
-        let status = if resolved.is_some() {
-            "resolved"
-        } else {
-            "unresolved"
-        };
-        closure.manifest.entries.push(ClosureManifestEntry {
-            source_name: tex_name.clone(),
-            source_class: "Texture".into(),
-            required: false,
-            target_name: resolved.as_ref().map(|t| t.name.clone()),
-            status: status.into(),
-        });
-        let mut material = translate_legacy_to_pbr(
-            &format!("slot_{i}_{tex_name}"),
-            resolved.clone(),
-            None,
-            None,
-            slot.poly_flags,
-            false,
-        );
-        if material.base_color_map.is_none() && !tex_name.starts_with('<') {
-            material.base_color_map = Some(tex_name);
-        }
-        closure.report.defaulted("roughness 0.8");
-        closure.report.defaulted("metallic 0.0");
-        closure.materials.push(Some(material));
-        closure.textures.push(resolved);
+        record_slot_texture(closure, i, tex_name, resolved);
     }
+}
+
+fn record_slot_texture(
+    closure: &mut CharacterClosure,
+    slot_index: usize,
+    texture_name: String,
+    texture: Option<IrTexture>,
+) {
+    let status = if texture.is_some() {
+        "resolved"
+    } else {
+        "unresolved"
+    };
+    closure.manifest.entries.push(ClosureManifestEntry {
+        source_name: texture_name.clone(),
+        source_class: "Texture".into(),
+        required: false,
+        target_name: texture.as_ref().map(|t| t.name.clone()),
+        status: status.into(),
+    });
+    let mut material = translate_legacy_to_pbr(
+        &format!("slot_{slot_index}_{texture_name}"),
+        texture.clone(),
+        None,
+        None,
+        closure.character.mesh.materials[slot_index].poly_flags,
+        false,
+    );
+    if material.base_color_map.is_none() && !texture_name.starts_with('<') {
+        material.base_color_map = Some(texture_name);
+    }
+    closure.report.defaulted("roughness 0.8");
+    closure.report.defaulted("metallic 0.0");
+    closure.materials.push(Some(material));
+    closure.textures.push(texture);
 }
 
 fn resolve_texture(

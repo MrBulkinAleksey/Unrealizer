@@ -35,12 +35,20 @@ impl ViewImage {
     }
 }
 
+/// A tangent-space normal map with a linear image and an XY strength.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ViewNormalMap {
+    pub image: Arc<ViewImage>,
+    pub scale: f32,
+}
+
 /// One material slot as the viewer shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ViewMaterial {
     pub name: String,
     pub base_color: [f32; 4],
     pub texture: Option<Arc<ViewImage>>,
+    pub normal_map: Option<ViewNormalMap>,
     /// Cut out texels below alpha 0.5 (masked materials).
     pub masked: bool,
     /// Hide faces whose normal points away from the camera (map builder
@@ -54,6 +62,7 @@ impl ViewMaterial {
             name: name.into(),
             base_color: slot_color(slot),
             texture: None,
+            normal_map: None,
             masked: false,
             one_sided: false,
         }
@@ -129,6 +138,20 @@ pub struct Spawn {
 }
 
 impl ViewMesh {
+    pub(crate) fn with_normal_maps(mut self, textures: &[Option<IrTexture>]) -> Self {
+        for (material, texture) in self.materials.iter_mut().zip(textures) {
+            material.normal_map =
+                texture
+                    .as_ref()
+                    .and_then(ViewImage::from_ir)
+                    .map(|image| ViewNormalMap {
+                        image: Arc::new(image),
+                        scale: 1.0,
+                    });
+        }
+        self
+    }
+
     /// Convert an IR mesh. `textures` holds optional per-slot skins.
     pub fn from_ir(
         mesh: &IrSkeletalMesh,

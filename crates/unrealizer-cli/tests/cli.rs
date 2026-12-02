@@ -1135,6 +1135,72 @@ fn convert_to_gltf_writes_a_ue2_static_mesh_folder() {
 }
 
 #[test]
+fn ut3_krall_resolves_neighboring_textures_in_convert_and_viewer() {
+    let Some(package_dir) =
+        unrealizer_core::test_support::test_assets_dir(env!("CARGO_MANIFEST_DIR"))
+    else {
+        return;
+    };
+    let cine = package_dir.join("CH_Krall_Cine.upk");
+    if !cine.is_file() || !package_dir.join("CH_Krall_Male.upk").is_file() {
+        return;
+    }
+
+    let asset = "SK_CH_Krall_Cine_Male01";
+    let output = temp_file("ut3-krall-textures");
+    let result = Command::new(bin())
+        .current_dir(&package_dir)
+        .args(["convert", "CH_Krall_Cine.upk", "--asset", asset, "-o"])
+        .arg(&output)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+
+    let gltf: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join(format!("{asset}.gltf"))).unwrap())
+            .unwrap();
+    let materials = gltf["materials"].as_array().unwrap();
+    assert_eq!(materials.len(), 2);
+    assert_eq!(gltf["images"].as_array().unwrap().len(), 4);
+
+    let view = unrealizer_viewer::loaders::load(
+        &cine,
+        Some(&unrealizer_viewer::loaders::PackageEntry {
+            name: asset.into(),
+            class: "SkeletalMesh".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(view.name, asset);
+    assert_eq!(view.materials.len(), materials.len());
+    for (slot, part) in ["MBody", "MHead"].into_iter().enumerate() {
+        let material = &materials[slot];
+        let base_color = &material["pbrMetallicRoughness"]["baseColorTexture"];
+        for (reference, channel) in [(base_color, 'D'), (&material["normalTexture"], 'N')] {
+            let texture = reference["index"].as_u64().unwrap() as usize;
+            let image = gltf["textures"][texture]["source"].as_u64().unwrap() as usize;
+            let uri = gltf["images"][image]["uri"].as_str().unwrap();
+            let expected = format!("T_CH_Krall_{part}01_{channel}01_V01_SK1");
+            assert_eq!(uri, format!("textures/{expected}.png"));
+            assert!(output.join(uri).is_file());
+            if channel == 'D' {
+                let preview = view.materials[slot].texture.as_ref().unwrap();
+                assert_eq!(preview.name, expected);
+                assert_eq!((preview.width, preview.height), (1024, 1024));
+            } else {
+                let preview = &view.materials[slot].normal_map.as_ref().unwrap().image;
+                assert_eq!(preview.name, expected);
+                assert_eq!((preview.width, preview.height), (1024, 1024));
+            }
+        }
+    }
+}
+
+#[test]
 fn convert_to_gltf_writes_a_ue3_static_mesh_with_collision() {
     // A UT3 (v512) static mesh: 12 render triangles, 12 kDOP collision
     // triangles, and its RB_BodySetup convex hull (8 corners, 12 triangles)
@@ -1196,6 +1262,9 @@ fn convert_to_gltf_writes_a_ue3_static_mesh_with_collision() {
     for (r, h) in bounds(0).iter().flatten().zip(bounds(1).iter().flatten()) {
         assert!((r - h).abs() < 0.001, "render {r} vs hull {h}");
     }
+    let view = unrealizer_viewer::loaders::load(&source, None).unwrap();
+    assert_eq!(view.name, "TexPropCube_Dup");
+    assert_eq!(view.triangle_count(), 12);
 }
 
 #[test]

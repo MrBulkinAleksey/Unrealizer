@@ -12,13 +12,16 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context};
 use glam::{Mat4, Vec3};
 use unrealizer_core::assets::common::export_class_name;
-use unrealizer_core::assets::{ue1, ue2, ue3};
-use unrealizer_core::convert::character::load_ue2_closure;
+use unrealizer_core::assets::{ue1, ue2};
+use unrealizer_core::convert::character::{load_ue2_closure, load_ue3_closure};
+use unrealizer_core::convert::map::{default_search_dirs, load_ue3_static_mesh, PackageSearch};
 use unrealizer_core::ir::closure::CharacterSource;
 use unrealizer_core::ir::IrCharacter;
 use unrealizer_core::package::{EngineGeneration, Package};
 
-use crate::scene::{AssetKind, ViewBone, ViewImage, ViewMaterial, ViewMesh, ViewSection};
+use crate::scene::{
+    AssetKind, ViewBone, ViewImage, ViewMaterial, ViewMesh, ViewNormalMap, ViewSection,
+};
 
 /// File extensions the content browser lists.
 pub const BROWSABLE_EXTENSIONS: &[&str] = &[
@@ -114,6 +117,7 @@ pub fn view_closure(
         source.into(),
         &closure.textures,
     )
+    .with_normal_maps(&closure.normal_textures)
 }
 
 fn from_character(
@@ -200,14 +204,44 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
             }
         }
         EngineGeneration::Ue3 => {
-            let character = ue3::read_character(&pkg, &data)
-                .with_context(|| format!("no readable mesh in {}", path.display()))?;
-            Ok(from_character(
-                &character,
-                AssetKind::Character,
-                source,
-                &[],
-            ))
+            let mesh_name = object.map(|entry| entry.name.as_str());
+            if wants_static
+                || (object.is_none()
+                    && !pkg
+                        .exports
+                        .iter()
+                        .any(|export| export_class_name(&pkg, export) == "SkeletalMesh"))
+            {
+                let name = mesh_name
+                    .or_else(|| {
+                        pkg.exports
+                            .iter()
+                            .find(|export| export_class_name(&pkg, export) == "StaticMesh")
+                            .map(|export| export.object_name.as_str())
+                    })
+                    .with_context(|| format!("no readable mesh in {}", path.display()))?;
+                let mut search = PackageSearch::new(default_search_dirs(path, &[]));
+                let closure = load_ue3_static_mesh(&pkg, &data, name, &mut search)?;
+                return Ok(ViewMesh::from_ir(
+                    &closure.mesh,
+                    AssetKind::StaticMesh,
+                    source,
+                    &closure.textures,
+                )
+                .with_normal_maps(&closure.normal_textures));
+            }
+            let closure = load_ue3_closure(
+                CharacterSource::Ue3Package {
+                    path: path.display().to_string(),
+                    package_name: file_label(path),
+                    object_name: mesh_name.map(str::to_string),
+                },
+                &pkg,
+                &data,
+                mesh_name,
+            )
+            .with_context(|| format!("no readable skeletal mesh in {}", path.display()))?;
+            Ok(view_closure(&closure, source))
         }
         EngineGeneration::Ue4 | EngineGeneration::Ue5 => load_ue45(path, object, source),
     }
@@ -297,7 +331,7 @@ pub(crate) fn imported_texture_packages(path: &Path, pkg: &Package) -> Vec<PathB
 /// mesh in world space, sharing the map's texture slots (so each texture
 /// uploads once however many actors use it).
 fn load_map(path: &Path, pkg: &Package, data: &[u8], source: String) -> anyhow::Result<ViewMesh> {
-    use unrealizer_core::convert::map::{default_search_dirs, load_map, PackageSearch};
+    use unrealizer_core::convert::map::load_map;
     use unrealizer_core::ir::math::rotator_axes;
 
     let mut search = PackageSearch::new(default_search_dirs(path, &[]));
@@ -447,6 +481,16 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             let texture = pbr
                 .base_color_texture()
                 .and_then(|t| images.get(t.texture().source().index()).cloned().flatten());
+            let normal_map = m
+                .normal_texture()
+                .filter(|t| t.tex_coord() == 0)
+                .and_then(|t| {
+                    let image = images.get(t.texture().source().index())?.clone()?;
+                    Some(ViewNormalMap {
+                        image,
+                        scale: t.scale(),
+                    })
+                });
             ViewMaterial {
                 name: m
                     .name()
@@ -454,6 +498,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                     .unwrap_or_else(|| format!("Material {i}")),
                 base_color: pbr.base_color_factor(),
                 texture,
+                normal_map,
                 masked: matches!(m.alpha_mode(), gltf::material::AlphaMode::Mask),
                 one_sided: false,
             }

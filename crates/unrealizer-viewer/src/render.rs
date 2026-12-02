@@ -172,7 +172,7 @@ struct GpuModel {
     model_bind: wgpu::BindGroup,
     materials: Vec<wgpu::BindGroup>,
     sections: Vec<(usize, u32, u32)>,
-    wire: Option<(wgpu::Buffer, u32)>,
+    wire: Option<Vec<(wgpu::Buffer, u32)>>,
 }
 
 struct Targets {
@@ -269,26 +269,28 @@ impl ViewportRenderer {
             label: Some("model"),
             entries: &[uniform_entry(0, vf)],
         });
+        let texture_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("material"),
             entries: &[
                 uniform_entry(0, vf),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
+                texture_entry(1),
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                texture_entry(3),
             ],
         });
 
@@ -325,6 +327,7 @@ impl ViewportRenderer {
                 height: 1,
                 pixels: vec![255; 4],
             },
+            wgpu::TextureFormat::Rgba8UnormSrgb,
         );
 
         let mesh_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -514,12 +517,21 @@ impl ViewportRenderer {
         for (gpu, m) in self.models.iter_mut().zip(visible) {
             let vertices = mesh_vertices(&m.mesh, m.pose.as_deref());
             queue.write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(&vertices));
-            gpu.wire = line_buffer(
-                device,
-                &wire_vertices(&m.mesh, m.transform, m.pose.as_deref()),
-            );
+            gpu.wire = None;
         }
         self.rebuild_bones(device, scene);
+    }
+
+    fn sync_wire(&mut self, device: &wgpu::Device, scene: &Scene, mode: ViewMode) {
+        if !mode.draws_wire() {
+            return;
+        }
+        let visible = scene.models().iter().filter(|model| model.visible);
+        for (gpu, model) in self.models.iter_mut().zip(visible) {
+            gpu.wire.get_or_insert_with(|| {
+                wire_buffers(device, &model.mesh, model.transform, model.pose.as_deref())
+            });
+        }
     }
 
     fn upload_model(
@@ -568,17 +580,19 @@ impl ViewportRenderer {
             .materials
             .iter()
             .map(|m| {
-                let view = m
-                    .texture
-                    .as_ref()
-                    .map(|img| upload_image(device, queue, img));
+                let view = m.texture.as_ref().map(|img| {
+                    upload_image(device, queue, img, wgpu::TextureFormat::Rgba8UnormSrgb)
+                });
+                let normal = m.normal_map.as_ref().map(|map| {
+                    upload_image(device, queue, &map.image, wgpu::TextureFormat::Rgba8Unorm)
+                });
                 let uniform = MaterialUniform {
                     base_color: m.base_color,
                     flags: [
                         view.is_some() as u32 as f32,
                         m.masked as u32 as f32,
                         m.one_sided as u32 as f32,
-                        0.0,
+                        m.normal_map.as_ref().map_or(0.0, |map| map.scale),
                     ],
                 };
                 let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -604,12 +618,17 @@ impl ViewportRenderer {
                             binding: 2,
                             resource: wgpu::BindingResource::Sampler(&self.sampler),
                         },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::TextureView(
+                                normal.as_ref().unwrap_or(&self.white),
+                            ),
+                        },
                     ],
                 })
             })
             .collect();
 
-        let wire = wire_vertices(mesh, transform, pose);
         GpuModel {
             vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("vertices"),
@@ -624,7 +643,7 @@ impl ViewportRenderer {
             model_bind,
             materials,
             sections,
-            wire: line_buffer(device, &wire),
+            wire: None,
         }
     }
 
@@ -649,6 +668,7 @@ impl ViewportRenderer {
         let queue = &state.queue;
         let size = [size[0].clamp(1, 8192), size[1].clamp(1, 8192)];
         self.sync_scene(device, queue, scene);
+        self.sync_wire(device, scene, options.mode);
         let resized = self.ensure_targets(device, size);
 
         let aspect = size[0] as f32 / size[1] as f32;
@@ -776,7 +796,7 @@ impl ViewportRenderer {
             if options.mode.draws_wire() {
                 pass.set_pipeline(&self.line_pipeline);
                 for m in &self.models {
-                    if let Some((buf, count)) = &m.wire {
+                    for (buf, count) in m.wire.iter().flatten() {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         pass.draw(0..*count, 0..1);
                     }
@@ -806,6 +826,7 @@ impl ViewportRenderer {
     ) -> Vec<u8> {
         let size = [size[0].max(1), size[1].max(1)];
         self.sync_scene(device, queue, scene);
+        self.sync_wire(device, scene, options.mode);
         let full = camera.view_proj(size[0] as f32 / size[1] as f32);
         let tile = CAPTURE_TILE.min(device.limits().max_texture_dimension_2d);
         let mut out = vec![0u8; size[0] as usize * size[1] as usize * 4];
@@ -905,6 +926,7 @@ fn upload_image(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     image: &ViewImage,
+    format: wgpu::TextureFormat,
 ) -> wgpu::TextureView {
     let mips = mip_chain(image);
     let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -917,7 +939,7 @@ fn upload_image(
         mip_level_count: mips.len() as u32,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        format,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
@@ -1041,20 +1063,40 @@ fn mesh_vertices(mesh: &ViewMesh, pose: Option<&Pose>) -> Vec<MeshVertex> {
         .collect()
 }
 
-fn line_buffer(device: &wgpu::Device, lines: &[LineVertex]) -> Option<(wgpu::Buffer, u32)> {
-    (!lines.is_empty()).then(|| {
-        (
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("lines"),
-                contents: bytemuck::cast_slice(lines),
+fn wire_buffers(
+    device: &wgpu::Device,
+    mesh: &ViewMesh,
+    transform: Mat4,
+    pose: Option<&Pose>,
+) -> Vec<(wgpu::Buffer, u32)> {
+    // Each triangle emits three pairs of line vertices. Keep complete triangles
+    // together and stay within the device's buffer and draw-count limits.
+    let bytes_per_triangle = (6 * std::mem::size_of::<LineVertex>()) as u64;
+    let triangles_per_buffer = (device.limits().max_buffer_size / bytes_per_triangle)
+        .min(u64::from(u32::MAX / 6)) as usize;
+    mesh.indices
+        .chunks(3 * triangles_per_buffer)
+        .filter_map(|indices| {
+            let lines = wire_vertices(mesh, indices, transform, pose);
+            if lines.is_empty() {
+                return None;
+            }
+            let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("wireframe lines"),
+                contents: bytemuck::cast_slice(&lines),
                 usage: wgpu::BufferUsages::VERTEX,
-            }),
-            lines.len() as u32,
-        )
-    })
+            });
+            Some((buffer, lines.len() as u32))
+        })
+        .collect()
 }
 
-fn wire_vertices(mesh: &ViewMesh, transform: Mat4, pose: Option<&Pose>) -> Vec<LineVertex> {
+fn wire_vertices(
+    mesh: &ViewMesh,
+    indices: &[u32],
+    transform: Mat4,
+    pose: Option<&Pose>,
+) -> Vec<LineVertex> {
     let color = [0.55, 0.78, 1.0, 0.85];
     let positions = pose.map_or(&mesh.positions, |p| &p.positions);
     let n = positions.len().min(mesh.positions.len()) as u32;
@@ -1063,8 +1105,8 @@ fn wire_vertices(mesh: &ViewMesh, transform: Mat4, pose: Option<&Pose>) -> Vec<L
             .transform_point3(Vec3::from(positions[i as usize]))
             .to_array()
     };
-    let mut out = Vec::with_capacity(mesh.indices.len() * 2);
-    for tri in mesh.indices.chunks_exact(3) {
+    let mut out = Vec::with_capacity(indices.len() * 2);
+    for tri in indices.chunks_exact(3) {
         if tri.iter().any(|&i| i >= n) {
             continue;
         }

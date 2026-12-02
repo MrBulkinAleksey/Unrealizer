@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::assets::common::export_class_name;
+use crate::assets::ue3::material::{channel_source, Channel, ChannelSource};
 use crate::assets::{level, ue1};
 use crate::error::{ParseError, Result};
 use crate::ir::fidelity::FidelityReport;
@@ -271,18 +272,9 @@ pub fn load_ue3_static_mesh(
     for slot in &closure.mesh.materials {
         let material_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
         let material_ref = ObjectRef::from_raw(slot.texture_ref);
-        let (texture_name, resolved) = ue3_texture(
-            material_ref,
-            (pkg, data),
-            search,
-            ue3::material::diffuse_texture,
-        );
-        let (_, normal) = ue3_texture(
-            material_ref,
-            (pkg, data),
-            search,
-            ue3::material::normal_texture,
-        );
+        let (texture_name, resolved) =
+            ue3_texture(material_ref, (pkg, data), search, Channel::Diffuse);
+        let (_, normal) = ue3_texture(material_ref, (pkg, data), search, Channel::Normal);
         closure
             .normal_textures
             .push(normal.and_then(|n| n.to_gltf_normal()));
@@ -304,15 +296,15 @@ pub fn load_ue3_static_mesh(
 }
 
 /// Follow UE3 material or texture reference `r` (a reference inside package
-/// `map`) across packages to the texture `pick` names in each material
+/// `map`) across packages to the texture selected by the material channel
 /// (diffuse or normal): `(texture name if one was named, decoded texture)`.
-fn ue3_texture(
+pub(crate) fn ue3_texture(
     r: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
-    pick: fn(&Package, &[u8], i32) -> Option<i32>,
+    channel: Channel,
 ) -> (Option<String>, Option<IrTexture>) {
-    ue3_texture_in(None, r, map, search, pick)
+    ue3_texture_in(None, r, map, search, channel)
 }
 
 fn ue3_texture_in(
@@ -320,13 +312,13 @@ fn ue3_texture_in(
     r: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
-    pick: fn(&Package, &[u8], i32) -> Option<i32>,
+    channel: Channel,
 ) -> (Option<String>, Option<IrTexture>) {
     let tfc_dirs = search.dirs().to_vec();
     let mut ctx: Option<String> = initial_ctx.map(str::to_string);
     let mut r = r;
     let mut texture_name = None;
-    for _ in 0..8 {
+    for step in 0..8 {
         let Some((owner, index)) = locate(ctx.as_deref(), r, map, search) else {
             break;
         };
@@ -336,27 +328,33 @@ fn ue3_texture_in(
         let Some(export) = p.exports.get(index) else {
             break;
         };
-        if export_class_name(p, export).starts_with("Texture") {
+        let class = export_class_name(p, export);
+        if class.starts_with("Texture") {
+            if step == 0 && channel == Channel::Normal {
+                break;
+            }
             texture_name = Some(export.object_name.clone());
             let dir_refs: Vec<&Path> = tfc_dirs.iter().map(PathBuf::as_path).collect();
-            let decoded = if export_class_name(p, export).eq_ignore_ascii_case("Texture2D") {
+            let decoded = if class.eq_ignore_ascii_case("Texture2D") {
                 crate::assets::ue3::texture::read_texture_with_tfc(d, p, index, &dir_refs).ok()
             } else {
                 crate::assets::read_texture(d, p, index).ok()
             };
             return (texture_name, decoded);
         }
-        match pick(p, d, index as i32 + 1) {
-            Some(next) => {
+        let next = match channel_source(p, d, index as i32 + 1, channel, 0) {
+            Some(ChannelSource::Texture(next)) => {
                 texture_name = Some(crate::assets::common::object_name(
                     p,
                     ObjectRef::from_raw(next),
                 ));
-                ctx = owner;
-                r = ObjectRef::from_raw(next);
+                next
             }
+            Some(ChannelSource::ImportedParent(parent)) => parent,
             None => break,
-        }
+        };
+        ctx = owner;
+        r = ObjectRef::from_raw(next);
     }
     (texture_name, None)
 }
@@ -587,13 +585,7 @@ impl Ue3SlotTable {
             .map(|(p, _)| p)
             .unwrap_or(map.0);
         let fallback_name = crate::assets::common::object_name(ctx_pkg, mat_ref);
-        let (tex_name, mut resolved) = ue3_texture_in(
-            ctx,
-            mat_ref,
-            map,
-            search,
-            crate::assets::ue3::material::diffuse_texture,
-        );
+        let (tex_name, mut resolved) = ue3_texture_in(ctx, mat_ref, map, search, Channel::Diffuse);
         let slot = self.materials.len();
         if let Some(tex) = resolved.as_mut() {
             tex.name = self.unique_name(&tex.name, slot);
@@ -1967,11 +1959,22 @@ fn newell_normal(points: &[[f32; 3]]) -> [f32; 3] {
 /// Search directories for a map: the extras, the map's own folder, then the
 /// game folders beside it (`Textures`, `System`, `StaticMeshes`, ...).
 pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = extra.to_vec();
-    let Some(maps_dir) = map_path.parent() else {
-        return dirs;
+    let Some(dir) = map_path.parent() else {
+        return extra.to_vec();
     };
-    dirs.push(maps_dir.to_path_buf());
+    package_search_dirs(dir, extra)
+}
+
+pub(crate) fn package_search_dirs(dir: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs = extra.to_vec();
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let absolute = std::path::absolute(dir).ok();
+    let dir = absolute.as_deref().unwrap_or(dir);
+    dirs.push(dir.to_path_buf());
     // The game folders next to `Maps/` (any letter case, as UT2004 uses
     // lowercase names on Linux installs).
     const GAME_DIRS: [&str; 6] = [
@@ -1982,7 +1985,7 @@ pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
         "Meshes",
         "Sounds",
     ];
-    if let Some(Ok(entries)) = maps_dir.parent().map(std::fs::read_dir) {
+    if let Some(Ok(entries)) = dir.parent().map(std::fs::read_dir) {
         let mut found: Vec<PathBuf> = entries
             .flatten()
             .map(|e| e.path())
@@ -1998,7 +2001,7 @@ pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
     }
     // UE3 cooked content: every folder under the `Cooked*` ancestor
     // (`CookedPC/Environments`, `CookedPC/Characters`, ...).
-    if let Some(cooked) = map_path.ancestors().find(|a| {
+    if let Some(cooked) = dir.ancestors().find(|a| {
         a.file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.to_ascii_lowercase().starts_with("cooked"))

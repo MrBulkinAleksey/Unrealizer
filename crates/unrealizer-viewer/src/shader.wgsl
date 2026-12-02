@@ -22,7 +22,7 @@ struct Model {
 
 struct Material {
     base_color: vec4<f32>,
-    // x = has texture, y = masked, z = one-sided (by normal)
+    // x = has texture, y = masked, z = one-sided, w = normal map scale
     flags: vec4<f32>,
 };
 
@@ -31,6 +31,7 @@ struct Material {
 @group(2) @binding(0) var<uniform> material: Material;
 @group(2) @binding(1) var base_tex: texture_2d<f32>;
 @group(2) @binding(2) var base_sampler: sampler;
+@group(2) @binding(3) var normal_tex: texture_2d<f32>;
 
 struct MeshIn {
     @location(0) position: vec3<f32>,
@@ -58,6 +59,30 @@ fn vs_mesh(v: MeshIn) -> MeshOut {
 
 @fragment
 fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4<f32> {
+    let surface_normal = normalize(in.normal);
+    var n = surface_normal;
+    if (material.flags.w != 0.0) {
+        let world_dx = dpdx(in.world);
+        let world_dy = dpdy(in.world);
+        let uv_dx = dpdx(in.uv);
+        let uv_dy = dpdy(in.uv);
+        let texel = textureSample(normal_tex, base_sampler, in.uv).xyz * 2.0 - vec3<f32>(1.0);
+        let local_normal = vec3<f32>(texel.xy * material.flags.w, texel.z);
+        // Reconstruct the tangent frame from position and UV derivatives so
+        // it also works for animated meshes, mirrored UVs and missing tangents.
+        let det = uv_dx.x * uv_dy.y - uv_dx.y * uv_dy.x;
+        if (abs(det) > 1e-12) {
+            let tangent_u = (world_dx * uv_dy.y - world_dy * uv_dx.y) * sign(det);
+            let tangent_v = (world_dy * uv_dx.x - world_dx * uv_dy.x) * sign(det);
+            let tangent_plane = tangent_u - surface_normal * dot(tangent_u, surface_normal);
+            if (dot(tangent_plane, tangent_plane) > 1e-16) {
+                let tangent = normalize(tangent_plane);
+                let bitangent = cross(surface_normal, tangent);
+                let orientation = select(-1.0, 1.0, dot(bitangent, tangent_v) >= 0.0);
+                n = normalize(mat3x3<f32>(tangent, bitangent * orientation, surface_normal) * local_normal);
+            }
+        }
+    }
     var albedo = material.base_color;
     if (material.flags.x > 0.5) {
         albedo = albedo * textureSample(base_tex, base_sampler, in.uv);
@@ -65,13 +90,12 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     if (material.flags.y > 0.5 && albedo.a < 0.5) {
         discard;
     }
-    var n = normalize(in.normal);
     // Legacy meshes are two-sided and mirrored for display; light the side we see.
     let to_eye = normalize(frame.eye.xyz - in.world);
-    if (material.flags.z > 0.5 && dot(n, to_eye) < 0.0) {
+    if (material.flags.z > 0.5 && dot(surface_normal, to_eye) < 0.0) {
         discard;
     }
-    if (dot(n, to_eye) < 0.0) {
+    if (dot(surface_normal, to_eye) < 0.0) {
         n = -n;
     }
     let mode = frame.light_dir.w;

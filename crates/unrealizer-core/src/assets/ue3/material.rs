@@ -19,16 +19,16 @@ const MAX_DEPTH: usize = 8;
 /// Object reference of the diffuse texture of material `reference` (an
 /// export of `pkg`), if one can be found.
 pub fn diffuse_texture(pkg: &Package, data: &[u8], reference: i32) -> Option<i32> {
-    channel_ref(pkg, data, reference, Channel::Diffuse, 0)
+    channel_source(pkg, data, reference, Channel::Diffuse, 0)?.texture_ref()
 }
 
 /// Object reference of the normal map of material `reference`, if any.
 pub fn normal_texture(pkg: &Package, data: &[u8], reference: i32) -> Option<i32> {
-    channel_ref(pkg, data, reference, Channel::Normal, 0)
+    channel_source(pkg, data, reference, Channel::Normal, 0)?.texture_ref()
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Channel {
+pub(crate) enum Channel {
     Diffuse,
     Normal,
 }
@@ -53,13 +53,27 @@ impl Channel {
     }
 }
 
-fn channel_ref(
+pub(crate) enum ChannelSource {
+    Texture(i32),
+    ImportedParent(i32),
+}
+
+impl ChannelSource {
+    fn texture_ref(self) -> Option<i32> {
+        match self {
+            Self::Texture(reference) => Some(reference),
+            Self::ImportedParent(_) => None,
+        }
+    }
+}
+
+pub(crate) fn channel_source(
     pkg: &Package,
     data: &[u8],
     reference: i32,
     channel: Channel,
     depth: usize,
-) -> Option<i32> {
+) -> Option<ChannelSource> {
     if depth > MAX_DEPTH {
         return None;
     }
@@ -85,9 +99,14 @@ fn channel_ref(
         let pick = params.iter().find(|(name, tex)| {
             name.to_ascii_lowercase().contains(word) || channel.looks_like(pkg, *tex)
         });
-        return pick
-            .map(|(_, tex)| *tex)
-            .or_else(|| parent.and_then(|p| channel_ref(pkg, data, p, channel, depth + 1)));
+        if let Some((_, texture)) = pick {
+            return Some(ChannelSource::Texture(*texture));
+        }
+        let parent = parent?;
+        if parent < 0 {
+            return Some(ChannelSource::ImportedParent(parent));
+        }
+        return channel_source(pkg, data, parent, channel, depth + 1);
     }
 
     let mut referenced = Vec::new();
@@ -96,7 +115,7 @@ fn channel_ref(
             if let Some(found) = input_expression(pkg, payload)
                 .and_then(|e| texture_in_expression(pkg, data, e, depth + 1))
             {
-                return Some(found);
+                return Some(ChannelSource::Texture(found));
             }
         } else if tag.name == "ReferencedTextures" {
             referenced = obj_array(pkg, payload);
@@ -106,10 +125,11 @@ fn channel_ref(
         .iter()
         .copied()
         .find(|&t| channel.looks_like(pkg, t));
-    match channel {
+    let texture = match channel {
         Channel::Diffuse => named.or_else(|| referenced.first().copied()),
         Channel::Normal => named,
-    }
+    }?;
+    Some(ChannelSource::Texture(texture))
 }
 
 /// Follow an expression graph to the first texture sample's `Texture`.
