@@ -1076,6 +1076,11 @@ impl ViewerApp {
                         ui.label(RichText::new("Channel view").color(theme::text_dim()));
                         ui.label(tv.channel.label());
                         ui.end_row();
+                        if let Some(summary) = &tv.tex.shader_summary {
+                            ui.label(RichText::new("Shader").color(theme::text_dim()));
+                            ui.add(egui::Label::new(summary).wrap());
+                            ui.end_row();
+                        }
                     });
                 return;
             }
@@ -1239,9 +1244,33 @@ impl ViewerApp {
                         }
                         ui.vertical(|ui| {
                             ui.label(RichText::new(&mat.name).color(theme::text_bright()));
+                            let mut flags = Vec::new();
+                            match mat.blend_mode {
+                                unrealizer_core::ir::material::BlendMode::Opaque => {}
+                                unrealizer_core::ir::material::BlendMode::Masked => {
+                                    flags.push(format!("Masked @ {:.2}", mat.alpha_cutoff))
+                                }
+                                unrealizer_core::ir::material::BlendMode::Translucent => {
+                                    flags.push("Translucent".into())
+                                }
+                                unrealizer_core::ir::material::BlendMode::Additive => {
+                                    flags.push("Additive".into())
+                                }
+                                unrealizer_core::ir::material::BlendMode::Modulate => {
+                                    flags.push("Modulate".into())
+                                }
+                            }
+                            if mat.unlit {
+                                flags.push("Unlit".into());
+                            }
                             let detail = match &mat.texture {
                                 Some(t) => format!("Slot {i} · {}×{}", t.width, t.height),
                                 None => format!("Slot {i} · no texture"),
+                            };
+                            let detail = if flags.is_empty() {
+                                detail
+                            } else {
+                                format!("{detail} · {}", flags.join(", "))
                             };
                             ui.label(RichText::new(detail).size(11.0).color(theme::text_dim()));
                         });

@@ -25,6 +25,9 @@ struct Material {
     base_color: vec4<f32>,
     // x = has texture, y = masked, z = one-sided, w = normal map scale
     flags: vec4<f32>,
+    // x = blend_mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
+    // y = unlit (0/1), z = alpha_cutoff
+    params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -88,7 +91,8 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     if (material.flags.x > 0.5) {
         albedo = albedo * textureSample(base_tex, base_sampler, in.uv);
     }
-    if (material.flags.y > 0.5 && albedo.a < 0.5) {
+    let cutoff = material.params.z;
+    if (material.flags.y > 0.5 && albedo.a < cutoff) {
         discard;
     }
     // Legacy meshes are two-sided and mirrored for display; light the side we see.
@@ -99,6 +103,12 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     if (dot(surface_normal, to_eye) < 0.0) {
         n = -n;
     }
+    let blend = material.params.x;
+    let is_translucent = blend > 1.5 && blend < 2.5;
+    let is_additive = blend > 2.5 && blend < 3.5;
+    let is_modulate = blend > 3.5;
+    let glow_alpha = max(albedo.r, max(albedo.g, albedo.b));
+    let out_alpha = select(select(1.0, albedo.a, is_translucent), glow_alpha, is_additive);
     let mode = frame.light_dir.w;
     let exposure = max(frame.rim.w, 0.01);
     if (mode > 2.5) {
@@ -106,8 +116,8 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
         albedo = vec4<f32>(0.68, 0.69, 0.71, albedo.a);
     } else if (mode > 1.5) {
         return vec4<f32>(n * 0.5 + vec3<f32>(0.5), 1.0);
-    } else if (mode > 0.5) {
-        return vec4<f32>(albedo.rgb, 1.0);
+    } else if (mode > 0.5 || material.params.y > 0.5 || is_modulate) {
+        return vec4<f32>(albedo.rgb, out_alpha);
     }
     let l = normalize(frame.light_dir.xyz);
     var diffuse = max(dot(n, l), 0.0);
@@ -125,7 +135,7 @@ fn fs_mesh(in: MeshOut, @builtin(front_facing) front: bool) -> @location(0) vec4
     // Sky/ground hemisphere ambient, like the editor's default lighting.
     let hemi = mix(frame.ground.rgb, frame.sky.rgb, n.z * 0.5 + 0.5);
     let color = (albedo.rgb * (hemi + frame.key.rgb * diffuse + vec3<f32>(headlight)) + vec3<f32>(spec) + frame.rim.rgb * rim) * exposure;
-    return vec4<f32>(color, 1.0);
+    return vec4<f32>(color, out_alpha);
 }
 
 struct LineIn {

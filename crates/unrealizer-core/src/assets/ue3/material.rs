@@ -1,13 +1,13 @@
-//! UE3 material -> diffuse and normal texture lookup.
+//! UE3 material -> diffuse, normal, opacity, blend mode, two-sided, and unlit lookup.
 //!
-//! A `Material`'s `DiffuseColor` input is a tagged struct whose `Expression`
-//! points at a material-expression export; the diffuse texture is the first
-//! `MaterialExpressionTextureSample*` reached by following expression inputs
-//! (`A`, `B`, `Input`, ...). When the graph yields nothing, the material's
-//! `ReferencedTextures` list is searched for a `_D`/`Diffuse` name. A
-//! `MaterialInstanceConstant` prefers a diffuse-looking texture parameter and
-//! otherwise defers to its `Parent`. Normal maps are found the same way
-//! from the `Normal` input, `normal`-named parameters and `_N` names.
+//! A `Material`'s `DiffuseColor`, `Normal`, `EmissiveColor`, `Opacity`, and
+//! `OpacityMask` inputs are tagged structs whose `Expression` points at a
+//! material-expression export; textures are reached by following expression
+//! inputs (`A`, `B`, `Input`, ...). When the graph yields nothing,
+//! `ReferencedTextures` is searched by channel naming conventions. A
+//! `MaterialInstanceConstant` overrides textures via `TextureParameterValues`
+//! and surface flags via `BasePropertyOverrides`, inheriting unresolved fields
+//! from its `Parent`.
 
 use crate::assets::common::{export_class_name, object_name, PkgReader};
 use crate::ir::material::BlendMode;
@@ -16,6 +16,287 @@ use crate::package::{ObjectRef, Package};
 use super::props::{self, PropTag};
 
 const MAX_DEPTH: usize = 8;
+
+/// Resolved surface flags and texture references extracted from a UE3
+/// `Material` or `MaterialInstanceConstant` export.
+#[derive(Debug, Clone)]
+pub struct Ue3MaterialInfo {
+    pub name: String,
+    pub blend_mode: BlendMode,
+    pub two_sided: bool,
+    pub alpha_cutoff: f32,
+    pub unlit: bool,
+    pub diffuse_ref: Option<i32>,
+    pub normal_ref: Option<i32>,
+    pub emissive_ref: Option<i32>,
+    pub opacity_ref: Option<i32>,
+    pub parent_ref: Option<i32>,
+    pub is_instance: bool,
+    pub has_blend_override: bool,
+    pub has_two_sided_override: bool,
+    pub has_cutoff_override: bool,
+    pub has_unlit_override: bool,
+    pub summary: String,
+}
+
+impl Default for Ue3MaterialInfo {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            blend_mode: BlendMode::Opaque,
+            two_sided: false,
+            alpha_cutoff: 0.3333,
+            unlit: false,
+            diffuse_ref: None,
+            normal_ref: None,
+            emissive_ref: None,
+            opacity_ref: None,
+            parent_ref: None,
+            is_instance: false,
+            has_blend_override: false,
+            has_two_sided_override: false,
+            has_cutoff_override: false,
+            has_unlit_override: false,
+            summary: String::new(),
+        }
+    }
+}
+
+impl Ue3MaterialInfo {
+    /// Merge `parent`'s base settings under `self`'s child overrides.
+    pub fn with_parent(mut self, parent: &Self) -> Self {
+        if self.diffuse_ref.is_none() {
+            self.diffuse_ref = parent.diffuse_ref;
+        }
+        if self.normal_ref.is_none() {
+            self.normal_ref = parent.normal_ref;
+        }
+        if self.emissive_ref.is_none() {
+            self.emissive_ref = parent.emissive_ref;
+        }
+        if self.opacity_ref.is_none() {
+            self.opacity_ref = parent.opacity_ref;
+        }
+        if self.is_instance {
+            if !self.has_blend_override {
+                self.blend_mode = parent.blend_mode;
+                self.has_blend_override = parent.has_blend_override;
+            }
+            if !self.has_two_sided_override {
+                self.two_sided = parent.two_sided;
+                self.has_two_sided_override = parent.has_two_sided_override;
+            }
+            if !self.has_cutoff_override {
+                self.alpha_cutoff = parent.alpha_cutoff;
+                self.has_cutoff_override = parent.has_cutoff_override;
+            }
+            if !self.has_unlit_override {
+                self.unlit = parent.unlit;
+                self.has_unlit_override = parent.has_unlit_override;
+            }
+        }
+        self.summary = format_summary(&self);
+        self
+    }
+}
+
+fn format_summary(info: &Ue3MaterialInfo) -> String {
+    let mut parts = vec![format!("{} blend={:?}", info.name, info.blend_mode)];
+    if info.two_sided {
+        parts.push("TwoSided".into());
+    }
+    if info.unlit {
+        parts.push("Unlit".into());
+    }
+    if info.blend_mode == BlendMode::Masked {
+        parts.push(format!("clip={:.3}", info.alpha_cutoff));
+    }
+    parts.join(" ")
+}
+
+/// Read a single UE3 `Material` / `MaterialInstanceConstant` export without
+/// following `Parent` hops (used by callers walking cross-package chains).
+pub fn read_material_info_single(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+) -> Option<Ue3MaterialInfo> {
+    let export_idx = usize::try_from(reference)
+        .ok()
+        .and_then(|u| u.checked_sub(1))?;
+    let export = pkg.exports.get(export_idx)?;
+    let class = export_class_name(pkg, export);
+    let is_instance = class.eq_ignore_ascii_case("MaterialInstanceConstant")
+        || class.eq_ignore_ascii_case("MaterialInstance");
+    if !is_instance && !matches!(class.as_str(), "Material" | "DecalMaterial") {
+        return None;
+    }
+    let bytes = export_bytes(pkg, data, reference)?;
+    let tags = tagged(pkg, bytes.get(4..)?)?; // skip NetIndex
+
+    let mut info = Ue3MaterialInfo {
+        name: export.object_name.clone(),
+        is_instance,
+        ..Default::default()
+    };
+
+    if is_instance {
+        let mut params = Vec::new();
+        for (tag, payload) in &tags {
+            match tag.name.as_str() {
+                "Parent" => info.parent_ref = object_value(pkg, payload).filter(|&v| v != 0),
+                "TextureParameterValues" => params = texture_parameters(pkg, payload),
+                "BasePropertyOverrides" => {
+                    if let Some(sub) = tagged(pkg, payload) {
+                        let bpo_flag = |k: &str| {
+                            sub.iter()
+                                .find(|(t, _)| t.name == k)
+                                .map(|(t, _)| t.bool_value)
+                                .unwrap_or(false)
+                        };
+                        for (st, sp) in &sub {
+                            if st.name == "BlendMode" && bpo_flag("bOverride_BlendMode") {
+                                if let Some(bm) = parse_ue3_blend(pkg, st, sp) {
+                                    info.blend_mode = bm;
+                                    info.has_blend_override = true;
+                                }
+                            } else if st.name == "TwoSided" && bpo_flag("bOverride_TwoSided") {
+                                info.two_sided = st.bool_value;
+                                info.has_two_sided_override = true;
+                            } else if st.name == "OpacityMaskClipValue"
+                                && bpo_flag("bOverride_OpacityMaskClipValue")
+                            {
+                                if let Some(v) = f32_value(pkg, sp) {
+                                    info.alpha_cutoff = v.clamp(0.0, 1.0);
+                                    info.has_cutoff_override = true;
+                                }
+                            } else if st.name == "LightingModel"
+                                && bpo_flag("bOverride_LightingModel")
+                            {
+                                if let Some(unlit) = parse_ue3_unlit(pkg, st, sp) {
+                                    info.unlit = unlit;
+                                    info.has_unlit_override = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                "BlendMode" => {
+                    if let Some(bm) = parse_ue3_blend(pkg, tag, payload) {
+                        info.blend_mode = bm;
+                        info.has_blend_override = true;
+                    }
+                }
+                "TwoSided" => {
+                    info.two_sided = tag.bool_value;
+                    info.has_two_sided_override = true;
+                }
+                "OpacityMaskClipValue" => {
+                    if let Some(v) = f32_value(pkg, payload) {
+                        info.alpha_cutoff = v.clamp(0.0, 1.0);
+                        info.has_cutoff_override = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        info.diffuse_ref = pick_instance_param(pkg, &params, Channel::Diffuse);
+        info.normal_ref = pick_instance_param(pkg, &params, Channel::Normal);
+        info.emissive_ref = pick_instance_param(pkg, &params, Channel::Emissive);
+        info.opacity_ref = pick_instance_param(pkg, &params, Channel::Opacity);
+    } else {
+        let mut referenced = Vec::new();
+        let mut has_diffuse_input = false;
+        for (tag, payload) in &tags {
+            match tag.name.as_str() {
+                "BlendMode" => {
+                    if let Some(bm) = parse_ue3_blend(pkg, tag, payload) {
+                        info.blend_mode = bm;
+                        info.has_blend_override = true;
+                    }
+                }
+                "TwoSided" => {
+                    info.two_sided = tag.bool_value;
+                    info.has_two_sided_override = true;
+                }
+                "OpacityMaskClipValue" => {
+                    if let Some(v) = f32_value(pkg, payload) {
+                        info.alpha_cutoff = v.clamp(0.0, 1.0);
+                        info.has_cutoff_override = true;
+                    }
+                }
+                "LightingModel" => {
+                    if let Some(unlit) = parse_ue3_unlit(pkg, tag, payload) {
+                        info.unlit = unlit;
+                        info.has_unlit_override = true;
+                    }
+                }
+                "DiffuseColor" => {
+                    has_diffuse_input = true;
+                    info.diffuse_ref = input_expression(pkg, payload)
+                        .and_then(|e| texture_in_expression(pkg, data, e, Channel::Diffuse, 1));
+                }
+                "Normal" => {
+                    info.normal_ref = input_expression(pkg, payload)
+                        .and_then(|e| texture_in_expression(pkg, data, e, Channel::Normal, 1));
+                }
+                "EmissiveColor" => {
+                    info.emissive_ref = input_expression(pkg, payload)
+                        .and_then(|e| texture_in_expression(pkg, data, e, Channel::Emissive, 1));
+                }
+                "OpacityMask" | "Opacity" => {
+                    if info.opacity_ref.is_none() {
+                        info.opacity_ref = input_expression(pkg, payload)
+                            .and_then(|e| texture_in_expression(pkg, data, e, Channel::Opacity, 1));
+                    }
+                }
+                "ReferencedTextures" => referenced = obj_array(pkg, payload),
+                _ => {}
+            }
+        }
+        if info.diffuse_ref.is_none() {
+            info.diffuse_ref = referenced
+                .iter()
+                .copied()
+                .find(|&t| Channel::Diffuse.looks_like(pkg, t))
+                .or_else(|| (!has_diffuse_input).then_some(info.emissive_ref).flatten())
+                .or_else(|| referenced.first().copied());
+        }
+        if info.normal_ref.is_none() {
+            info.normal_ref = referenced
+                .iter()
+                .copied()
+                .find(|&t| Channel::Normal.looks_like(pkg, t));
+        }
+        if !info.has_unlit_override && !has_diffuse_input && info.emissive_ref.is_some() {
+            info.unlit = true;
+        }
+    }
+
+    info.summary = format_summary(&info);
+    Some(info)
+}
+
+/// Resolve UE3 material metadata following in-package `Parent` chains up to `MAX_DEPTH`.
+pub fn read_material_info(pkg: &Package, data: &[u8], reference: i32) -> Option<Ue3MaterialInfo> {
+    let mut chain = vec![read_material_info_single(pkg, data, reference)?];
+    let mut next = chain[0].parent_ref;
+    for _ in 0..MAX_DEPTH {
+        let Some(p_ref) = next.filter(|&r| r > 0) else {
+            break;
+        };
+        let Some(parent) = read_material_info_single(pkg, data, p_ref) else {
+            break;
+        };
+        next = parent.parent_ref;
+        chain.push(parent);
+    }
+    let mut merged = chain.pop().expect("non-empty chain");
+    while let Some(child) = chain.pop() {
+        merged = child.with_parent(&merged);
+    }
+    Some(merged)
+}
 
 /// Object reference of the diffuse texture of material `reference` (an
 /// export of `pkg`), if one can be found.
@@ -32,6 +313,8 @@ pub fn normal_texture(pkg: &Package, data: &[u8], reference: i32) -> Option<i32>
 pub(crate) enum Channel {
     Diffuse,
     Normal,
+    Emissive,
+    Opacity,
 }
 
 impl Channel {
@@ -40,6 +323,8 @@ impl Channel {
         match self {
             Channel::Diffuse => "DiffuseColor",
             Channel::Normal => "Normal",
+            Channel::Emissive => "EmissiveColor",
+            Channel::Opacity => "OpacityMask",
         }
     }
 
@@ -61,12 +346,110 @@ impl Channel {
     /// Whether texture `reference` is named like this channel's texture.
     fn looks_like(self, pkg: &Package, reference: i32) -> bool {
         let name = object_name(pkg, ObjectRef::from_raw(reference)).to_ascii_lowercase();
-        let (suffix, word) = match self {
-            Channel::Diffuse => ("_d", "diffuse"),
-            Channel::Normal => ("_n", "normal"),
-        };
-        name.ends_with(suffix) || name.contains(word) || name.contains(&format!("{suffix}_"))
+        match self {
+            Channel::Diffuse => {
+                name.ends_with("_d") || name.contains("diffuse") || name.contains("_d_")
+            }
+            Channel::Normal => {
+                name.ends_with("_n") || name.contains("normal") || name.contains("_n_")
+            }
+            Channel::Emissive => {
+                name.ends_with("_e") || name.contains("emissive") || name.contains("glow")
+            }
+            Channel::Opacity => {
+                name.ends_with("_a")
+                    || name.ends_with("_alpha")
+                    || name.contains("opacity")
+                    || name.contains("alphamask")
+            }
+        }
     }
+}
+
+fn pick_instance_param(pkg: &Package, params: &[(String, i32)], channel: Channel) -> Option<i32> {
+    let mut candidates = params
+        .iter()
+        .filter(|(_, texture)| channel.accepts_texture(pkg, *texture));
+    let matched = match channel {
+        Channel::Diffuse => candidates.find(|(n, tex)| {
+            let nl = n.to_ascii_lowercase();
+            nl.contains("diffuse") || nl.contains("basecolor") || channel.looks_like(pkg, *tex)
+        }),
+        Channel::Normal => candidates.find(|(n, tex)| {
+            n.to_ascii_lowercase().contains("normal") || channel.looks_like(pkg, *tex)
+        }),
+        Channel::Emissive => candidates.find(|(n, tex)| {
+            let nl = n.to_ascii_lowercase();
+            nl.contains("emissive") || nl.contains("glow") || channel.looks_like(pkg, *tex)
+        }),
+        Channel::Opacity => candidates.find(|(n, tex)| {
+            let nl = n.to_ascii_lowercase();
+            nl.contains("opacity")
+                || nl.contains("alphamask")
+                || nl == "alpha"
+                || nl == "alpha_mask"
+                || channel.looks_like(pkg, *tex)
+        }),
+    };
+    matched.map(|(_, tex)| *tex)
+}
+
+fn enum_text(pkg: &Package, tag: &PropTag, payload: &[u8]) -> Option<String> {
+    let mut r = PkgReader::new(payload, pkg);
+    props::read_enum_value(&mut r, pkg, tag).ok()
+}
+
+fn parse_ue3_blend(pkg: &Package, tag: &PropTag, payload: &[u8]) -> Option<BlendMode> {
+    let raw = enum_text(pkg, tag, payload)?;
+    let up = raw.to_ascii_uppercase();
+    if up.contains("MASKED") || up.contains("SOFTMASKED") {
+        return Some(BlendMode::Masked);
+    }
+    if up.contains("TRANSLUCENT") || up.contains("ALPHACOMPOSITE") {
+        return Some(BlendMode::Translucent);
+    }
+    if up.contains("ADDITIVE") {
+        return Some(BlendMode::Additive);
+    }
+    if up.contains("MODULATE") {
+        return Some(BlendMode::Modulate);
+    }
+    if up.contains("OPAQUE") {
+        return Some(BlendMode::Opaque);
+    }
+    match raw.trim().parse::<u8>().ok()? {
+        0 => Some(BlendMode::Opaque),
+        1 | 6 => Some(BlendMode::Masked),
+        2 | 7 | 8 => Some(BlendMode::Translucent),
+        3 => Some(BlendMode::Additive),
+        4 | 5 => Some(BlendMode::Modulate),
+        _ => None,
+    }
+}
+
+fn parse_ue3_unlit(pkg: &Package, tag: &PropTag, payload: &[u8]) -> Option<bool> {
+    let raw = enum_text(pkg, tag, payload)?;
+    let up = raw.to_ascii_uppercase();
+    if up.contains("UNLIT") {
+        return Some(true);
+    }
+    if up.contains("PHONG") || up.contains("NONDIRECTIONAL") {
+        return Some(false);
+    }
+    match raw.trim().parse::<u8>().ok()? {
+        2 => Some(true),
+        0 | 1 => Some(false),
+        _ => None,
+    }
+}
+
+fn f32_value(pkg: &Package, payload: &[u8]) -> Option<f32> {
+    let raw: [u8; 4] = payload.get(..4)?.try_into().ok()?;
+    Some(if pkg.reverse_bytes {
+        f32::from_be_bytes(raw)
+    } else {
+        f32::from_le_bytes(raw)
+    })
 }
 
 fn is_cubemap(pkg: &Package, reference: i32, name: &str) -> bool {
@@ -110,7 +493,10 @@ pub(crate) fn channel_source(
     if depth > MAX_DEPTH {
         return None;
     }
-    let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
+    let export_idx = usize::try_from(reference)
+        .ok()
+        .and_then(|u| u.checked_sub(1))?;
+    let export = pkg.exports.get(export_idx)?;
     let class = export_class_name(pkg, export);
     let bytes = export_bytes(pkg, data, reference)?;
     let tags = tagged(pkg, bytes.get(4..)?)?; // skip NetIndex
@@ -125,16 +511,8 @@ pub(crate) fn channel_source(
                 _ => {}
             }
         }
-        let word = match channel {
-            Channel::Diffuse => "diffuse",
-            Channel::Normal => "normal",
-        };
-        let pick = params.iter().find(|(name, tex)| {
-            channel.accepts_texture(pkg, *tex)
-                && (name.to_ascii_lowercase().contains(word) || channel.looks_like(pkg, *tex))
-        });
-        if let Some((_, texture)) = pick {
-            return Some(ChannelSource::Texture(*texture));
+        if let Some(texture) = pick_instance_param(pkg, &params, channel) {
+            return Some(ChannelSource::Texture(texture));
         }
         let parent = parent?;
         if parent < 0 {
@@ -148,6 +526,12 @@ pub(crate) fn channel_source(
     let mut emissive = None;
     for (tag, payload) in &tags {
         if tag.name == channel.input() {
+            if let Some(found) = input_expression(pkg, payload)
+                .and_then(|e| texture_in_expression(pkg, data, e, channel, depth + 1))
+            {
+                return Some(ChannelSource::Texture(found));
+            }
+        } else if channel == Channel::Opacity && tag.name == "Opacity" {
             if let Some(found) = input_expression(pkg, payload)
                 .and_then(|e| texture_in_expression(pkg, data, e, channel, depth + 1))
             {
@@ -178,7 +562,7 @@ pub(crate) fn channel_source(
             })
             .or_else(|| candidates.into_iter().next()),
         Channel::Diffuse => named.or_else(|| candidates.into_iter().next()),
-        Channel::Normal => named,
+        Channel::Normal | Channel::Emissive | Channel::Opacity => named,
     }?;
     Some(ChannelSource::Texture(texture))
 }
@@ -376,7 +760,10 @@ fn texture_parameters(pkg: &Package, payload: &[u8]) -> Vec<(String, i32)> {
 }
 
 pub(super) fn export_bytes<'a>(pkg: &Package, data: &'a [u8], reference: i32) -> Option<&'a [u8]> {
-    let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
+    let export_idx = usize::try_from(reference)
+        .ok()
+        .and_then(|u| u.checked_sub(1))?;
+    let export = pkg.exports.get(export_idx)?;
     let start = export.serial_offset.max(0) as usize;
     data.get(start..start + export.serial_size.max(0) as usize)
 }
@@ -431,4 +818,172 @@ fn obj_array(pkg: &Package, payload: &[u8]) -> Vec<i32> {
             }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::package::{
+        ExportEntry, ImportEntry, NameTableEntry, PackageHeader, PACKAGE_FILE_TAG,
+    };
+
+    fn test_pkg(names: Vec<String>, exports: Vec<ExportEntry>) -> Package {
+        let header = PackageHeader {
+            tag: PACKAGE_FILE_TAG,
+            generation: crate::package::EngineGeneration::Ue3,
+            version: 512,
+            licensee_version: 0,
+            legacy_file_version: 0,
+            file_version_ue4: 0,
+            file_version_ue5: 0,
+            total_header_size: 0,
+            custom_versions: Vec::new(),
+            folder_name: String::new(),
+            package_flags: 0,
+            name_count: names.len() as i32,
+            name_offset: 0,
+            export_count: exports.len() as i32,
+            export_offset: 0,
+            import_count: 2,
+            import_offset: 0,
+            depends_offset: None,
+            guid: None,
+            generations: Vec::new(),
+            engine_version: None,
+            cooker_version: None,
+            compression_flags: None,
+            compressed_chunks: Vec::new(),
+            bulk_data_start_offset: 0,
+            unversioned: false,
+            soft_object_path_count: 0,
+        };
+        Package {
+            header,
+            names: names
+                .into_iter()
+                .map(|name| NameTableEntry {
+                    name,
+                    ..Default::default()
+                })
+                .collect(),
+            imports: vec![
+                ImportEntry {
+                    class_package: "Core".into(),
+                    class_name: "Class".into(),
+                    outer: ObjectRef::Null,
+                    object_name: "Material".into(),
+                },
+                ImportEntry {
+                    class_package: "Core".into(),
+                    class_name: "Class".into(),
+                    outer: ObjectRef::Null,
+                    object_name: "MaterialInstanceConstant".into(),
+                },
+            ],
+            exports,
+            reverse_bytes: false,
+            source_dir: None,
+        }
+    }
+
+    fn push_tag(buf: &mut Vec<u8>, name_idx: i32, type_idx: i32, size: i32, extra: &[u8]) {
+        buf.extend_from_slice(&name_idx.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&type_idx.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes());
+        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&0i32.to_le_bytes()); // array_index
+        buf.extend_from_slice(extra);
+    }
+
+    #[test]
+    fn reads_blend_two_sided_cutoff_unlit_and_mic_inheritance() {
+        let names = vec![
+            "None".into(),                                  // 0
+            "Material".into(),                              // 1
+            "MaterialInstanceConstant".into(),              // 2
+            "ByteProperty".into(),                          // 3
+            "BoolProperty".into(),                          // 4
+            "FloatProperty".into(),                         // 5
+            "ObjectProperty".into(),                        // 6
+            "BlendMode".into(),                             // 7
+            "TwoSided".into(),                              // 8
+            "OpacityMaskClipValue".into(),                  // 9
+            "LightingModel".into(),                         // 10
+            "Parent".into(),                                // 11
+            "StructProperty".into(),                        // 12
+            "BasePropertyOverrides".into(),                 // 13
+            "MaterialInstanceBasePropertyOverrides".into(), // 14
+            "bOverride_BlendMode".into(),                   // 15
+        ];
+
+        // Export 1: Material (Masked, TwoSided, clip=0.25, MLM_Unlit byte 2)
+        let mut mat_bytes = vec![0u8; 4]; // NetIndex
+        push_tag(&mut mat_bytes, 7, 3, 1, &[1u8]); // BlendMode = 1 (Masked)
+        push_tag(&mut mat_bytes, 8, 4, 0, &[1, 0, 0, 0]); // TwoSided = true (version 512 bool i32)
+        push_tag(&mut mat_bytes, 9, 5, 4, &0.25f32.to_le_bytes());
+        push_tag(&mut mat_bytes, 10, 3, 1, &[2u8]); // LightingModel = 2 (MLM_Unlit)
+        mat_bytes.extend_from_slice(&0i32.to_le_bytes());
+        mat_bytes.extend_from_slice(&0i32.to_le_bytes());
+
+        // Export 2: MIC inheriting TwoSided + Unlit + clip from Parent (Export 1), overriding BlendMode -> Translucent (2)
+        let mut bpo_bytes = Vec::new();
+        push_tag(&mut bpo_bytes, 15, 4, 0, &[1, 0, 0, 0]); // bOverride_BlendMode = true
+        push_tag(&mut bpo_bytes, 7, 3, 1, &[2u8]); // BlendMode = 2 (Translucent)
+        bpo_bytes.extend_from_slice(&0i32.to_le_bytes());
+        bpo_bytes.extend_from_slice(&0i32.to_le_bytes());
+
+        let mut mic_bytes = vec![0u8; 4]; // NetIndex
+        push_tag(&mut mic_bytes, 11, 6, 4, &1i32.to_le_bytes()); // Parent = Export 1
+                                                                 // StructProperty carries StructName after array_index.
+        let mut s_hdr = Vec::new();
+        s_hdr.extend_from_slice(&14i32.to_le_bytes());
+        s_hdr.extend_from_slice(&0i32.to_le_bytes());
+        s_hdr.extend_from_slice(&bpo_bytes);
+        push_tag(&mut mic_bytes, 13, 12, bpo_bytes.len() as i32, &s_hdr);
+        mic_bytes.extend_from_slice(&0i32.to_le_bytes());
+        mic_bytes.extend_from_slice(&0i32.to_le_bytes());
+
+        let mut data = Vec::new();
+        let off1 = data.len() as i64;
+        data.extend_from_slice(&mat_bytes);
+        let off2 = data.len() as i64;
+        data.extend_from_slice(&mic_bytes);
+
+        let exports = vec![
+            ExportEntry {
+                object_name: "M_Base".into(),
+                class: ObjectRef::Import(0),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                flags: 0,
+                serial_size: mat_bytes.len() as i64,
+                serial_offset: off1,
+            },
+            ExportEntry {
+                object_name: "MI_Child".into(),
+                class: ObjectRef::Import(1),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                flags: 0,
+                serial_size: mic_bytes.len() as i64,
+                serial_offset: off2,
+            },
+        ];
+        let pkg = test_pkg(names, exports);
+
+        let base = read_material_info(&pkg, &data, 1).unwrap();
+        assert_eq!(base.blend_mode, BlendMode::Masked);
+        assert!(base.two_sided);
+        assert!((base.alpha_cutoff - 0.25).abs() < 1e-6);
+        assert!(base.unlit);
+
+        let child = read_material_info(&pkg, &data, 2).unwrap();
+        assert_eq!(child.blend_mode, BlendMode::Translucent);
+        assert!(child.two_sided);
+        assert!((child.alpha_cutoff - 0.25).abs() < 1e-6);
+        assert!(child.unlit);
+    }
 }

@@ -232,7 +232,8 @@ pub fn run(
                 "name": material.source_name,
                 "blend": material.blend_mode,
                 "tint": material.base_color_tint,
-                "alpha_cutoff": material.alpha_cutoff,
+                "alpha_cutoff": (material.blend_mode == unrealizer_core::ir::material::BlendMode::Masked)
+                    .then_some(material.alpha_cutoff),
                 "texture": texture.map(|texture| format!("textures/{}", tex_alloc.file_name_for(&texture.name).0)),
                 "srgb": texture.is_some_and(|texture| texture.srgb),
                 "note": material.fidelity_note,

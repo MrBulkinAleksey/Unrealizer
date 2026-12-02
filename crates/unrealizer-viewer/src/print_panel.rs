@@ -687,6 +687,9 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
             texture: None,
             normal_map: None,
             masked: false,
+            blend_mode: unrealizer_core::ir::material::BlendMode::Opaque,
+            alpha_cutoff: 0.5,
+            unlit: false,
             one_sided: false,
         })
         .collect();
@@ -696,6 +699,9 @@ fn preview_mesh(job: &PrintJob, min_wall: f32) -> ViewMesh {
         texture: None,
         normal_map: None,
         masked: false,
+        blend_mode: unrealizer_core::ir::material::BlendMode::Opaque,
+        alpha_cutoff: 0.5,
+        unlit: false,
         one_sided: false,
     });
 

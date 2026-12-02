@@ -9,6 +9,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::assets::common::export_class_name;
+use crate::assets::ue2::material::{
+    is_ue2_material_class, resolve_ue2_material, ResolvedUe2Material, Ue2PackageResolver,
+};
 use crate::assets::ue3::material::{channel_source, Channel, ChannelSource};
 use crate::assets::{level, ue1};
 use crate::error::{ParseError, Result};
@@ -16,7 +19,7 @@ use crate::ir::fidelity::FidelityReport;
 use crate::ir::level::poly_flags;
 use crate::ir::material::{translate_legacy_to_pbr, IrMaterial};
 use crate::ir::{IrActor, IrBspPoly, IrLevel, IrMeshSection, IrSkeletalMesh, IrTexture, IrVertex};
-use crate::package::{ObjectRef, Package};
+use crate::package::{EngineGeneration, ObjectRef, Package};
 
 mod lighting;
 pub use lighting::MapBakedLighting;
@@ -194,6 +197,65 @@ pub fn load_static_mesh(
     })
 }
 
+struct MapUe2Resolver<'a> {
+    map: (&'a Package, &'a [u8]),
+    search: &'a mut PackageSearch,
+}
+
+impl Ue2PackageResolver for MapUe2Resolver<'_> {
+    fn resolve_ref(
+        &mut self,
+        from_pkg: Option<&str>,
+        reference: ObjectRef,
+    ) -> Option<(Option<String>, usize)> {
+        locate(from_pkg, reference, self.map, self.search)
+    }
+
+    fn get_package(&mut self, owner: Option<&str>) -> Option<(&Package, &[u8])> {
+        package_in(owner, self.map, self.search)
+    }
+}
+
+/// Resolve a single UE2 material/shader/texture export in `pkg` using
+/// `search` for cross-package imports (diffuse, emissive, opacity, blend mode,
+/// unlit, and graph summary).
+pub fn resolve_ue2_material_export(
+    pkg: &Package,
+    data: &[u8],
+    index: usize,
+    search: &mut PackageSearch,
+) -> Option<ResolvedUe2Material> {
+    if pkg.header.generation != EngineGeneration::Ue2 {
+        return None;
+    }
+    let mut resolver = MapUe2Resolver {
+        map: (pkg, data),
+        search,
+    };
+    resolve_ue2_material(None, index, &mut resolver, 0)
+}
+
+/// Resolve UE2 material references (raw object refs inside `pkg`, with poly
+/// flags) through the UE2 material graph evaluator (`Shader`, `FinalBlend`,
+/// `Combiner`, `ColorModifier`, `TexModifier`s, `Texture`, ...).
+pub fn resolve_ue2_material_refs(
+    pkg: &Package,
+    data: &[u8],
+    refs: &[(i32, u32)],
+    search: &mut PackageSearch,
+) -> Vec<Option<ResolvedUe2Material>> {
+    refs.iter()
+        .map(|&(r, flags)| {
+            let located = locate(None, ObjectRef::from_raw(r), (pkg, data), search)?;
+            let mut resolver = MapUe2Resolver {
+                map: (pkg, data),
+                search,
+            };
+            resolve_ue2_material(located.0.as_deref(), located.1, &mut resolver, flags)
+        })
+        .collect()
+}
+
 /// Resolve material references (raw object refs inside `pkg`, with poly
 /// flags) to textures the way map slots are: imports are looked up through
 /// `search`, and Shader/FinalBlend/Combiner chains are followed. Returns one
@@ -214,15 +276,15 @@ pub fn resolve_material_refs(
 }
 
 /// Resolve an export `obj_name` (and optional `group_name` when path is
-/// `Pkg.Group.Obj`) inside package `pkg_name` (via `search`) to its diffuse
-/// `IrTexture`, following `Shader`/`FinalBlend`/`Combiner` chains into
+/// `Pkg.Group.Obj`) inside package `pkg_name` (via `search`) into a full
+/// resolved material + texture, following UE2 shader/combiner chains across
 /// imported packages when needed.
-pub(crate) fn resolve_package_object_texture(
+pub(crate) fn resolve_package_object_material(
     pkg_name: &str,
     group_name: Option<&str>,
     obj_name: &str,
     search: &mut PackageSearch,
-) -> Option<IrTexture> {
+) -> Option<ResolvedUe2Material> {
     let key = pkg_name.to_ascii_lowercase();
     let (pkg, data) = search.take(pkg_name)?;
     let out = (|| {
@@ -238,12 +300,28 @@ pub(crate) fn resolve_package_object_texture(
                     .iter()
                     .position(|e| e.object_name.eq_ignore_ascii_case(obj_name))
             })?;
+        if pkg.header.generation == EngineGeneration::Ue2 {
+            if let Some(res) = resolve_ue2_material_export(&pkg, &data, index, search) {
+                if res.diffuse.is_some() || res.emissive.is_some() {
+                    return Some(res);
+                }
+            }
+        }
         let (owner, tex_idx) = resolve_material(None, index, (&pkg, &data), search, 0)?;
         let (tex_pkg, tex_data) = match owner.as_deref() {
             None => (&pkg, data.as_slice()),
             Some(name) => search.get(name).map(|(p, d)| (p, d.as_slice()))?,
         };
-        crate::assets::read_texture(tex_data, tex_pkg, tex_idx).ok()
+        let tex = crate::assets::read_texture(tex_data, tex_pkg, tex_idx).ok()?;
+        let mat = translate_legacy_to_pbr(obj_name, Some(tex.clone()), None, None, 0, false);
+        Some(ResolvedUe2Material {
+            material: mat,
+            summary: format!("Texture '{}'", tex.name),
+            shader_class: "Texture".into(),
+            diffuse: Some(tex),
+            emissive: None,
+            opacity_texture: None,
+        })
     })();
     search.cache.insert(key, Some((pkg, data)));
     out
@@ -286,27 +364,19 @@ pub fn load_ue3_static_mesh(
     for slot in &closure.mesh.materials {
         let material_name = object_name(pkg, ObjectRef::from_raw(slot.texture_ref));
         let material_ref = ObjectRef::from_raw(slot.texture_ref);
-        let Ue3TextureLookup {
-            name: texture_name,
-            texture: resolved,
-            ..
-        } = ue3_texture(material_ref, (pkg, data), search, Channel::Diffuse);
-        let normal = ue3_texture(material_ref, (pkg, data), search, Channel::Normal).texture;
+        let res = resolve_ue3_material_in(None, material_ref, (pkg, data), search);
+        let resolved = res.diffuse;
+        let normal = res.normal;
         closure
             .normal_textures
             .push(normal.and_then(|n| n.to_gltf_normal()));
         closure.texture_status.push((
-            texture_name.unwrap_or_else(|| material_name.clone()),
+            res.tex_label.unwrap_or_else(|| material_name.clone()),
             resolved.is_some(),
         ));
-        closure.materials.push(Some(translate_legacy_to_pbr(
-            &material_name,
-            resolved.clone(),
-            None,
-            None,
-            0,
-            false,
-        )));
+        let mut mat = res.material;
+        mat.name = material_name;
+        closure.materials.push(Some(mat));
         closure.textures.push(resolved);
     }
     Ok(closure)
@@ -486,6 +556,211 @@ fn ue3_outer_path(package: &Package, mut outer: ObjectRef) -> Option<Vec<&str>> 
         outer = parent;
     }
     None
+}
+
+/// Fully resolved UE3 material export (`Material` / `MaterialInstance*`),
+/// following cross-package `Parent` chains and compositing separate opacity masks.
+pub struct ResolvedUe3Material {
+    pub material: IrMaterial,
+    pub diffuse: Option<IrTexture>,
+    pub normal: Option<IrTexture>,
+    pub tex_label: Option<String>,
+    pub summary: String,
+}
+
+/// Resolve a single UE3 material export by 0-based export index, using `search`
+/// for cross-package `Parent` and `Texture2D` imports.
+pub fn resolve_ue3_material_export(
+    pkg: &Package,
+    data: &[u8],
+    index: usize,
+    search: &mut PackageSearch,
+) -> Option<ResolvedUe3Material> {
+    if pkg.header.generation != EngineGeneration::Ue3 {
+        return None;
+    }
+    let res = resolve_ue3_material_in(None, ObjectRef::Export(index as u32), (pkg, data), search);
+    Some(res)
+}
+
+fn decode_ue3_texture_ref(
+    ctx: Option<&str>,
+    r: ObjectRef,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> (Option<String>, Option<IrTexture>) {
+    let lookup = ue3_texture_in(ctx, r, map, search, Channel::Diffuse);
+    (lookup.name, lookup.texture)
+}
+
+pub(crate) fn resolve_ue3_material_in(
+    initial_ctx: Option<&str>,
+    mat_ref: ObjectRef,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> ResolvedUe3Material {
+    use crate::assets::ue3::material::{read_material_info_single, Ue3MaterialInfo};
+
+    let Some((mut cur_owner, mut cur_index)) = locate(initial_ctx, mat_ref, map, search) else {
+        let name = package_in(initial_ctx, map, search)
+            .map(|(p, _)| crate::assets::common::object_name(p, mat_ref))
+            .unwrap_or_else(|| "Untextured".to_string());
+        return ResolvedUe3Material {
+            material: translate_legacy_to_pbr(&name, None, None, None, 0, false),
+            diffuse: None,
+            normal: None,
+            tex_label: None,
+            summary: name,
+        };
+    };
+
+    // Walk MaterialInstance* -> Parent chain across packages.
+    let mut hops: Vec<(Option<String>, Ue3MaterialInfo)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for _ in 0..8 {
+        if !seen.insert((cur_owner.as_deref().map(str::to_ascii_lowercase), cur_index)) {
+            break;
+        }
+        let Some((p, d)) = package_in(cur_owner.as_deref(), map, search) else {
+            break;
+        };
+        let Some(export) = p.exports.get(cur_index) else {
+            break;
+        };
+        let class = export_class_name(p, export);
+        if class.starts_with("Texture") {
+            let export_name = export.object_name.clone();
+            let (label, tex) = decode_ue3_texture_ref(
+                cur_owner.as_deref(),
+                ObjectRef::Export(cur_index as u32),
+                map,
+                search,
+            );
+            let mat = translate_legacy_to_pbr(
+                label.as_deref().unwrap_or(&export_name),
+                tex.clone(),
+                None,
+                None,
+                0,
+                false,
+            );
+            return ResolvedUe3Material {
+                material: mat,
+                diffuse: tex,
+                normal: None,
+                tex_label: label,
+                summary: format!("Texture '{export_name}'"),
+            };
+        }
+        let Some(info) = read_material_info_single(p, d, cur_index as i32 + 1) else {
+            break;
+        };
+        let parent_ref = info.parent_ref;
+        hops.push((cur_owner.clone(), info));
+        let Some(pr) = parent_ref else {
+            break;
+        };
+        let Some(next_loc) = locate(cur_owner.as_deref(), ObjectRef::from_raw(pr), map, search)
+        else {
+            break;
+        };
+        cur_owner = next_loc.0;
+        cur_index = next_loc.1;
+    }
+
+    if hops.is_empty() {
+        let name = package_in(Some(cur_owner.as_deref()).flatten(), map, search)
+            .and_then(|(p, _)| p.exports.get(cur_index).map(|e| e.object_name.clone()))
+            .unwrap_or_else(|| "Untextured".to_string());
+        return ResolvedUe3Material {
+            material: translate_legacy_to_pbr(&name, None, None, None, 0, false),
+            diffuse: None,
+            normal: None,
+            tex_label: None,
+            summary: name,
+        };
+    }
+
+    // Resolve each texture reference inside the exact hop package that owns it,
+    // preferring the childmost hop for every channel.
+    let mut merged = hops.last().expect("non-empty hops").1.clone();
+    for (_, h) in hops.iter().rev().skip(1) {
+        merged = h.clone().with_parent(&merged);
+    }
+
+    let base = ue3_texture_in(initial_ctx, mat_ref, map, search, Channel::Diffuse);
+    let bump = ue3_texture_in(initial_ctx, mat_ref, map, search, Channel::Normal);
+    let mut first_tex_for =
+        |pick: fn(&Ue3MaterialInfo) -> Option<i32>| -> (Option<String>, Option<IrTexture>) {
+            for (owner, h) in &hops {
+                if let Some(raw_ref) = pick(h) {
+                    let (lbl, tex) = decode_ue3_texture_ref(
+                        owner.as_deref(),
+                        ObjectRef::from_raw(raw_ref),
+                        map,
+                        search,
+                    );
+                    if tex.is_some() || lbl.is_some() {
+                        return (lbl, tex);
+                    }
+                }
+            }
+            (None, None)
+        };
+
+    let (diff_label, mut diffuse) = if base.texture.is_some() {
+        (base.name, base.texture)
+    } else {
+        match first_tex_for(|h| h.diffuse_ref) {
+            (None, None) => first_tex_for(|h| h.emissive_ref),
+            found => found,
+        }
+    };
+    let normal = bump.texture.or_else(|| first_tex_for(|h| h.normal_ref).1);
+    let (op_label, opacity) = first_tex_for(|h| h.opacity_ref);
+
+    // If a separate Opacity/OpacityMask texture was wired on a Masked/Translucent material,
+    // bake its alpha/luminance into diffuse's alpha channel under a unique texture name.
+    if matches!(
+        merged.blend_mode,
+        crate::ir::material::BlendMode::Masked | crate::ir::material::BlendMode::Translucent
+    ) {
+        if let Some(op) = opacity.as_ref() {
+            if op_label.as_deref() != diff_label.as_deref() || diffuse.is_none() {
+                if let Some(comp) = crate::assets::ue2::material::composite_opacity(
+                    diffuse.as_ref(),
+                    op,
+                    &merged.name,
+                ) {
+                    diffuse = Some(comp);
+                }
+            }
+        }
+    }
+
+    let mut mat = translate_legacy_to_pbr(
+        &merged.name,
+        diffuse.clone(),
+        normal.clone(),
+        None,
+        0,
+        merged.two_sided,
+    );
+    mat.blend_mode = merged.blend_mode;
+    mat.opacity_mask = merged.blend_mode == crate::ir::material::BlendMode::Masked;
+    mat.alpha_cutoff = merged.alpha_cutoff;
+    mat.unlit = merged.unlit;
+    if merged.unlit && diffuse.is_some() {
+        mat.emissive_color = [1.0; 4];
+    }
+
+    ResolvedUe3Material {
+        material: mat,
+        diffuse,
+        normal,
+        tex_label: diff_label,
+        summary: merged.summary,
+    }
 }
 
 /// Each simple collision shape of `closure` as an untextured mesh named
@@ -805,7 +1080,7 @@ fn apply_ue3_surface(
     material.unlit = surface.unlit;
     if material.blend_mode == BlendMode::Masked {
         material.opacity_mask = true;
-        material.alpha_cutoff = Some(surface.alpha_cutoff.unwrap_or(0.3333));
+        material.alpha_cutoff = surface.alpha_cutoff.unwrap_or(0.3333);
     }
     if !matches!(
         surface.blend,
@@ -1570,13 +1845,38 @@ impl SlotTable {
         if let Some(&slot) = self.index.get(&key) {
             return slot;
         }
+        let is_ue2 = located
+            .as_ref()
+            .and_then(|(owner, _)| {
+                package_in(owner.as_deref(), map, search)
+                    .map(|(p, _)| p.header.generation == EngineGeneration::Ue2)
+            })
+            .unwrap_or_else(|| map.0.header.generation == EngineGeneration::Ue2);
+        let ue2_resolved = if is_ue2 {
+            located.as_ref().and_then(|(owner, i)| {
+                let mut resolver = MapUe2Resolver { map, search };
+                resolve_ue2_material(owner.as_deref(), *i, &mut resolver, flags)
+            })
+        } else {
+            None
+        };
         let texture_at = located.and_then(|(owner, i)| resolve_material(owner, i, map, search, 0));
-        let resolved = texture_at.clone().and_then(|(owner, i)| {
-            let (p, d) = package_in(owner.as_deref(), map, search)?;
-            crate::assets::read_texture(d, p, i).ok()
-        });
+        let (resolved, material) = match ue2_resolved {
+            Some(res) => {
+                let tex = res.diffuse.or(res.emissive);
+                (tex, res.material)
+            }
+            None => {
+                let resolved = texture_at.clone().and_then(|(owner, i)| {
+                    let (p, d) = package_in(owner.as_deref(), map, search)?;
+                    crate::assets::read_texture(d, p, i).ok()
+                });
+                let material =
+                    translate_legacy_to_pbr(&name, resolved.clone(), None, None, flags, false);
+                (resolved, material)
+            }
+        };
         let animation = texture_at.and_then(|(owner, i)| texture_animation(owner, i, map, search));
-        let material = translate_legacy_to_pbr(&name, resolved.clone(), None, None, flags, false);
         let slot = self.materials.len();
         self.status.push((
             if package_name.is_empty() {
@@ -1735,7 +2035,8 @@ fn build_world(
                 | poly_flags::TRANSLUCENT
                 | poly_flags::TWO_SIDED
                 | 0x40
-                | 0x20000);
+                | 0x20000
+                | crate::ir::material::PF_UNLIT);
         let slot = slots.slot(None, poly.texture, material_flags, (pkg, data), search);
         let (w, h) = slots.textures[slot]
             .as_ref()
@@ -2198,14 +2499,28 @@ fn locate(
             let class_name = pkg.imports.get(i as usize)?.class_name.clone();
             let (package_name, name) = import_path(pkg, i)?;
             let (other, _) = search.get(&package_name)?;
-            let index = other.exports.iter().position(|e| {
-                e.object_name.eq_ignore_ascii_case(&name)
-                    && if class_name.eq_ignore_ascii_case("Class") {
-                        e.class.is_null()
-                    } else {
-                        export_class_name(other, e).eq_ignore_ascii_case(&class_name)
-                    }
-            })?;
+            let index = other
+                .exports
+                .iter()
+                .position(|e| {
+                    e.object_name.eq_ignore_ascii_case(&name)
+                        && if class_name.eq_ignore_ascii_case("Class") {
+                            e.class.is_null()
+                        } else {
+                            export_class_name(other, e).eq_ignore_ascii_case(&class_name)
+                        }
+                })
+                .or_else(|| {
+                    (class_name.eq_ignore_ascii_case("Material")
+                        || is_ue2_material_class(&class_name))
+                    .then(|| {
+                        other.exports.iter().position(|e| {
+                            e.object_name.eq_ignore_ascii_case(&name)
+                                && is_ue2_material_class(&export_class_name(other, e))
+                        })
+                    })
+                    .flatten()
+                })?;
             Some((Some(package_name), index))
         }
     }

@@ -500,6 +500,16 @@ fn run_gltf_closure(
             &data,
             asset,
         )
+        .map(|mut closure| {
+            let dirs = unrealizer_core::convert::map::default_search_dirs(source, &[]);
+            unrealizer_core::convert::character::resolve_ue3_slots_from_search(
+                &mut closure,
+                &pkg,
+                &data,
+                &dirs,
+            );
+            closure
+        })
     } else {
         load_ue2_closure(
             CharacterSource::Ue2Package {

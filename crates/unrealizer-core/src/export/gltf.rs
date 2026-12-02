@@ -662,6 +662,10 @@ struct GltfMaterial {
     pbr_metallic_roughness: GltfPbrMetallicRoughness,
     #[serde(rename = "normalTexture", skip_serializing_if = "Option::is_none")]
     normal_texture: Option<GltfTextureRef>,
+    #[serde(rename = "emissiveTexture", skip_serializing_if = "Option::is_none")]
+    emissive_texture: Option<GltfTextureRef>,
+    #[serde(rename = "emissiveFactor", skip_serializing_if = "Option::is_none")]
+    emissive_factor: Option<[f32; 3]>,
     #[serde(rename = "alphaMode")]
     alpha_mode: &'static str,
     #[serde(rename = "alphaCutoff", skip_serializing_if = "Option::is_none")]
@@ -1233,17 +1237,47 @@ impl Document {
                 .as_ref()
                 .map(|m| m.name.clone())
                 .unwrap_or_else(|| format!("Slot{i}"));
-            let (base_color_factor, roughness_factor, metallic_factor, alpha_mode, double_sided) =
-                match material {
-                    Some(m) => (
+            let (
+                base_color_factor,
+                roughness_factor,
+                metallic_factor,
+                alpha_mode,
+                alpha_cutoff,
+                double_sided,
+                emissive_color,
+                unlit,
+                has_emissive_map,
+            ) = match material {
+                Some(m) => {
+                    let am = alpha_mode_for(m.blend_mode);
+                    (
                         m.base_color_tint,
                         m.roughness,
                         m.metallic,
-                        alpha_mode_for(m.blend_mode),
+                        am,
+                        (am == "MASK").then_some(m.alpha_cutoff),
                         m.two_sided,
-                    ),
-                    None => ([1.0, 1.0, 1.0, 1.0], 0.8, 0.0, "OPAQUE", false),
-                };
+                        [
+                            m.emissive_color[0],
+                            m.emissive_color[1],
+                            m.emissive_color[2],
+                        ],
+                        m.unlit,
+                        m.emissive_map.is_some(),
+                    )
+                }
+                None => (
+                    [1.0, 1.0, 1.0, 1.0],
+                    0.8,
+                    0.0,
+                    "OPAQUE",
+                    None,
+                    false,
+                    [0.0, 0.0, 0.0],
+                    false,
+                    false,
+                ),
+            };
 
             let mut texture_ref = |tex: &IrTexture| {
                 let index = *texture_by_name.entry(tex.name.clone()).or_insert_with(|| {
@@ -1269,6 +1303,23 @@ impl Document {
                 .get(i)
                 .and_then(Option::as_ref)
                 .map(&mut texture_ref);
+            let (emissive_texture, emissive_factor) = if unlit {
+                let tex = base_color_texture
+                    .as_ref()
+                    .map(|r| GltfTextureRef { index: r.index });
+                let factor = if emissive_color != [0.0, 0.0, 0.0] {
+                    Some(emissive_color)
+                } else if tex.is_some() {
+                    Some([1.0, 1.0, 1.0])
+                } else {
+                    None
+                };
+                (tex, factor)
+            } else if emissive_color != [0.0, 0.0, 0.0] && !has_emissive_map {
+                (None, Some(emissive_color))
+            } else {
+                (None, None)
+            };
 
             let extensions = material.as_ref().filter(|m| m.unlit).map(|_| {
                 let name = "KHR_materials_unlit";
@@ -1285,10 +1336,6 @@ impl Document {
                 .as_ref()
                 .filter(|m| m.blend_mode == BlendMode::Additive)
                 .map(|_| serde_json::json!({ "unrealizer_ue3_blend": "additive" }));
-            let alpha_cutoff = material
-                .as_ref()
-                .and_then(|m| m.alpha_cutoff)
-                .filter(|_| alpha_mode == "MASK");
             self.materials.push(GltfMaterial {
                 name,
                 pbr_metallic_roughness: GltfPbrMetallicRoughness {
@@ -1298,6 +1345,8 @@ impl Document {
                     metallic_factor,
                 },
                 normal_texture,
+                emissive_texture,
+                emissive_factor,
                 alpha_mode,
                 alpha_cutoff,
                 extensions,
@@ -1432,7 +1481,7 @@ mod tests {
         additive.unlit = true;
         let mut masked = IrMaterial::new("Fence");
         masked.blend_mode = BlendMode::Masked;
-        masked.alpha_cutoff = Some(0.35);
+        masked.alpha_cutoff = 0.35;
         closure.materials = vec![Some(additive), Some(masked)];
         let doc = export_closure(&closure, "char.bin", "textures").unwrap();
         let root: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
@@ -1459,6 +1508,51 @@ mod tests {
         let primitives = json["meshes"][0]["primitives"].as_array().unwrap();
         assert_eq!(primitives[0]["material"], 0);
         assert_eq!(primitives[1]["material"], 1);
+    }
+
+    #[test]
+    fn export_closure_emits_mask_cutoff_double_sided_and_emissive() {
+        let mut closure = two_slot_closure();
+        let mut mask_mat = IrMaterial::new("LeafMask");
+        mask_mat.blend_mode = BlendMode::Masked;
+        mask_mat.alpha_cutoff = 0.25;
+        mask_mat.two_sided = true;
+
+        let mut glow_mat = IrMaterial::new("UnlitGlow");
+        glow_mat.unlit = true;
+
+        closure.materials = vec![Some(mask_mat), Some(glow_mat)];
+        closure.textures = vec![
+            Some(one_pixel_texture("LeafTex")),
+            Some(one_pixel_texture("GlowTex")),
+        ];
+        let doc = export_closure(&closure, "char.bin", "textures").expect("export closure");
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let mats = json["materials"].as_array().unwrap();
+        assert_eq!(mats[0]["alphaMode"], "MASK");
+        assert!((mats[0]["alphaCutoff"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+        assert_eq!(mats[0]["doubleSided"], true);
+        assert!(mats[0].get("emissiveFactor").is_none());
+
+        assert_eq!(mats[1]["alphaMode"], "OPAQUE");
+        assert!(mats[1].get("alphaCutoff").is_none());
+        assert_eq!(
+            mats[1]["emissiveFactor"],
+            serde_json::json!([1.0, 1.0, 1.0])
+        );
+        assert!(mats[1]["emissiveTexture"]["index"].is_number());
+
+        // Lit shader with separate emissive_map must not reuse base_color_texture as emissiveTexture.
+        let mut lit_glow = IrMaterial::new("LitWithGlowMap");
+        lit_glow.emissive_map = Some("GlowMask".into());
+        lit_glow.emissive_color = [1.0; 4];
+        closure.materials = vec![Some(lit_glow)];
+        closure.textures = vec![Some(one_pixel_texture("DiffuseTex"))];
+        let doc = export_closure(&closure, "char.bin", "textures").expect("export closure");
+        let json: serde_json::Value = serde_json::from_str(&doc.json).unwrap();
+        let m0 = &json["materials"][0];
+        assert!(m0.get("emissiveTexture").is_none());
+        assert!(m0.get("emissiveFactor").is_none());
     }
 
     #[test]

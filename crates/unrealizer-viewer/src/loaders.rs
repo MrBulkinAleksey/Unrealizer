@@ -46,10 +46,25 @@ const VIEWABLE_CLASSES: &[&str] = &[
     "TextureCube",
     "Cubemap",
     "Material",
+    "MaterialInstance",
     "MaterialInstanceConstant",
     "Shader",
     "FinalBlend",
     "Combiner",
+    "ColorModifier",
+    "ConstantColor",
+    "FadeColor",
+    "TexModifier",
+    "TexPanner",
+    "TexScaler",
+    "TexRotator",
+    "TexOscillator",
+    "TexEnvMap",
+    "VariableTexPanner",
+    "MaterialSwitch",
+    "MaterialSequence",
+    "FallbackMaterial",
+    "ScriptedTexture",
     "Sound",
     "SoundNodeWave",
     "SoundWave",
@@ -106,6 +121,7 @@ pub struct ViewTexture {
     pub height: u32,
     pub format: String,
     pub mips: Vec<ViewImage>,
+    pub shader_summary: Option<String>,
 }
 
 /// Decoded/extracted audio payload ready for waveform display & playback.
@@ -388,6 +404,7 @@ fn view_texture_from_ir(
         height: first.height,
         format,
         mips,
+        shader_summary: None,
     })
 }
 
@@ -504,6 +521,7 @@ fn load_image_asset(path: &Path, ext: &str) -> anyhow::Result<LoadedAsset> {
             height,
             pixels: rgba.into_raw(),
         }],
+        shader_summary: None,
     }))
 }
 
@@ -537,12 +555,14 @@ fn load_golem(path: &Path, asset: Option<&str>) -> anyhow::Result<ViewMesh> {
         &search_dirs,
     )
     .map_err(|e| anyhow!("failed to decode {}: {e}", path.display()))?;
-    Ok(from_character(
+    let mut view = from_character(
         &closure.character,
         AssetKind::Character,
         format!("Unreal II · {}", file_label(path)),
         &closure.textures,
-    ))
+    );
+    view.apply_ir_materials(&closure.materials, &closure.textures);
+    Ok(view)
 }
 
 fn load_ue45_material_asset<F>(
@@ -572,11 +592,22 @@ where
                 if let Ok(tex) =
                     ue45::texture::read_texture(&tp.package, exp, &tp.data, tp.bulk.as_deref())
                 {
-                    return Ok(LoadedAsset::Texture(view_texture_from_ir(
+                    let mut vt = view_texture_from_ir(
                         &tex,
                         format!("{source} › {}", res.material.name),
                         "UE4 Texture2D".into(),
-                    )?));
+                    )?;
+                    let m = &res.material;
+                    vt.shader_summary = Some(format!(
+                        "UE4/5 Material blend={:?} two_sided={} unlit={} clip={:.2} rough={:.2} metal={:.2}",
+                        m.blend_mode,
+                        m.two_sided,
+                        m.unlit,
+                        m.alpha_cutoff,
+                        m.roughness,
+                        m.metallic
+                    ));
+                    return Ok(LoadedAsset::Texture(vt));
                 }
             }
         }
@@ -761,7 +792,134 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
                     format!("{source} › {}", obj.name),
                 )));
             }
-            "material" | "shader" | "finalblend" | "combiner" => {
+            c if unrealizer_core::assets::ue2::material::is_ue2_material_class(c)
+                || matches!(
+                    c,
+                    "material" | "materialinstance" | "materialinstanceconstant"
+                ) =>
+            {
+                if generation == EngineGeneration::Ue1 && c == "scriptedtexture" {
+                    use unrealizer_core::assets::common::{
+                        export_reader, object_name, read_property_list_ue12, skip_state_frame,
+                    };
+                    if let Some(exp) = pkg.exports.iter().find(|e| {
+                        e.object_name.eq_ignore_ascii_case(&obj.name)
+                            && export_class_name(&pkg, e).eq_ignore_ascii_case("ScriptedTexture")
+                    }) {
+                        if let Some(src_name) = (|| -> Option<String> {
+                            let mut r = export_reader(&pkg, exp, &data).ok()?;
+                            skip_state_frame(&mut r, exp).ok()?;
+                            let props = read_property_list_ue12(&mut r, &pkg).ok()?;
+                            let src = props
+                                .iter()
+                                .find(|p| p.name == "SourceTexture")?
+                                .as_object()
+                                .filter(|o| !o.is_null())?;
+                            Some(object_name(&pkg, src))
+                        })() {
+                            if let Ok(tex) = pkg.texture_by_name(&src_name, &data) {
+                                let mut vt = view_texture_from_ir(
+                                    &tex,
+                                    format!("{source} › {}", obj.name),
+                                    format!("{generation} ScriptedTexture"),
+                                )?;
+                                vt.shader_summary =
+                                    Some(format!("UE1 ScriptedTexture -> {src_name}"));
+                                return Ok(LoadedAsset::Texture(vt));
+                            }
+                        }
+                    }
+                }
+                if generation == EngineGeneration::Ue2 {
+                    if let Some(idx) = pkg.exports.iter().position(|e| {
+                        e.object_name.eq_ignore_ascii_case(&obj.name)
+                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
+                    }) {
+                        let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
+                        let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
+                        if let Some(res) =
+                            unrealizer_core::convert::map::resolve_ue2_material_export(
+                                &pkg,
+                                &data,
+                                idx,
+                                &mut search,
+                            )
+                        {
+                            let summary = res.summary.clone();
+                            if let Some(tex) = res.diffuse.or(res.emissive) {
+                                let mut vt = view_texture_from_ir(
+                                    &tex,
+                                    format!("{source} › {}", obj.name),
+                                    format!("{generation} {}", obj.class),
+                                )?;
+                                vt.shader_summary = Some(summary);
+                                return Ok(LoadedAsset::Texture(vt));
+                            }
+                            let text = format!(
+                                "Material: {}\nClass: {}\nSummary: {}\nBlend: {:?}\nUnlit: {}\nTwo-sided: {}\n",
+                                obj.name,
+                                obj.class,
+                                summary,
+                                res.material.blend_mode,
+                                res.material.unlit,
+                                res.material.two_sided
+                            );
+                            return Ok(LoadedAsset::Text(ViewText {
+                                name: obj.name.clone(),
+                                source,
+                                path: None,
+                                saved: text.clone(),
+                                text,
+                                language: obj.class.clone(),
+                            }));
+                        }
+                    }
+                }
+                if generation == EngineGeneration::Ue3 {
+                    if let Some(idx) = pkg.exports.iter().position(|e| {
+                        e.object_name.eq_ignore_ascii_case(&obj.name)
+                            && export_class_name(&pkg, e).eq_ignore_ascii_case(&obj.class)
+                    }) {
+                        let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
+                        let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
+                        if let Some(res) =
+                            unrealizer_core::convert::map::resolve_ue3_material_export(
+                                &pkg,
+                                &data,
+                                idx,
+                                &mut search,
+                            )
+                        {
+                            let summary = res.summary.clone();
+                            if let Some(tex) = res.diffuse {
+                                let mut vt = view_texture_from_ir(
+                                    &tex,
+                                    format!("{source} › {}", obj.name),
+                                    format!("{generation} {}", obj.class),
+                                )?;
+                                vt.shader_summary = Some(summary);
+                                return Ok(LoadedAsset::Texture(vt));
+                            }
+                            let text = format!(
+                                "Material: {}\nClass: {}\nSummary: {}\nBlend: {:?}\nUnlit: {}\nTwo-sided: {}\n",
+                                obj.name,
+                                obj.class,
+                                summary,
+                                res.material.blend_mode,
+                                res.material.unlit,
+                                res.material.two_sided
+                            );
+                            return Ok(LoadedAsset::Text(ViewText {
+                                name: obj.name.clone(),
+                                source,
+                                path: None,
+                                saved: text.clone(),
+                                text,
+                                language: obj.class.clone(),
+                            }));
+                        }
+                    }
+                }
                 if let Ok(tex) = pkg.texture_by_name(&obj.name, &data) {
                     return Ok(LoadedAsset::Texture(view_texture_from_ir(
                         &tex,
@@ -814,6 +972,32 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
             format!("{generation} {class}"),
         )?));
     }
+    if generation == EngineGeneration::Ue2 {
+        let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
+        let mut search = unrealizer_core::convert::map::PackageSearch::new(dirs);
+        for (idx, e) in pkg.exports.iter().enumerate() {
+            let class = export_class_name(&pkg, e);
+            if unrealizer_core::assets::ue2::material::is_ue2_material_class(&class) {
+                if let Some(res) = unrealizer_core::convert::map::resolve_ue2_material_export(
+                    &pkg,
+                    &data,
+                    idx,
+                    &mut search,
+                ) {
+                    let summary = res.summary.clone();
+                    if let Some(tex) = res.diffuse.or(res.emissive) {
+                        let mut vt = view_texture_from_ir(
+                            &tex,
+                            format!("{source} › {}", e.object_name),
+                            format!("{generation} {class}"),
+                        )?;
+                        vt.shader_summary = Some(summary);
+                        return Ok(LoadedAsset::Texture(vt));
+                    }
+                }
+            }
+        }
+    }
     if let Some(idx) = pkg
         .exports
         .iter()
@@ -863,13 +1047,15 @@ pub fn view_closure(
     closure: &unrealizer_core::ir::CharacterClosure,
     source: impl Into<String>,
 ) -> ViewMesh {
-    from_character(
+    let mut view = from_character(
         &closure.character,
         AssetKind::Character,
         source.into(),
         &closure.textures,
     )
-    .with_normal_maps(&closure.normal_textures)
+    .with_normal_maps(&closure.normal_textures);
+    view.apply_ir_materials(&closure.materials, &closure.textures);
+    view
 }
 
 fn from_character(
@@ -930,12 +1116,14 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 load_ue1_vertex_closure(src, &pkg, &data, obj_name, &skin_refs, &dirs)
             }
             .with_context(|| format!("no readable mesh in {}", path.display()))?;
-            Ok(from_character(
+            let mut view = from_character(
                 &closure.character,
                 AssetKind::Character,
                 source,
                 &closure.textures,
-            ))
+            );
+            view.apply_ir_materials(&closure.materials, &closure.textures);
+            Ok(view)
         }
         EngineGeneration::Ue2 if wants_static => load_ue2_static(path, &pkg, &data, object, source),
         EngineGeneration::Ue2 => {
@@ -960,12 +1148,16 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                 &skin_refs,
             );
             match closure {
-                Ok(c) => Ok(from_character(
-                    &c.character,
-                    AssetKind::Character,
-                    source,
-                    &c.textures,
-                )),
+                Ok(mut c) => {
+                    let dirs = unrealizer_core::convert::map::default_search_dirs(path, &[]);
+                    unrealizer_core::convert::character::resolve_ue2_slots_from_search(
+                        &mut c, &pkg, &data, &dirs,
+                    );
+                    let mut view =
+                        from_character(&c.character, AssetKind::Character, source, &c.textures);
+                    view.apply_ir_materials(&c.materials, &c.textures);
+                    Ok(view)
+                }
                 Err(char_err) => {
                     load_ue2_static(path, &pkg, &data, object, source).map_err(|sm_err| {
                         anyhow!("no readable skeletal or static mesh: {char_err}; {sm_err}")
@@ -1020,11 +1212,21 @@ fn load_ue2_static(
     source: String,
 ) -> anyhow::Result<ViewMesh> {
     use unrealizer_core::assets::common::find_static_mesh_export;
+    use unrealizer_core::convert::map::{default_search_dirs, load_static_mesh, PackageSearch};
 
     let sm_export = find_static_mesh_export(pkg, object.map(|o| o.name.as_str()))
         .ok_or_else(|| anyhow!("no StaticMesh export in {}", path.display()))?;
-    let mesh = ue2::read_static_mesh_export(pkg, sm_export, data)?;
-    Ok(ViewMesh::from_ir(&mesh, AssetKind::StaticMesh, source, &[]))
+    let mut search = PackageSearch::new(default_search_dirs(path, &[]));
+    let closure = load_static_mesh(pkg, data, &sm_export.object_name, &mut search)
+        .with_context(|| format!("failed to load StaticMesh {}", sm_export.object_name))?;
+    let mut view = ViewMesh::from_ir(
+        &closure.mesh,
+        AssetKind::StaticMesh,
+        source,
+        &closure.textures,
+    );
+    view.apply_ir_materials(&closure.materials, &closure.textures);
+    Ok(view)
 }
 
 fn load_ue3_static(
@@ -1042,13 +1244,15 @@ fn load_ue3_static(
     let mut search = PackageSearch::new(default_search_dirs(path, &[]));
     let closure = load_ue3_static_mesh(pkg, data, &sm_name, &mut search)
         .with_context(|| format!("failed to read StaticMesh {sm_name} in {}", path.display()))?;
-    Ok(ViewMesh::from_ir(
+    let mut view = ViewMesh::from_ir(
         &closure.mesh,
         AssetKind::StaticMesh,
         source,
         &closure.textures,
     )
-    .with_normal_maps(&closure.normal_textures))
+    .with_normal_maps(&closure.normal_textures);
+    view.apply_ir_materials(&closure.materials, &closure.textures);
+    Ok(view)
 }
 
 /// A cooked UE4/UE5 map, static mesh, or skeletal mesh from an already-loaded
@@ -1129,7 +1333,10 @@ fn apply_ue45_materials(
                 vm.name = ir_mat.name.clone();
             }
             vm.base_color = ir_mat.base_color_tint;
+            vm.blend_mode = ir_mat.blend_mode;
             vm.masked = matches!(ir_mat.blend_mode, BlendMode::Masked);
+            vm.alpha_cutoff = ir_mat.alpha_cutoff;
+            vm.unlit = ir_mat.unlit;
         }
     }
 }
@@ -1429,6 +1636,7 @@ fn load_map(path: &Path, pkg: &Package, data: &[u8], source: String) -> anyhow::
         v.influences.clear();
     }
     let mut view = ViewMesh::from_ir(&merged, AssetKind::Map, source, &map.textures);
+    view.apply_ir_materials(&map.materials, &map.textures);
     view.spawns = map
         .actors
         .iter()
@@ -1558,7 +1766,20 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
                 base_color: pbr.base_color_factor(),
                 texture,
                 normal_map,
+                blend_mode: match m.alpha_mode() {
+                    gltf::material::AlphaMode::Opaque => {
+                        unrealizer_core::ir::material::BlendMode::Opaque
+                    }
+                    gltf::material::AlphaMode::Mask => {
+                        unrealizer_core::ir::material::BlendMode::Masked
+                    }
+                    gltf::material::AlphaMode::Blend => {
+                        unrealizer_core::ir::material::BlendMode::Translucent
+                    }
+                },
                 masked: matches!(m.alpha_mode(), gltf::material::AlphaMode::Mask),
+                alpha_cutoff: m.alpha_cutoff().unwrap_or(0.5),
+                unlit: false,
                 one_sided: false,
             }
         })

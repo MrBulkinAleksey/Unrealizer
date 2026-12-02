@@ -719,28 +719,52 @@ fn apply_blend_and_two_sided(mat: &mut IrMaterial, props: &Props, is_base: bool)
         if let Some(ts) = props.get("TwoSided").and_then(Prop::as_i64) {
             mat.two_sided = ts != 0;
         }
+        if let Some(clip) = props.get("OpacityMaskClipValue").and_then(Prop::as_f64) {
+            mat.alpha_cutoff = (clip as f32).clamp(0.0, 1.0);
+        }
+        if let Some(sm) = props.get("ShadingModel").and_then(parse_is_unlit) {
+            mat.unlit = sm;
+        }
     } else if let Some(bpo) = props.get("BasePropertyOverrides").and_then(Prop::as_struct) {
-        let ov_bm = bpo
-            .get("bOverride_BlendMode")
-            .and_then(Prop::as_i64)
-            .unwrap_or(0)
-            != 0;
-        if ov_bm {
+        let bpo_flag = |k: &str| bpo.get(k).and_then(Prop::as_i64).unwrap_or(0) != 0;
+        if bpo_flag("bOverride_BlendMode") {
             if let Some(bm) = bpo.get("BlendMode").and_then(parse_blend_mode) {
                 mat.blend_mode = bm;
                 mat.opacity_mask = bm == BlendMode::Masked;
             }
         }
-        let ov_ts = bpo
-            .get("bOverride_TwoSided")
-            .and_then(Prop::as_i64)
-            .unwrap_or(0)
-            != 0;
-        if ov_ts {
+        if bpo_flag("bOverride_TwoSided") {
             if let Some(ts) = bpo.get("TwoSided").and_then(Prop::as_i64) {
                 mat.two_sided = ts != 0;
             }
         }
+        if bpo_flag("bOverride_OpacityMaskClipValue") {
+            if let Some(clip) = bpo.get("OpacityMaskClipValue").and_then(Prop::as_f64) {
+                mat.alpha_cutoff = (clip as f32).clamp(0.0, 1.0);
+            }
+        }
+        if bpo_flag("bOverride_ShadingModel") {
+            if let Some(sm) = bpo.get("ShadingModel").and_then(parse_is_unlit) {
+                mat.unlit = sm;
+            }
+        }
+    }
+}
+
+fn parse_is_unlit(prop: &Prop) -> Option<bool> {
+    if let Some(s) = prop.as_str() {
+        let u = s.to_ascii_uppercase();
+        if u.contains("UNLIT") {
+            return Some(true);
+        }
+        if u.contains("MSM_") {
+            return Some(false);
+        }
+    }
+    match prop.as_i64()? {
+        // EMaterialShadingModel::MSM_Unlit = 0, MSM_DefaultLit = 1, ...
+        0 => Some(true),
+        _ => Some(false),
     }
 }
 
@@ -814,7 +838,7 @@ fn apply_scalar_and_vector_params(mat: &mut IrMaterial, props: &Props) {
             key.as_str(),
             "basecolor" | "base_color" | "base color" | "diffuse" | "albedo" | "tint" | "color"
         ) {
-            mat.base_color_tint = color;
+            mat.base_color_tint = [color[0], color[1], color[2], 1.0];
         } else if key.contains("emissive") {
             mat.emissive_color = color;
         }
@@ -1004,11 +1028,15 @@ mod tests {
         let props = Props(vec![
             ("BlendMode".into(), Prop::Name("BLEND_Masked".into())),
             ("TwoSided".into(), Prop::Bool(true)),
+            ("OpacityMaskClipValue".into(), Prop::Float(0.25)),
+            ("ShadingModel".into(), Prop::Name("MSM_Unlit".into())),
         ]);
         apply_blend_and_two_sided(&mut mat, &props, true);
         assert_eq!(mat.blend_mode, BlendMode::Masked);
         assert!(mat.opacity_mask);
         assert!(mat.two_sided);
+        assert!((mat.alpha_cutoff - 0.25).abs() < 1e-6);
+        assert!(mat.unlit);
 
         // Child override beats parent without changing child unless bOverride_* is set.
         let child_props = Props(vec![(
@@ -1018,12 +1046,18 @@ mod tests {
                 Props(vec![
                     ("bOverride_BlendMode".into(), Prop::Bool(true)),
                     ("BlendMode".into(), Prop::Int(2)),
+                    ("bOverride_OpacityMaskClipValue".into(), Prop::Bool(true)),
+                    ("OpacityMaskClipValue".into(), Prop::Float(0.6)),
+                    ("bOverride_ShadingModel".into(), Prop::Bool(true)),
+                    ("ShadingModel".into(), Prop::Int(1)), // MSM_DefaultLit
                 ]),
             ),
         )]);
         apply_blend_and_two_sided(&mut mat, &child_props, false);
         assert_eq!(mat.blend_mode, BlendMode::Translucent);
         assert!(!mat.opacity_mask);
+        assert!((mat.alpha_cutoff - 0.6).abs() < 1e-6);
+        assert!(!mat.unlit);
     }
 
     #[test]

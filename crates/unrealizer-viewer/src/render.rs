@@ -301,6 +301,9 @@ struct ModelUniform {
 struct MaterialUniform {
     base_color: [f32; 4],
     flags: [f32; 4],
+    // x = blend mode (0=opaque, 1=masked, 2=translucent, 3=additive, 4=modulate),
+    // y = unlit (0/1), z = alpha_cutoff
+    params: [f32; 4],
 }
 
 #[repr(C)]
@@ -322,7 +325,7 @@ struct GpuModel {
     vertices: wgpu::Buffer,
     indices: wgpu::Buffer,
     model_bind: wgpu::BindGroup,
-    materials: Vec<wgpu::BindGroup>,
+    materials: Vec<(wgpu::BindGroup, unrealizer_core::ir::material::BlendMode)>,
     sections: Vec<(usize, u32, u32)>,
     wire: Option<Vec<(wgpu::Buffer, u32)>>,
 }
@@ -384,6 +387,9 @@ pub struct ViewportRenderer {
     sampler: wgpu::Sampler,
     white: wgpu::TextureView,
     mesh_pipeline: wgpu::RenderPipeline,
+    translucent_pipeline: wgpu::RenderPipeline,
+    additive_pipeline: wgpu::RenderPipeline,
+    modulate_pipeline: wgpu::RenderPipeline,
     line_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
     models: Vec<GpuModel>,
@@ -524,35 +530,89 @@ impl ViewportRenderer {
             ..depth(true, wgpu::CompareFunction::Less)
         };
 
-        let mesh_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mesh"),
-            layout: Some(&mesh_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_mesh"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<MeshVertex>() as u64,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
-                })],
+        let make_mesh_pipeline = |label, blend: wgpu::BlendState, depth_state| {
+            let target = [Some(wgpu::ColorTargetState {
+                format: COLOR_FORMAT,
+                blend: Some(blend),
+                write_mask: wgpu::ColorWrites::ALL,
+            })];
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&mesh_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_mesh"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(wgpu::VertexBufferLayout {
+                        array_stride: std::mem::size_of::<MeshVertex>() as u64,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+                    })],
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(depth_state),
+                multisample,
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs_mesh"),
+                    compilation_options: Default::default(),
+                    targets: &target,
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let mesh_pipeline = make_mesh_pipeline(
+            "mesh",
+            wgpu::BlendState::ALPHA_BLENDING,
+            surface_depth.clone(),
+        );
+        let alpha_depth = wgpu::DepthStencilState {
+            bias: surface_depth.bias,
+            ..depth(false, wgpu::CompareFunction::LessEqual)
+        };
+        let translucent_pipeline = make_mesh_pipeline(
+            "mesh-translucent",
+            wgpu::BlendState::ALPHA_BLENDING,
+            alpha_depth.clone(),
+        );
+        let additive_pipeline = make_mesh_pipeline(
+            "mesh-additive",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::One,
+                    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+                    operation: wgpu::BlendOperation::Add,
+                },
             },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
+            alpha_depth.clone(),
+        );
+        let modulate_pipeline = make_mesh_pipeline(
+            "mesh-modulate",
+            wgpu::BlendState {
+                color: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Dst,
+                    dst_factor: wgpu::BlendFactor::Src,
+                    operation: wgpu::BlendOperation::Add,
+                },
+                alpha: wgpu::BlendComponent {
+                    src_factor: wgpu::BlendFactor::Zero,
+                    dst_factor: wgpu::BlendFactor::One,
+                    operation: wgpu::BlendOperation::Add,
+                },
             },
-            depth_stencil: Some(surface_depth),
-            multisample,
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_mesh"),
-                compilation_options: Default::default(),
-                targets: &color_target,
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+            alpha_depth,
+        );
+        let _ = &color_target;
 
         let line_pipeline_with = |label, depth_state| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -597,6 +657,9 @@ impl ViewportRenderer {
             sampler,
             white,
             mesh_pipeline,
+            translucent_pipeline,
+            additive_pipeline,
+            modulate_pipeline,
             line_pipeline,
             overlay_pipeline,
             models: Vec::new(),
@@ -747,21 +810,31 @@ impl ViewportRenderer {
                 let normal = m.normal_map.as_ref().map(|map| {
                     upload_image(device, queue, &map.image, wgpu::TextureFormat::Rgba8Unorm)
                 });
+                let blend_code = match m.blend_mode {
+                    unrealizer_core::ir::material::BlendMode::Opaque => 0.0,
+                    unrealizer_core::ir::material::BlendMode::Masked => 1.0,
+                    unrealizer_core::ir::material::BlendMode::Translucent => 2.0,
+                    unrealizer_core::ir::material::BlendMode::Additive => 3.0,
+                    unrealizer_core::ir::material::BlendMode::Modulate => 4.0,
+                };
                 let uniform = MaterialUniform {
                     base_color: m.base_color,
                     flags: [
                         view.is_some() as u32 as f32,
-                        m.masked as u32 as f32,
+                        (m.masked
+                            || m.blend_mode == unrealizer_core::ir::material::BlendMode::Masked)
+                            as u32 as f32,
                         m.one_sided as u32 as f32,
                         m.normal_map.as_ref().map_or(0.0, |map| map.scale),
                     ],
+                    params: [blend_code, m.unlit as u32 as f32, m.alpha_cutoff, 0.0],
                 };
                 let buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("material"),
                     contents: bytemuck::bytes_of(&uniform),
                     usage: wgpu::BufferUsages::UNIFORM,
                 });
-                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("material"),
                     layout: &self.material_layout,
                     entries: &[
@@ -786,7 +859,8 @@ impl ViewportRenderer {
                             ),
                         },
                     ],
-                })
+                });
+                (bind, m.blend_mode)
             })
             .collect();
 
@@ -936,6 +1010,9 @@ impl ViewportRenderer {
             pass.set_bind_group(0, &self.frame_bind, &[]);
 
             if options.mode.draws_surface() {
+                use unrealizer_core::ir::material::BlendMode;
+
+                // Pass 1: opaque and alpha-tested (masked) surfaces write depth.
                 pass.set_pipeline(&self.mesh_pipeline);
                 for m in &self.models {
                     pass.set_bind_group(1, &m.model_bind, &[]);
@@ -945,10 +1022,54 @@ impl ViewportRenderer {
                         if count == 0 {
                             continue;
                         }
-                        let bind = m.materials.get(material).or(m.materials.first());
-                        if let Some(bind) = bind {
-                            pass.set_bind_group(2, bind, &[]);
-                            pass.draw_indexed(start..start + count, 0, 0..1);
+                        if let Some((bind, mode)) =
+                            m.materials.get(material).or(m.materials.first())
+                        {
+                            if matches!(mode, BlendMode::Opaque | BlendMode::Masked) {
+                                pass.set_bind_group(2, bind, &[]);
+                                pass.draw_indexed(start..start + count, 0, 0..1);
+                            }
+                        }
+                    }
+                }
+
+                // Pass 2: blended (translucent / additive / modulate) surfaces without depth writes.
+                for (pipeline, target_mode) in [
+                    (&self.translucent_pipeline, BlendMode::Translucent),
+                    (&self.additive_pipeline, BlendMode::Additive),
+                    (&self.modulate_pipeline, BlendMode::Modulate),
+                ] {
+                    let mut bound_pipeline = false;
+                    for m in &self.models {
+                        let has_match = m.sections.iter().any(|&(mat, _, count)| {
+                            count > 0
+                                && m.materials
+                                    .get(mat)
+                                    .or(m.materials.first())
+                                    .is_some_and(|(_, mode)| *mode == target_mode)
+                        });
+                        if !has_match {
+                            continue;
+                        }
+                        if !bound_pipeline {
+                            pass.set_pipeline(pipeline);
+                            bound_pipeline = true;
+                        }
+                        pass.set_bind_group(1, &m.model_bind, &[]);
+                        pass.set_vertex_buffer(0, m.vertices.slice(..));
+                        pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        for &(material, start, count) in &m.sections {
+                            if count == 0 {
+                                continue;
+                            }
+                            if let Some((bind, mode)) =
+                                m.materials.get(material).or(m.materials.first())
+                            {
+                                if *mode == target_mode {
+                                    pass.set_bind_group(2, bind, &[]);
+                                    pass.draw_indexed(start..start + count, 0, 0..1);
+                                }
+                            }
                         }
                     }
                 }

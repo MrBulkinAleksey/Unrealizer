@@ -525,7 +525,26 @@ fn class_icon(class: &str) -> &'static str {
         "staticmesh" => "◼",
         "level" => "🗺",
         "texture" | "texture2d" | "texturecube" | "cubemap" => "🖼",
-        "material" | "materialinstanceconstant" | "shader" | "finalblend" | "combiner" => "🎨",
+        "material"
+        | "materialinstance"
+        | "materialinstanceconstant"
+        | "shader"
+        | "finalblend"
+        | "combiner"
+        | "colormodifier"
+        | "constantcolor"
+        | "fadecolor"
+        | "texmodifier"
+        | "texpanner"
+        | "texscaler"
+        | "texrotator"
+        | "texoscillator"
+        | "texenvmap"
+        | "variabletexpanner"
+        | "materialswitch"
+        | "materialsequence"
+        | "fallbackmaterial"
+        | "scriptedtexture" => "🎨",
         "sound" | "soundnodewave" | "soundwave" | "music" => "🔊",
         "class" => "📜",
         _ => "🏃",

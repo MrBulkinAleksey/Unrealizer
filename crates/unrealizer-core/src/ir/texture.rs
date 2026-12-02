@@ -67,6 +67,12 @@ pub struct IrTexture {
     /// Whether the source engine treats this texture's color data as
     /// sRGB-encoded (as opposed to linear, e.g. normal maps).
     pub srgb: bool,
+    /// UE2 `UTexture.bMasked` (alpha-tested cutout).
+    pub masked: bool,
+    /// UE2 `UTexture.bAlphaTexture` (alpha-blended).
+    pub alpha_texture: bool,
+    /// UE2 `UTexture.bTwoSided`.
+    pub two_sided: bool,
 }
 
 impl IrTexture {
@@ -77,6 +83,9 @@ impl IrTexture {
             height: 0,
             mips: Vec::new(),
             srgb: true,
+            masked: false,
+            alpha_texture: false,
+            two_sided: false,
         }
     }
 

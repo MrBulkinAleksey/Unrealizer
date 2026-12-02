@@ -33,7 +33,7 @@ pub fn decode_dxt3(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> 
         let alpha = alpha_nibble * 17;
 
         let (c0, c1) = (read_u16(block, 8), read_u16(block, 10));
-        let palette = bc1_palette(c0, c1);
+        let palette = bc1_palette_opaque(c0, c1);
         let index = (block[12 + ((y * 4 + x) >> 2)] >> (((y * 4 + x) & 3) * 2)) & 0x3;
         let color = palette[index as usize];
         [color[0], color[1], color[2], alpha]
@@ -50,7 +50,7 @@ pub fn decode_dxt5(data: &[u8], width: usize, height: usize) -> Result<Vec<u8>> 
         let alpha = bc3_alpha(a0, a1, index);
 
         let (c0, c1) = (read_u16(block, 8), read_u16(block, 10));
-        let palette = bc1_palette(c0, c1);
+        let palette = bc1_palette_opaque(c0, c1);
         let index = (block[12 + ((y * 4 + x) >> 2)] >> (((y * 4 + x) & 3) * 2)) & 0x3;
         let color = palette[index as usize];
         [color[0], color[1], color[2], alpha]
@@ -117,6 +117,20 @@ fn decode_blocks(
     Ok(rgba)
 }
 
+/// BC1 palette for the color block of DXT3/DXT5: always the 4-color opaque
+/// interpolation, never transparent black, regardless of `c0 <= c1`.
+fn bc1_palette_opaque(c0: u16, c1: u16) -> [[u8; 4]; 4] {
+    let [r0, g0, b0] = expand_rgb565(c0);
+    let [r1, g1, b1] = expand_rgb565(c1);
+    let mix = |a: u8, b: u8| ((2 * a as u16 + b as u16) / 3) as u8;
+    [
+        [r0, g0, b0, 255],
+        [r1, g1, b1, 255],
+        [mix(r0, r1), mix(g0, g1), mix(b0, b1), 255],
+        [mix(r1, r0), mix(g1, g0), mix(b1, b0), 255],
+    ]
+}
+
 /// The four BC1 block colors as RGBA. `c0 <= c1` selects the 3-color +
 /// transparent-black mode.
 fn bc1_palette(c0: u16, c1: u16) -> [[u8; 4]; 4] {
@@ -166,28 +180,21 @@ fn alpha_index(block: &[u8], p: usize) -> u8 {
     } else {
         (lo >> shift) | (hi << (8 - shift))
     };
-    (value & 0x7) as u8
+    value & 0x7
 }
 
 /// Map a BC3 alpha index (0-7) through the interpolated alpha ramp.
 fn bc3_alpha(a0: u8, a1: u8, index: u8) -> u8 {
+    let k = (index as u16).wrapping_sub(1);
     match index {
-        // 0/1 are the anchor colors, 6/7 are degenerate in the a0 <= a1 mode.
         0 => a0,
         1 => a1,
-        2..=5 => {
-            // a0 > a1: 6 steps of (a1-a0)/7 between anchors.
-            // a0 <= a1: 4 steps of (a1-a0)/5 between anchors.
-            let (k, steps) = if a0 > a1 {
-                (index - 1, 7)
-            } else {
-                (index - 1, 5)
-            };
-            (((steps - k) as u16 * a0 as u16 + k as u16 * a1 as u16) / steps as u16) as u8
-        }
+        // a0 > a1: six interpolated values (indices 2..=7), divisor 7.
+        2..=7 if a0 > a1 => (((7 - k) * a0 as u16 + k * a1 as u16) / 7) as u8,
+        // a0 <= a1: four interpolated values (2..=5), divisor 5; 6 = 0, 7 = 255.
+        2..=5 => (((5 - k) * a0 as u16 + k * a1 as u16) / 5) as u8,
         6 => 0,
-        7 => 255,
-        _ => unreachable!(),
+        _ => 255,
     }
 }
 
@@ -269,6 +276,47 @@ mod tests {
         block[10..12].copy_from_slice(&0x07E0u16.to_le_bytes());
         let rgba = decode_dxt5(&block, 4, 4).unwrap();
         assert_eq!(&rgba[..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn bc3_alpha_eight_value_mode() {
+        // a0 > a1: indices 2..=7 interpolate with divisor 7.
+        assert_eq!(bc3_alpha(255, 0, 0), 255);
+        assert_eq!(bc3_alpha(255, 0, 1), 0);
+        assert_eq!(bc3_alpha(255, 0, 6), 72); // k=5: (2*255)/7
+        assert_eq!(bc3_alpha(255, 0, 7), 36); // k=6: (1*255)/7
+    }
+
+    #[test]
+    fn bc3_alpha_six_value_mode() {
+        // a0 <= a1: 6 -> 0, 7 -> 255.
+        assert_eq!(bc3_alpha(10, 200, 6), 0);
+        assert_eq!(bc3_alpha(10, 200, 7), 255);
+        assert_eq!(bc3_alpha(0, 255, 2), 51); // k=1: 255/5
+    }
+
+    fn color_block_c0_le_c1(alpha_bytes: [u8; 8]) -> Vec<u8> {
+        let mut block = alpha_bytes.to_vec();
+        block.extend_from_slice(&0x0000u16.to_le_bytes()); // c0 = black
+        block.extend_from_slice(&0xFFFFu16.to_le_bytes()); // c1 = white (c0 <= c1)
+        block.extend_from_slice(&[0xFF; 4]); // all color indices 3
+        block
+    }
+
+    #[test]
+    fn dxt3_index3_with_c0_le_c1_is_opaque() {
+        let rgba = decode_dxt3(&color_block_c0_le_c1([0xFF; 8]), 4, 4).unwrap();
+        // index 3 = (c0 + 2*c1)/3 = 170, alpha stays explicit (255), not 0.
+        assert_eq!(&rgba[..4], &[170, 170, 170, 255]);
+    }
+
+    #[test]
+    fn dxt5_index3_with_c0_le_c1_is_opaque() {
+        let mut alpha = [0u8; 8];
+        alpha[0] = 255; // a0
+        alpha[1] = 0; // a1; indices all 0 -> a0
+        let rgba = decode_dxt5(&color_block_c0_le_c1(alpha), 4, 4).unwrap();
+        assert_eq!(&rgba[..4], &[170, 170, 170, 255]);
     }
 
     #[test]

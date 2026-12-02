@@ -7,6 +7,7 @@
 //! UEViewer `UnMesh2.h` / `UnMesh2.cpp` / `UnAnim2.cpp`.
 
 mod anim;
+pub mod material;
 mod mesh;
 mod static_mesh;
 
