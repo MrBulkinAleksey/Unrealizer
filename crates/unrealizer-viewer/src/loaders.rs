@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Context};
 use glam::{Mat4, Vec3};
 use unrealizer_core::assets::common::export_class_name;
-use unrealizer_core::assets::{ue1, ue2};
+use unrealizer_core::assets::ue1;
 use unrealizer_core::convert::character::{load_ue2_closure, load_ue3_closure};
 use unrealizer_core::convert::map::{default_search_dirs, load_ue3_static_mesh, PackageSearch};
 use unrealizer_core::ir::closure::CharacterSource;

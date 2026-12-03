@@ -315,6 +315,8 @@ fn read_map_actor(
         base: None,
         lift_motion: None,
         decal: None,
+        particle_system: None,
+        particle_scale: None,
         brush: None,
         brush_faces: Vec::new(),
     };
@@ -323,6 +325,7 @@ fn read_map_actor(
     let mut scale3d = [1.0; 3];
     let mut collision_enabled = true;
     let mut decal_component = ObjectRef::Null;
+    let mut emitter_component = ObjectRef::Null;
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         if tag.is_type("BoolProperty") {
             if is_blocking_collision_flag(&tag.name) {
@@ -348,6 +351,9 @@ fn read_map_actor(
             }
             ("Decal", 4) if tag.is_type("ObjectProperty") => {
                 decal_component = ObjectRef::from_raw(r.read_i32()?);
+            }
+            ("ParticleSystemComponent", 4) if tag.is_type("ObjectProperty") => {
+                emitter_component = ObjectRef::from_raw(r.read_i32()?);
             }
             ("URL", size) if size >= 4 && tag.is_type("StrProperty") => {
                 // UE3 actor properties serialize the FString count as int32.
@@ -387,6 +393,25 @@ fn read_map_actor(
                 Ok(decal) => actor.decal = decal,
                 Err(error) => {
                     tracing::warn!(actor = %actor.name, %error, "could not read UE3 decal")
+                }
+            }
+        }
+    }
+    if let ObjectRef::Export(index) = emitter_component {
+        if let Some(component) = pkg.exports.get(index as usize).filter(|component| {
+            component.outer == ObjectRef::Export(id - 1)
+                && export_class_name(pkg, component) == "ParticleSystemComponent"
+        }) {
+            match particle_template(pkg, component, data) {
+                Ok(template) => {
+                    actor.particle_system = template;
+                    actor.particle_scale = actor
+                        .particle_system
+                        .as_ref()
+                        .and_then(|_| (scale.is_finite() && scale > 0.0).then_some(scale));
+                }
+                Err(error) => {
+                    tracing::warn!(actor = %actor.name, %error, "could not read UE3 particle template")
                 }
             }
         }
@@ -438,6 +463,29 @@ fn read_map_actor(
         }
     }
     Ok(actor)
+}
+
+fn particle_template(
+    pkg: &Package,
+    component: &ExportEntry,
+    data: &[u8],
+) -> Result<Option<String>> {
+    if component.flags & RF_COMPONENT_TEMPLATE_NAME != 0 {
+        return Ok(None);
+    }
+    let mut r = export_reader(pkg, component, data)?;
+    skip_component_prefix_ue3(&mut r)?;
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        if tag.name == "Template" && tag.size == 4 && tag.is_type("ObjectProperty") {
+            let reference = ObjectRef::from_raw(r.read_i32()?);
+            if !reference.is_null() {
+                return Ok(Some(object_name(pkg, reference)));
+            }
+        } else {
+            props::skip_value(&mut r, &tag)?;
+        }
+    }
+    Ok(None)
 }
 
 fn read_decal(

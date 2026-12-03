@@ -493,6 +493,12 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     lift_count, lift_exit_count = _import_lifts(editor, map_actors, gltf, by_node, modes)
     decal_count, unresolved_decals, decal_materials = _import_decals(
         editor, gltf_path.parent, destination, map_actors, decal_sources)
+    liquids = sidecar.get('liquids')
+    liquid_counts = {}
+    if liquids:
+        helper = runpy.run_path(str(gltf_path.with_name('import_ue_liquids.py')))
+        liquid_counts = helper['import_liquids'](
+            editor, gltf_path.parent, destination, liquids, map_actors, gltf, by_node)
     nav_bounds_created, nav_projected, nav_anchors = False, 0, 0
     if build_navigation:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
@@ -504,7 +510,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             raise RuntimeError(f'Could not save assets in {destination}')
         if not levels.save_current_level():
             raise RuntimeError('Could not save the level')
-    return {'mesh_assets': len(assets), 'mesh_actors': len(by_node),
+    return {**liquid_counts, 'mesh_assets': len(assets), 'mesh_actors': len(by_node),
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),
             'disabled_actors': disabled_count, 'additive_materials': len(additive_materials),

@@ -250,6 +250,30 @@ pub fn run(
             output_dir.join("import_ue_map.py"),
             include_str!("../../../../scripts/import_ue_map.py"),
         )?;
+        if !closure.liquids.surfaces.is_empty()
+            || !closure.liquids.mist.is_empty()
+            || closure.liquids.slime.is_some()
+        {
+            let folder = output_dir.join("liquids");
+            std::fs::create_dir_all(&folder)?;
+            let mut surfaces = Vec::new();
+            for surface in &closure.liquids.surfaces {
+                let textures = write_liquid_textures(&folder, surface.profile, &surface.textures)?;
+                surfaces.push(
+                    serde_json::json!({"slot": surface.slot, "profile": surface.profile,
+                                                 "textures": textures}),
+                );
+            }
+            manifest["liquids"] = serde_json::json!({
+                "surfaces": surfaces,
+                "mist": write_liquid_textures(&folder, "mist", &closure.liquids.mist)?,
+                "slime": closure.liquids.slime,
+            });
+            std::fs::write(
+                output_dir.join("import_ue_liquids.py"),
+                include_str!("../../../../scripts/import_ue_liquids.py"),
+            )?;
+        }
     }
     if let Some(baked) = closure.baked_lighting {
         let directory = output_dir.join("lightmaps");
@@ -350,6 +374,24 @@ pub fn run(
     Ok(())
 }
 
+fn write_liquid_textures(
+    folder: &Path,
+    profile: &str,
+    textures: &[(&str, unrealizer_core::ir::IrTexture)],
+) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
+    textures
+        .iter()
+        .map(|(role, texture)| {
+            let name = format!("{profile}_{role}.png");
+            std::fs::write(folder.join(&name), encode_texture_png(texture)?)?;
+            Ok((
+                role.to_string(),
+                serde_json::json!({"file": name, "srgb": texture.srgb}),
+            ))
+        })
+        .collect()
+}
+
 /// Collision is sidecar data, so ordinary glTF viewers still see the same scene.
 fn map_collision(
     closure: &unrealizer_core::convert::map::MapClosure,
@@ -431,6 +473,7 @@ mod tests {
             triangles: vec![[2, 1, 0], [0, 1, 3], [1, 2, 3], [2, 0, 3]],
         };
         let closure = MapClosure {
+            liquids: Default::default(),
             level: IrLevel::default(),
             world: IrSkeletalMesh::new("BSP"),
             terrains: vec![IrSkeletalMesh::new("Terrain")],

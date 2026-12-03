@@ -161,6 +161,10 @@ pub struct IrMapActor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decal: Option<IrDecal>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub particle_system: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub particle_scale: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<u32>,
     /// Brush faces in world-space Unreal units, including the actor transform.
     #[serde(skip_serializing_if = "Vec::is_empty")]

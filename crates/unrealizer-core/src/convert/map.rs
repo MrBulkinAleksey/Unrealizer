@@ -23,6 +23,8 @@ use crate::package::{EngineGeneration, ObjectRef, Package};
 
 mod lighting;
 pub use lighting::MapBakedLighting;
+mod liquids;
+pub use liquids::{MapLiquidSurface, MapLiquids};
 
 /// File extensions the engine searches for a package name.
 const PACKAGE_EXTENSIONS: [&str; 10] = [
@@ -93,6 +95,11 @@ pub(crate) fn find_package_file(dirs: &[PathBuf], name: &str) -> Option<PathBuf>
 /// The outermost package name and object name of an import.
 fn import_path(pkg: &Package, index: u32) -> Option<(String, String)> {
     let import = pkg.imports.get(index as usize)?;
+    if pkg.header.generation == EngineGeneration::Ue3 {
+        // Cooked maps can point through import and export groups in one path.
+        let groups = ue3_outer_path(pkg, import.outer)?;
+        return Some((groups.first()?.to_string(), import.object_name.clone()));
+    }
     let mut outer = import.outer;
     let mut top = None;
     let mut guard = 0;
@@ -121,6 +128,7 @@ pub struct MapClosure {
     /// UE3 collision per placed mesh, in mesh space.
     pub placed_collision: Option<Vec<PlacedMeshCollision>>,
     pub baked_lighting: Option<MapBakedLighting>,
+    pub liquids: MapLiquids,
     /// Actors with the index of the placed mesh each one draws.
     pub actors: Vec<(IrActor, Option<usize>)>,
     pub materials: Vec<Option<IrMaterial>>,
@@ -890,6 +898,7 @@ pub fn load_map(
         placed_meshes,
         placed_collision: None,
         baked_lighting: None,
+        liquids: MapLiquids::default(),
         actors,
         materials: slots.materials,
         textures: slots.textures,
@@ -929,6 +938,7 @@ pub fn load_linear_map(
         placed_meshes: Vec::new(),
         placed_collision: None,
         baked_lighting: None,
+        liquids: MapLiquids::default(),
         actors: Vec::new(),
         materials: slots.materials,
         textures: slots.textures,
@@ -1779,6 +1789,7 @@ fn load_ue3_map(
         decal.material_slot = Some(slot);
     }
     let texture_animations = vec![None; slots.materials.len()];
+    let liquids = liquids::collect((pkg, data), search, &slots.materials, &level.map_actors);
     Ok(MapClosure {
         level,
         world,
@@ -1786,6 +1797,7 @@ fn load_ue3_map(
         placed_meshes,
         placed_collision: Some(placed_collision),
         baked_lighting,
+        liquids,
         actors,
         materials: slots.materials,
         textures: slots.textures,

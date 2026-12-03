@@ -168,6 +168,14 @@ composites DBuffer color before applying the lightmaps. Complex animated
 material graphs and per-decal receiver lists are approximated by a static
 texture projection.
 
+Supported UT3 acid surfaces export their source normal maps and waterfall
+mask under `liquids/`. The Unreal importer applies two scrolling normal
+layers, animated color and refraction to the original surface placements.
+It also imports axis-aligned `UTSlimeVolume` brushes when it can read the
+class defaults from `UTGame.u`. Goo mist uses the supported `P_UN_Liquid_GooFalls`
+profile in projects that expose `UTParticleImportTools` to Editor Python.
+These liquid graphs are UE5 approximations of the original materials.
+
 For supported two-stop vertical lifts in PC UT3 maps, `map.json` records the
 displacement and duration from the Kismet movement track, plus the source
 links to moving props and exits. In Unreal Tournament projects that expose
