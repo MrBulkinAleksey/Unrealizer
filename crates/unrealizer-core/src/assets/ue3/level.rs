@@ -147,7 +147,7 @@ pub(super) fn skip_state_frame_ue3(r: &mut PkgReader<'_>, export: &ExportEntry) 
     props::skip_net_index(r)
 }
 
-fn skip_component_prefix_ue3(r: &mut PkgReader<'_>) -> Result<()> {
+pub(super) fn skip_component_prefix_ue3(r: &mut PkgReader<'_>) -> Result<()> {
     let _template_owner_class = r.read_i32()?;
     props::skip_net_index(r)
 }

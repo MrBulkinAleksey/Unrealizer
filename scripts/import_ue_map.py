@@ -694,6 +694,11 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             editor, destination, clips, placements, world_scale, preview_delayed_matinee,
             graph=sidecar.get('kismet'), actors=map_actors)
 
+    audio_counts = {}
+    if ambient := sidecar.get('ambient'):
+        helper = runpy.run_path(str(gltf_path.with_name('import_ue_ambient.py')))
+        audio_counts = helper['import_ambient'](editor, gltf_path.parent, destination, ambient, world_scale)
+
     nav_bounds_created, nav_projected, nav_anchors = False, 0, 0
     if build_navigation:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
@@ -705,7 +710,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             raise RuntimeError(f'Could not save assets in {destination}')
         if not levels.save_current_level():
             raise RuntimeError('Could not save the level')
-    return {**liquid_counts, 'light_beam_surfaces': beam_surfaces, 'fog_sheet_surfaces': fog_sheets, 'glass_layer_surfaces': glass_surfaces,
+    return {**audio_counts, **liquid_counts, 'light_beam_surfaces': beam_surfaces, 'fog_sheet_surfaces': fog_sheets, 'glass_layer_surfaces': glass_surfaces,
             'emissive_graph_surfaces': emissive_surfaces, 'height_fog_layers': height_layers, 'post_process_volumes': post_process_volumes, 'mesh_assets': len(assets), 'mesh_actors': len(by_node),
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),

@@ -281,6 +281,34 @@ pub fn run(
             output_dir.join("import_ue_map.py"),
             include_str!("../../../../scripts/import_ue_map.py"),
         )?;
+        let ambient = &closure.ambient;
+        if !ambient.emitters.is_empty() || !ambient.unresolved.is_empty() {
+            let folder = output_dir.join("audio");
+            std::fs::create_dir_all(&folder)?;
+            let mut waves = serde_json::Map::new();
+            for (index, sound) in ambient.waves.iter().enumerate() {
+                let name = unrealizer_core::export::gltf::sanitize_file_stem(&sound.name, "wave");
+                let file = format!("ambient_{index}_{name}.wav");
+                match unrealizer_core::codecs::audio::to_wav(sound) {
+                    Ok(wav) => {
+                        std::fs::write(folder.join(&file), wav)?;
+                        waves.insert(index.to_string(), serde_json::json!({ "file": file }));
+                    }
+                    Err(error) => {
+                        eprintln!("Could not convert ambient wave {}: {error}", sound.name)
+                    }
+                }
+            }
+            manifest["ambient"] = serde_json::json!({
+                "emitters": ambient.emitters,
+                "waves": waves,
+                "unresolved": ambient.unresolved,
+            });
+            std::fs::write(
+                output_dir.join("import_ue_ambient.py"),
+                include_str!("../../../../scripts/import_ue_ambient.py"),
+            )?;
+        }
         if let Some(graph) = &closure.kismet {
             manifest["kismet"] = serde_json::json!(graph);
         }
@@ -805,6 +833,7 @@ mod tests {
             light_beams: Default::default(),
             fog_sheets: Default::default(),
             surface_layers: Default::default(),
+            ambient: Default::default(),
             matinee: Default::default(),
             kismet: None,
             actors: vec![

@@ -5,6 +5,7 @@
 //! reference it, decompressing animation tracks through the ACF codecs. Field
 //! order follows UEViewer `UnMesh3.cpp` / `UnAnim3.cpp` / `UnMeshTypes.h`.
 
+pub(crate) mod ambient;
 mod anim;
 pub(crate) mod composite;
 pub(crate) mod kismet;

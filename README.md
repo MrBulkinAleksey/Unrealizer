@@ -277,6 +277,16 @@ Other connections can still be inspected by opening their imported clips.
 Without the runtime plugin, use `preview_delayed_matinee=True` to preview
 recognized delayed Play/Reverse pairs on a shared loop.
 
+PC UT3 `AmbientSoundSimple` and `AmbientSoundNonLoop` emitters export their
+shared WAV files under `audio/`. The importer places editable ambient actors
+with the source volume, pitch, falloff and spatialization. Source radii are
+scaled along with the map. If a radius is randomized, the importer uses the
+midpoint of its range. Continuous loops use native Ambient Sound actors.
+With the UnrealizerKismet plugin enabled, intermittent emitters keep their
+pause ranges, weighted clips, and per-clip volume and pitch. The ambient
+import summary reports unresolved sources. Reverb volumes and Kismet-controlled
+ambient switches remain separate work.
+
 Supported UT3 acid surfaces export their source normal maps and waterfall
 mask under `liquids/`. The Unreal importer applies two scrolling normal
 layers, animated color and refraction to the original surface placements.

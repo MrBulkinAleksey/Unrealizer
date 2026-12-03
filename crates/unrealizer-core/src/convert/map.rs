@@ -118,6 +118,7 @@ fn import_path(pkg: &Package, index: u32) -> Option<(String, String)> {
 
 /// A resolved map, ready for export.
 pub struct MapClosure {
+    pub ambient: MapAmbient,
     pub matinee: Vec<crate::assets::ue3::matinee::Clip>,
     pub kismet: Option<crate::assets::ue3::kismet::Graph>,
     pub level: IrLevel,
@@ -1008,6 +1009,7 @@ pub fn load_map(
     report.defaulted("metallic 0.0");
 
     Ok(MapClosure {
+        ambient: MapAmbient::default(),
         matinee: Vec::new(),
         kismet: None,
         level,
@@ -1056,6 +1058,7 @@ pub fn load_linear_map(
     report.defaulted("metallic 0.0");
 
     Ok(MapClosure {
+        ambient: MapAmbient::default(),
         matinee: Vec::new(),
         kismet: None,
         level,
@@ -2559,7 +2562,9 @@ fn load_ue3_map(
         ));
     }
     let kismet = crate::assets::ue3::kismet::graph(pkg, data, &matinee);
+    let ambient = load_ambient(pkg, data, search);
     Ok(MapClosure {
+        ambient,
         matinee,
         kismet,
         level,
@@ -2582,6 +2587,51 @@ fn load_ue3_map(
         texture_status: slots.status,
         report,
     })
+}
+
+/// Audio placed by UE3 level actors, with shared audio payloads and source IDs
+/// for emitters that could not be resolved.
+#[derive(Default)]
+pub struct MapAmbient {
+    pub emitters: Vec<crate::assets::ue3::ambient::Emitter>,
+    pub waves: Vec<crate::ir::sound::IrSound>,
+    pub unresolved: Vec<usize>,
+}
+
+fn load_ambient(pkg: &Package, data: &[u8], search: &mut PackageSearch) -> MapAmbient {
+    use crate::assets::ue3::ambient;
+
+    let mut result = MapAmbient::default();
+    let mut wave_ids = HashMap::new();
+    for (index, looping) in ambient::candidates(pkg) {
+        let Some((mut emitter, refs)) = ambient::read(pkg, data, index, looping) else {
+            result.unresolved.push(index + 1);
+            continue;
+        };
+        let ids = refs
+            .into_iter()
+            .map(|reference| {
+                let key = locate(None, reference, (pkg, data), search)?;
+                *wave_ids.entry(key.clone()).or_insert_with(|| {
+                    let (owner, bytes) = package_in(key.0.as_deref(), (pkg, data), search)?;
+                    let clip =
+                        crate::assets::sound::read_sound_export(owner, key.1, bytes, None).ok()?;
+                    let id = result.waves.len();
+                    result.waves.push(clip);
+                    Some(id)
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(ids) = ids {
+            for (slot, id) in emitter.slots.iter_mut().zip(ids) {
+                slot.wave = id;
+            }
+            result.emitters.push(emitter);
+        } else {
+            result.unresolved.push(index + 1);
+        }
+    }
+    result
 }
 
 /// Shared material slot list for the whole map, deduplicated by
