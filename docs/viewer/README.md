@@ -23,7 +23,9 @@ cargo run --release -p unrealizer-viewer -- <package|.gltf>    # open a file
 | UE2 static mesh (`.usx`) | `ue2::read_static_mesh` | First StaticMesh in the package |
 | UE3 package (`.upk`) | `ue3::read_character` | Skeletal meshes |
 | Converted glTF (`.gltf`/`.glb`) | `gltf` crate | Textured; mapped back to Unreal space |
-| UT99 map (`.unr`) | `convert::map::load_map` | World geometry, terrain and placed static meshes merged into one scene. Missing packages are looked up next to the map and in the game's usual folders |
+| UE1 / UE2 / UE3 map (`.unr`, `.ut2`, `.un2`, `.ut3`, `.xxx`) | `convert::map::load_map` | Any package with a Level: world geometry, terrain, movers, lights and placed static meshes merged into one scene. Missing packages are looked up next to the map and in the game's usual folders |
+| UE4 / UE5 archive (`.pak`, `.utoc`) | `loaders::list_archive` | Browsable in the Content Browser; opens static meshes, skeletal meshes and `.umap` maps. Encrypted archives need an AES key |
+| UE4 / UE5 loose file (`.uasset`, `.umap`) | `ue45` readers | Meshes with materials and textures; `.umap` previews with placed meshes, landscapes and lights (World Partition cells included) |
 
 ## Content Browser tree
 
@@ -42,9 +44,12 @@ Content Browser: folders → packages → the meshes inside each package.
   filters file names in expanded folders.
 - Drop a file or folder on the window to open it.
 
-Not yet: UE4/UE5 meshes and maps (the core has no reader for them yet), and
-UE2/UE3 maps. A package that the core cannot read shows the reader's error in
-the Output Log.
+Expanding a `.pak` or `.utoc` lists its `.uasset` and `.umap` entries. Click
+one to open it.
+
+Not yet: Nanite-only meshes without a fallback LOD, and AES-CTR encrypted
+IoStore containers. A package that the core cannot read shows the
+reader's error in the Output Log.
 
 ## Viewport
 
@@ -78,12 +83,20 @@ mixer from [docs/character-mixer.md](../character-mixer.md) as a panel.
    button marks the base, which supplies the skeleton and animations.
 2. Under **Body parts**, choose a source for each region (head, torso, hips,
    arms, hands, legs, feet).
-3. **Build character** shows the mix in the viewport, ready to animate.
+   **Presets & Recipes** holds 12 built-in showcase presets (6 characters,
+   6 weapons) and **Load**, **Save** and **Copy** for a portable
+   `.recipe.json`. Game paths are stored as `<game>:<path>`.
+3. **Build character** shows the mix in the viewport, ready to animate. Pick
+   a region to nudge its part (offset, rotation, scale). Live preview
+   rebuilds about 150 ms after you stop dragging and keeps the camera.
 4. **Export glTF** writes `<name>.gltf`, `.bin`, textures and a
    `<name>.recipe.json` that `unrealizer-cli mix` can rebuild.
 5. **Install into game** lists detected installs (or add a game / UE5 project
    folder by hand), shows what each file would do, and installs when the game
-   is supported. Today that is UE5 projects only, as in the CLI.
+   is supported: UT2004 (script, mesh, `.psa` animations, player record) and
+   UE5 projects (a glTF folder). For UT2004, install, then press
+   **Compile (ucc make)**. It runs in the background and reports in the
+   Output Log.
 
 ![MercFemaleB with EgyptFemaleA head and arms, crouching](character-builder.png)
 
@@ -117,9 +130,14 @@ The **🔫 Weapon Builder** tab (also under Tools) is the weapon mixer from
 3. Under **Projectiles**, add a mesh or a projectile class. Each fire mode
    can use the weapon's own projectile or any added one, and override speed,
    damage, damage radius, lifespan and fire interval.
+   The **View** selector picks the weapon mesh: 1st person, 3rd person or
+   Pickup. UE4/UE5 weapons work as sources.
 4. **Build weapon** shows the mix with the primary projectile at the muzzle.
+   Nudges, presets and recipes work as in the Character Builder.
 5. **Export** writes the weapon glTF, each projectile's glTF, `weapon.json`
    (parts, sockets, fire modes) and `<name>.recipe.json`.
+6. **Install into game** works as above. For UT2004 it writes the weapon,
+   fire, alt-fire and pickup classes, the mesh and the animations.
 
 ![CARifle with a RocketLauncher barrel and GL stock, firing UPakRocket](weapon-builder.png)
 
