@@ -13,7 +13,7 @@ cleared, change the step to `cargo clippy --workspace --all-targets --locked -- 
 ## Cutting a release
 
 1. Bump `version` under `[workspace.package]` in `Cargo.toml` and commit to `main`.
-2. Tag and push: `git tag v0.2.0 && git push urpackage v0.2.0`.
+2. Tag and push: `git tag v0.3.0 && git push urpackage v0.3.0`.
 3. `release.yml` builds and creates a **draft** release with:
    - `unrealizer-<ver>-windows-x86_64-setup.exe` (Inno Setup installer, `packaging/windows/unrealizer.iss`)
    - `unrealizer-<ver>-windows-x86_64.zip`
