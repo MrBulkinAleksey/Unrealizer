@@ -300,7 +300,7 @@ impl MapBuilder {
                     if ui
                         .button("✨ Starter map")
                         .on_hover_text(
-                            "A carved room with a platform, ramp, starts, lights and pickups",
+                            "Replace the current map with a carved room, platform, ramp, starts, lights and pickups",
                         )
                         .clicked()
                     {
@@ -309,7 +309,11 @@ impl MapBuilder {
                         self.selected = None;
                         self.dirty = true;
                     }
-                    if ui.button("🗋 Empty").clicked() {
+                    if ui
+                        .button("🗋 Empty")
+                        .on_hover_text("Replace the current map with an empty one")
+                        .clicked()
+                    {
                         self.project =
                             MapProject::new(self.project.name.clone(), self.project.game);
                         self.selected = None;
@@ -332,7 +336,10 @@ impl MapBuilder {
                                 self.selected = None;
                                 self.dirty = true;
                             }
-                            Err(e) => events.push(MapEvent::Error(format!("Open failed: {e:#}"))),
+                            Err(e) => events.push(MapEvent::Error(format!(
+                                "Open {} failed: {e:#}",
+                                self.project_file.trim()
+                            ))),
                         }
                     }
                     if ui.button("💾 Save").clicked() {
