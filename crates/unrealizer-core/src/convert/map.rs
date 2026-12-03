@@ -211,6 +211,7 @@ pub struct MapEmissiveGraph {
     pub parameters: Vec<MapEmissiveParameter>,
     pub samples: Vec<MapEmissiveSample>,
     pub two_sided: bool,
+    pub unlit: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -218,6 +219,8 @@ pub struct MapEmissiveParameter {
     pub name: String,
     pub value: [f32; 4],
     pub vector: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub curve: Option<serde_json::Value>,
 }
 
 pub struct MapEmissiveSample {
@@ -226,6 +229,7 @@ pub struct MapEmissiveSample {
     pub tiling: [f32; 2],
     pub offset: [f32; 2],
     pub parameter: Option<String>,
+    pub coordinates: Option<serde_json::Value>,
 }
 
 pub enum MapGlassDistortion {
@@ -1434,6 +1438,7 @@ fn bind_layer_samples<'a>(
 fn read_emissive_graph(
     mut program: crate::assets::ue3::material::layers::Program,
     two_sided: bool,
+    unlit: bool,
     owner: Option<&str>,
     instances: &[(Option<String>, i32)],
     map: (&Package, &[u8]),
@@ -1456,6 +1461,12 @@ fn read_emissive_graph(
                 tiling: sample.tiling,
                 offset: sample.offset,
                 parameter: sample.name.clone(),
+                coordinates: sample
+                    .coordinates
+                    .as_ref()
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .ok()?,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -1466,6 +1477,22 @@ fn read_emissive_graph(
             name: name.to_string(),
             value,
             vector,
+            curve: (!vector)
+                .then(|| {
+                    instances.iter().find_map(|(package, index)| {
+                        if package.is_some() {
+                            return None;
+                        }
+                        let track = crate::assets::ue3::lifts::material_curve(
+                            map.0,
+                            map.1,
+                            *index as u32,
+                            name,
+                        )?;
+                        serde_json::to_value(track).ok()
+                    })
+                })
+                .flatten(),
         })
         .collect();
     Some(MapEmissiveGraph {
@@ -1480,6 +1507,7 @@ fn read_emissive_graph(
         parameters,
         samples,
         two_sided,
+        unlit,
     })
 }
 
@@ -1635,6 +1663,7 @@ fn ue3_material_surface(
                     read_emissive_graph(
                         program,
                         surface.two_sided,
+                        surface.unlit,
                         owner.as_deref(),
                         &instances,
                         map,

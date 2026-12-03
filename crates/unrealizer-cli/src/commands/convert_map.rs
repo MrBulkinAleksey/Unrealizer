@@ -416,6 +416,9 @@ pub fn run(
                                 image["tiling"] = serde_json::json!(sample.tiling);
                                 image["offset"] = serde_json::json!(sample.offset);
                                 image["parameter"] = serde_json::json!(sample.parameter);
+                                if let Some(coordinates) = &sample.coordinates {
+                                    image["coordinates"] = coordinates.clone();
+                                }
                                 Ok(image)
                             })
                             .collect::<anyhow::Result<Vec<_>>>()?;
@@ -423,7 +426,7 @@ pub fn run(
                             "kind": "emissive", "expression": graph.expression,
                             "opacity": graph.opacity, "uses_vertex_color": graph.uses_vertex_color,
                             "parameters": graph.parameters, "samples": samples,
-                            "two_sided": graph.two_sided,
+                            "two_sided": graph.two_sided, "unlit": graph.unlit,
                         })
                     }
                     MapSurfaceLayer::Reflection {

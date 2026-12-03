@@ -96,7 +96,7 @@ def _reflection_input(tools, folder, destination, manifest, slot, cache):
     return gain, channel, load(source['texture'], 'reflection'), load(desc, 'mask') if desc else None
 
 
-def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals, phong, color_uv, normal_uv, reflection):
+def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals, phong, color_uv, normal_uv, reflection, emission):
     materials = unreal.MaterialEditingLibrary
     name = f'M_Lightmap_{kind}_{channel}_{int(two_sided)}'
     if (color_uv, normal_uv) != ((1.0, 1.0), (1.0, 1.0)):
@@ -111,6 +111,8 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
             name += f'_Mask_{int(separate_mask.get_editor_property("srgb"))}'
     if receive_decals:
         name += '_Decals'
+    if emission is not None:
+        name += f'_Emission_{emission[0]}'
     existing = unreal.load_asset(f'{destination}/{name}') if unreal.EditorAssetLibrary.does_asset_exist(
         f'{destination}/{name}') else None
     if existing is not None:
@@ -363,6 +365,10 @@ result += bakedSpecular * SpecColor * SpecGain * DirectionalAmount;
             connect(value, out, name)
     else:
         out = binary(unreal.MaterialExpressionMultiply, base, irradiance, 505, 50)
+    if emission is not None:
+        slot, builder = emission
+        glow, _ = builder(slot, mat, destination, offset_y=1260)
+        out = binary(unreal.MaterialExpressionAdd, out, glow, 880, 120)
     if not materials.connect_material_property(out, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR):
         raise RuntimeError(f'Could not connect emissive color for {name}')
     if '-nullrhi' not in unreal.SystemLibrary.get_command_line().lower().split():
@@ -397,7 +403,8 @@ def _opaque_lit(source):
 
 
 def _instance(tools, destination, name, master_key, original, source, atlas, *,
-              directional_atlases=(), normal=None, specular=None, reflection=None, receive_decals=False):
+              directional_atlases=(), normal=None, specular=None, reflection=None, receive_decals=False,
+              emission=None):
     materials = unreal.MaterialEditingLibrary
     diffuse = materials.get_material_instance_texture_parameter_value(original, 'BaseColorTexture')
     if diffuse is None:
@@ -412,7 +419,8 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
     parent = _preview_material(tools, destination, *master_key, diffuse, atlas,
                                receive_decals=receive_decals, phong=specular is not None,
                                color_uv=uv_scale(pbr.get('baseColorTexture', {})),
-                               normal_uv=uv_scale(source.get('normalTexture', {})), reflection=reflection)
+                               normal_uv=uv_scale(source.get('normalTexture', {})), reflection=reflection,
+                               emission=emission)
     path = f'{destination}/{name}'
     instance = (unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path)
                 else tools.create_asset(name, destination, unreal.MaterialInstanceConstant,
@@ -464,8 +472,15 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
     return instance
 
 
+def _authored_emission(surface_layers, index, build_emission):
+    profile = (surface_layers or {}).get(str(index), {})
+    if build_emission is not None and profile.get('kind') == 'emissive' and profile.get('unlit') is False:
+        return index, build_emission
+    return None
+
+
 def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atlas_assets=None,
-                         directional=True, receive_decals=False, surface_layers=None):
+                         directional=True, receive_decals=False, surface_layers=None, build_emission=None):
     """Apply per-instance lightmaps and return the number of updated placements."""
     if manifest.get('version') != 1:
         raise ValueError('Unsupported Unrealizer baked lighting manifest')
@@ -533,7 +548,8 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
                 instances[key] = _instance(tools, destination, name, master_key, original, source,
                                            atlas_assets[filename],
                                            directional_atlases=[atlas_assets[file] for file in coefficient_files],
-                                           specular=specular, reflection=reflection, receive_decals=receive_decals)
+                                           specular=specular, reflection=reflection, receive_decals=receive_decals,
+                                           emission=_authored_emission(surface_layers, source_index, build_emission))
             overrides.append((slot, instances[key]))
         if overrides:
             component.modify()
@@ -545,7 +561,7 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
 
 
 def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_assets, *,
-                       specular_manifest=None, receive_decals=False, surface_layers=None):
+                       specular_manifest=None, receive_decals=False, surface_layers=None, build_emission=None):
     """Render the BSP atlas sections while retaining the original collision body."""
     original = components.get(bsp['source_node'])
     filename = bsp['gltf']
@@ -553,8 +569,10 @@ def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_asse
         raise ValueError('Invalid BSP lightmap scene in map.json')
     original_slots = {}
     for slot in range(original.get_num_materials()):
+        # A source graph can replace the component material before the BSP pass.
+        index_material = original.static_mesh.get_material(slot)
         material = original.get_material(slot)
-        original_slots[_material_index(material)] = material
+        original_slots[_material_index(index_material)] = material
 
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     lighting_path = destination + '/BakedLighting'
@@ -604,7 +622,8 @@ def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_asse
             material = _instance(tools, lighting_path, f'MI_bsp_{index}',
                                  (kind, 1, source.get('doubleSided', False)), material, source,
                                  atlas_assets[atlas_name], directional_atlases=coefficients, normal=normal,
-                                 specular=specular, reflection=reflection, receive_decals=receive_decals)
+                                 specular=specular, reflection=reflection, receive_decals=receive_decals,
+                                 emission=_authored_emission(surface_layers, source_id, build_emission))
             count += 1
         replacement.append(material)
 

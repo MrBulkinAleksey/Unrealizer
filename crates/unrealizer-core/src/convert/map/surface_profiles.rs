@@ -97,7 +97,13 @@ fn eval(expr: &Expr, samples: &[[f32; 4]], constants: &[[f32; 4]]) -> [f32; 4] {
         Expr::Constant(value) => *value,
         Expr::Parameter(i) => constants[*i],
         Expr::Sample(i) => samples[*i],
-        Expr::VertexColor => unreachable!("vertex color is only read for native additive graphs"),
+        Expr::VertexColor
+        | Expr::Time
+        | Expr::Fresnel(_)
+        | Expr::OneMinus(_)
+        | Expr::Power(_, _) => {
+            unreachable!("native material operation in a static layer")
+        }
         Expr::Swizzle(expr, channels) => {
             let value = eval(expr, samples, constants);
             channels.map(|i| value[i])

@@ -123,7 +123,7 @@ pub struct Ue3Terrain {
     pub layers: Vec<Ue3TerrainLayer>,
 }
 
-fn skip_state_frame_ue3(r: &mut PkgReader<'_>, export: &ExportEntry) -> Result<()> {
+pub(super) fn skip_state_frame_ue3(r: &mut PkgReader<'_>, export: &ExportEntry) -> Result<()> {
     if export.flags & RF_HAS_STACK_UE3 != 0 {
         let node = r.read_i32()?;
         let _state_node = r.read_i32()?;

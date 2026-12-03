@@ -97,15 +97,28 @@ pub(crate) struct Sample {
     pub offset: [f32; 2],
     pub normal: bool,
     pub name: Option<String>,
+    pub coordinates: Option<Coordinates>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Coordinates {
+    Affine([f32; 2], [f32; 2]),
+    Pan(Box<Self>, [f32; 2], Option<Expr>),
+    Rotate(Box<Self>, [f32; 2], f32, Option<Expr>),
+}
+
+#[derive(PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Expr {
     Constant([f32; 4]),
     Parameter(usize),
     Sample(usize),
     VertexColor,
+    Time,
+    Fresnel(f32),
+    OneMinus(Box<Expr>),
+    Power(Box<Expr>, Box<Expr>),
     Swizzle(Box<Expr>, [usize; 4]),
     Add(Box<Expr>, Box<Expr>),
     Subtract(Box<Expr>, Box<Expr>),
@@ -129,15 +142,16 @@ pub(super) fn read_emissive(
     pkg: &Package,
     data: &[u8],
     fields: &Tagged<'_>,
-    additive: bool,
+    coverage: Option<&str>,
+    allow_single_sample: bool,
 ) -> Option<Program> {
-    let mut parser = Parser::new(pkg, data, true, additive);
-    let root = parser.input(property(fields, "EmissiveColor")?, false, 16)?;
-    if !additive && parser.samples.len() < 2 {
+    let mut parser = Parser::new(pkg, data, true, true);
+    let root = parser.input(property(fields, "EmissiveColor")?, false, 24)?;
+    if !allow_single_sample && parser.samples.len() < 2 {
         return None;
     }
-    let opacity = if additive {
-        let opacity = property(fields, "Opacity")
+    let opacity = if let Some(coverage) = coverage {
+        let opacity = property(fields, coverage)
             .map(|payload| {
                 let fields = tagged(pkg, payload)?;
                 let connected = input_expression(pkg, payload).is_some()
@@ -145,7 +159,7 @@ pub(super) fn read_emissive(
                         .iter()
                         .any(|name| field_enabled(pkg, &fields, name));
                 if connected {
-                    parser.input(payload, false, 16)
+                    parser.input(payload, false, 24)
                 } else {
                     Some(Expr::Constant([1.0; 4]))
                 }
@@ -167,7 +181,7 @@ struct Parser<'a> {
     mixes: usize,
     view_offset: bool,
     affine_coordinates: bool,
-    additive: bool,
+    native_graph: bool,
     uses_vertex_color: bool,
     uses_static_switch: bool,
 }
@@ -179,17 +193,17 @@ impl<'a> Parser<'a> {
         Some(parser.finish(root, None))
     }
 
-    fn new(pkg: &'a Package, data: &'a [u8], affine_coordinates: bool, additive: bool) -> Self {
+    fn new(pkg: &'a Package, data: &'a [u8], affine_coordinates: bool, native_graph: bool) -> Self {
         Self {
             pkg,
             data,
             samples: Vec::new(),
             params: Vec::new(),
-            budget: 96,
+            budget: if native_graph { 512 } else { 96 },
             mixes: 0,
             view_offset: false,
             affine_coordinates,
-            additive,
+            native_graph,
             uses_vertex_color: false,
             uses_static_switch: false,
         }
@@ -232,7 +246,7 @@ impl<'a> Parser<'a> {
                 .unwrap_or(0.0)
         };
         let pkg = self.pkg;
-        let additive = self.additive;
+        let native_graph = self.native_graph;
         let mut child = |name, normal| {
             self.input(property(&fields, name)?, normal, depth)
                 .map(Box::new)
@@ -241,8 +255,19 @@ impl<'a> Parser<'a> {
             "MaterialExpressionTextureSample" | "MaterialExpressionTextureSampleParameter2D" => {
                 let coordinates =
                     property(&fields, "Coordinates").and_then(|p| input_expression(self.pkg, p));
+                let mut animated_coordinates = None;
                 let (tiling, offset) = if self.affine_coordinates {
-                    coordinates.map_or(Some(([1.0; 2], [0.0; 2])), |r| self.affine_uv(r, 8))?
+                    if let Some(reference) = coordinates {
+                        match self.coordinates(reference, 16)? {
+                            Coordinates::Affine(tiling, offset) => (tiling, offset),
+                            program => {
+                                animated_coordinates = Some(program);
+                                ([1.0; 2], [0.0; 2])
+                            }
+                        }
+                    } else {
+                        ([1.0; 2], [0.0; 2])
+                    }
                 } else {
                     let (tiling, view_offset) =
                         coordinates.map_or(Some(([1.0; 2], false)), |r| self.uv(r))?;
@@ -257,6 +282,7 @@ impl<'a> Parser<'a> {
                     offset,
                     normal,
                     name: parameter_name(self.pkg, &fields),
+                    coordinates: animated_coordinates,
                 };
                 let existing = self
                     .affine_coordinates
@@ -272,9 +298,29 @@ impl<'a> Parser<'a> {
             "MaterialExpressionConstant3Vector" | "MaterialExpressionConstant4Vector" => {
                 Expr::Constant(["R", "G", "B", "A"].map(channel))
             }
-            "MaterialExpressionVertexColor" if additive => {
+            "MaterialExpressionVertexColor" if native_graph => {
                 self.uses_vertex_color = true;
                 Expr::VertexColor
+            }
+            "MaterialExpressionTime"
+                if native_graph && !field_enabled(pkg, &fields, "bIgnorePause") =>
+            {
+                Expr::Time
+            }
+            "MaterialExpressionFresnel"
+                if native_graph
+                    && property(&fields, "Normal")
+                        .and_then(|p| input_expression(pkg, p))
+                        .is_none() =>
+            {
+                Expr::Fresnel(
+                    property(&fields, "Exponent")
+                        .map_or(Some(3.0), |value| finite_float(pkg, value))?,
+                )
+            }
+            "MaterialExpressionOneMinus" if native_graph => Expr::OneMinus(child("Input", normal)?),
+            "MaterialExpressionPower" if native_graph => {
+                Expr::Power(child("Base", normal)?, child("Exponent", false)?)
             }
             "MaterialExpressionScalarParameter" | "MaterialExpressionVectorParameter" => {
                 let vector = class == "MaterialExpressionVectorParameter";
@@ -288,7 +334,7 @@ impl<'a> Parser<'a> {
                 }
                 let name = parameter_name(self.pkg, &fields).filter(|name| name != "None");
                 let Some(name) = name else {
-                    return self.additive.then_some(Expr::Constant(value));
+                    return native_graph.then_some(Expr::Constant(value));
                 };
                 let parameter = Parameter {
                     name,
@@ -351,13 +397,46 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn coordinates(&mut self, reference: i32, depth: usize) -> Option<Coordinates> {
+        let depth = depth.checked_sub(1)?;
+        let (class, fields) = expression(self.pkg, self.data, reference)?;
+        if !matches!(
+            class.as_str(),
+            "MaterialExpressionPanner" | "MaterialExpressionRotator"
+        ) {
+            let (tiling, offset) = self.affine_uv(reference, depth)?;
+            return Some(Coordinates::Affine(tiling, offset));
+        }
+        let value = |name, default| {
+            property(&fields, name).map_or(Some(default), |p| finite_float(self.pkg, p))
+        };
+        let speed = [value("SpeedX", 0.0)?, value("SpeedY", 0.0)?];
+        let center = [value("CenterX", 0.5)?, value("CenterY", 0.5)?];
+        let rotation_speed = value("Speed", 0.25)?;
+        let input =
+            match property(&fields, "Coordinate").and_then(|p| input_expression(self.pkg, p)) {
+                Some(r) => self.coordinates(r, depth)?,
+                None => Coordinates::Affine([1.0; 2], [0.0; 2]),
+            };
+        let time = property(&fields, "Time").filter(|p| input_expression(self.pkg, p).is_some());
+        let time = match time {
+            Some(payload) => Some(self.input(payload, false, depth)?),
+            None => None,
+        };
+        Some(if class == "MaterialExpressionPanner" {
+            Coordinates::Pan(Box::new(input), speed, time)
+        } else {
+            Coordinates::Rotate(Box::new(input), center, rotation_speed, time)
+        })
+    }
+
     fn affine_uv(&mut self, reference: i32, depth: usize) -> Option<([f32; 2], [f32; 2])> {
         let depth = depth.checked_sub(1)?;
         let (class, fields) = expression(self.pkg, self.data, reference)?;
         if class == "MaterialExpressionTextureCoordinate" {
             return self.uv(reference).map(|(tiling, _)| (tiling, [0.0; 2]));
         }
-        if self.additive && class == "MaterialExpressionStaticSwitchParameter" {
+        if self.native_graph && class == "MaterialExpressionStaticSwitchParameter" {
             self.uses_static_switch = true;
             let branch = if field_enabled(self.pkg, &fields, "DefaultValue") {
                 "A"

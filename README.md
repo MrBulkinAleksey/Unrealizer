@@ -247,6 +247,13 @@ composites DBuffer color before applying the lightmaps. Complex animated
 material graphs and per-decal receiver lists are approximated by a static
 texture projection.
 
+For supported UE3 emission graphs the editor importer restores HDR color,
+animated texture coordinates, Fresnel, and the coverage of emissive decals.
+On lit meshes, source emission is added to the imported surface and baked
+lighting. Recognized Matinee scalar tracks keep their keys and play/reverse
+delays in a repeatable preview cycle. The generated material exposes the
+source scalar and a separate animation weight.
+
 Supported UT3 acid surfaces export their source normal maps and waterfall
 mask under `liquids/`. The Unreal importer applies two scrolling normal
 layers, animated color and refraction to the original surface placements.

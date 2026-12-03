@@ -180,24 +180,11 @@ def _build_navigation(editor, world, actors, world_scale):
     return created, projected, len(anchors)
 
 
-def _create_decal_material(tools, root, destination, slot, source):
-    texture_file = root / source['texture']
+def _create_decal_material(tools, root, destination, slot, source, emission=None):
     name = re.sub(r'[^a-zA-Z0-9_]', '_', source['name'])
     mat_name = f'M_Decal_{name}_{slot}'
     if unreal.EditorAssetLibrary.does_asset_exist(f'{destination}/{mat_name}'):
         return unreal.load_asset(f'{destination}/{mat_name}')
-
-    task = unreal.AssetImportTask()
-    task.filename = str(texture_file)
-    task.destination_path = destination
-    task.automated = True
-    tools.import_asset_tasks([task])
-    if len(task.imported_object_paths) != 1:
-        raise RuntimeError(f'Could not import decal texture {texture_file}')
-    texture = unreal.load_asset(task.imported_object_paths[0])
-    texture.set_editor_property('srgb', source['srgb'])
-    texture.set_editor_property('address_x', unreal.TextureAddress.TA_CLAMP)
-    texture.set_editor_property('address_y', unreal.TextureAddress.TA_CLAMP)
 
     mat = tools.create_asset(mat_name, destination, unreal.Material, unreal.MaterialFactoryNew())
     if mat is None:
@@ -217,6 +204,29 @@ def _create_decal_material(tools, root, destination, slot, source):
     uv_input.set_editor_property('input_name', 'UV')
     oriented_uv.set_editor_property('inputs', [uv_input])
     connect(uv, '', oriented_uv, 'UV')
+
+    if emission is not None:
+        glow, coverage = emission(slot, mat, destination, uv=oriented_uv, cutoff=source.get('alpha_cutoff'))
+        if not (materials.connect_material_property(glow, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+                and coverage is not None
+                and materials.connect_material_property(coverage, '', unreal.MaterialProperty.MP_OPACITY)):
+            raise RuntimeError(f'Could not connect source emissive decal {mat_name}')
+        if '-nullrhi' not in unreal.SystemLibrary.get_command_line().lower().split():
+            materials.recompile_material(mat)
+        return mat
+
+    texture_file = root / source['texture']
+    task = unreal.AssetImportTask()
+    task.filename = str(texture_file)
+    task.destination_path = destination
+    task.automated = True
+    tools.import_asset_tasks([task])
+    if len(task.imported_object_paths) != 1:
+        raise RuntimeError(f'Could not import decal texture {texture_file}')
+    texture = unreal.load_asset(task.imported_object_paths[0])
+    texture.set_editor_property('srgb', source['srgb'])
+    texture.set_editor_property('address_x', unreal.TextureAddress.TA_CLAMP)
+    texture.set_editor_property('address_y', unreal.TextureAddress.TA_CLAMP)
 
     sample = expr(mat, unreal.MaterialExpressionTextureSample, -480, -120)
     sample.set_editor_property('texture', texture)
@@ -247,7 +257,7 @@ def _create_decal_material(tools, root, destination, slot, source):
     return mat
 
 
-def _import_decals(editor, root, destination, actors, material_sources):
+def _import_decals(editor, root, destination, actors, material_sources, surface_layers, emission):
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     materials = {}
     installed = unresolved = 0
@@ -258,12 +268,13 @@ def _import_decals(editor, root, destination, actors, material_sources):
             continue
         slot = str(projection.get('material_slot'))
         source = material_sources.get(slot)
-        if source is None or not source.get('texture'):
+        graph = emission if surface_layers.get(slot, {}).get('kind') == 'emissive' else None
+        if source is None or (graph is None and not source.get('texture')):
             unreal.log_warning(f'Could not resolve UE3 decal {actor["id"]} material {projection["material"]}')
             unresolved += 1
             continue
         if slot not in materials:
-            materials[slot] = _create_decal_material(tools, root, f'{destination}/Decals', slot, source)
+            materials[slot] = _create_decal_material(tools, root, f'{destination}/Decals', slot, source, graph)
 
         pitch, yaw, roll = (value * (360.0 / 65536.0) for value in projection['rotation'])
         rotation = unreal.Rotator(pitch=pitch, yaw=yaw, roll=roll)
@@ -527,15 +538,24 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     baked_count = 0
     bsp_count = 0
     surface_layers = sidecar.get('surface_layers', {})
+    decal_sources = sidecar.get('decal_materials', {})
     emissive_surfaces = 0
+    build_emission = None
     if any(layer['kind'] == 'emissive' for layer in surface_layers.values()):
         helper = runpy.run_path(str(gltf_path.with_name('import_ue_light_beams.py')))
         emissive = runpy.run_path(str(gltf_path.with_name('import_ue_emissive.py')))
         emissive_surfaces = emissive['import_emissive'](
             gltf_path.parent, destination, surface_layers, by_node,
-            helper['_place_materials'], helper['_texture'])
+            helper['_place_materials'], helper['_texture'], decals=decal_sources)
+        tools = unreal.AssetToolsHelpers.get_asset_tools()
+        import_emissive_texture = helper['_texture']
+
+        def build_emission(slot, material, folder, **kwargs):
+            slot = str(slot)
+            return emissive['graph_outputs'](
+                tools, gltf_path.parent, folder, slot, surface_layers[slot], material, import_emissive_texture, **kwargs)
+
     baked = sidecar.get('baked_lighting')
-    decal_sources = sidecar.get('decal_materials', {})
     if baked_lighting and baked:
         helper = runpy.run_path(str(gltf_path.with_name('apply_ue_lightmaps.py')))
         atlas_assets = {}
@@ -543,11 +563,15 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             source.get('texture') for source in decal_sources.values()) else {}
         baked_count = helper['apply_baked_lighting'](
             gltf_path.parent, destination, gltf, baked, by_node, atlas_assets=atlas_assets,
-            directional=directional_mesh_lighting, surface_layers=surface_layers, **decal_options)
+            directional=directional_mesh_lighting, surface_layers=surface_layers,
+            build_emission=build_emission, **decal_options)
         if 'bsp' in baked:
             bsp_count = helper['apply_bsp_lighting'](
                 gltf_path, destination, gltf, baked['bsp'], by_node, atlas_assets,
-                specular_manifest=baked.get('specular'), surface_layers=surface_layers, **decal_options)
+                specular_manifest=baked.get('specular'), surface_layers=surface_layers,
+                build_emission=build_emission, **decal_options)
+    if build_emission is not None:
+        emissive_surfaces += emissive['import_lit_emissive'](destination, surface_layers, by_node, build_emission)
 
     beam_surfaces = 0
     if beams := sidecar.get('light_beams'):
@@ -568,7 +592,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     volume_count = import_blocking_volumes(editor, map_actors, destination)
     lift_count, lift_exit_count = _import_lifts(editor, map_actors, gltf, by_node, modes)
     decal_count, unresolved_decals, decal_materials = _import_decals(
-        editor, gltf_path.parent, destination, map_actors, decal_sources)
+        editor, gltf_path.parent, destination, map_actors, decal_sources, surface_layers, build_emission)
     liquids = sidecar.get('liquids')
     liquid_counts = {}
     if liquids:
