@@ -24,6 +24,7 @@ use crate::package::{EngineGeneration, ObjectRef, Package};
 mod lighting;
 pub use lighting::MapBakedLighting;
 mod liquids;
+mod surface_profiles;
 pub use liquids::{MapLiquidSurface, MapLiquids};
 
 /// File extensions the engine searches for a package name.
@@ -129,6 +130,8 @@ pub struct MapClosure {
     pub placed_collision: Option<Vec<PlacedMeshCollision>>,
     pub baked_lighting: Option<MapBakedLighting>,
     pub baked_specular: HashMap<usize, BakedSpecular>,
+    pub reprojected_grates: Vec<usize>,
+    pub light_beams: HashMap<usize, MapLightBeam>,
     pub liquids: MapLiquids,
     /// Actors with the index of the placed mesh each one draws.
     pub actors: Vec<(IrActor, Option<usize>)>,
@@ -140,6 +143,13 @@ pub struct MapClosure {
     /// `(texture name, resolved)` per slot, for the manifest.
     pub texture_status: Vec<(String, bool)>,
     pub report: FidelityReport,
+}
+
+pub struct MapLightBeam {
+    pub color: [f32; 4],
+    pub opacity: f32,
+    pub distance: f32,
+    pub falloffs: [IrTexture; 2],
 }
 
 /// Phong inputs used by UE3 baked specular. They are separate from glTF PBR.
@@ -908,6 +918,8 @@ pub fn load_map(
         placed_collision: None,
         baked_lighting: None,
         baked_specular: HashMap::new(),
+        reprojected_grates: Vec::new(),
+        light_beams: HashMap::new(),
         liquids: MapLiquids::default(),
         actors,
         materials: slots.materials,
@@ -950,6 +962,8 @@ pub fn load_linear_map(
         placed_collision: None,
         baked_lighting: None,
         baked_specular: HashMap::new(),
+        reprojected_grates: Vec::new(),
+        light_beams: HashMap::new(),
         liquids: MapLiquids::default(),
         actors: Vec::new(),
         materials: slots.materials,
@@ -969,6 +983,8 @@ struct Ue3SlotTable {
     textures: Vec<Option<IrTexture>>,
     normal_textures: Vec<Option<IrTexture>>,
     baked_specular: HashMap<usize, BakedSpecular>,
+    grate_normals: HashMap<usize, IrTexture>,
+    light_beams: HashMap<usize, MapLightBeam>,
     status: Vec<(String, bool)>,
 }
 
@@ -1058,6 +1074,43 @@ impl Ue3SlotTable {
             if let Some(specular) = specular {
                 self.baked_specular.insert(slot, specular);
             }
+            let mut decode =
+                |r| decode_ue3_texture_ref(owner.as_deref(), ObjectRef::from_raw(r), map, search).1;
+            if let Some([mask, metal, pipes, metal_normal, pipes_normal]) = surface.grate {
+                let textures = (|| {
+                    Some([
+                        decode(mask)?,
+                        decode(metal)?,
+                        decode(pipes)?,
+                        decode(metal_normal)?,
+                        decode(pipes_normal)?,
+                    ])
+                })();
+                if let Some((preview, normal)) =
+                    textures.and_then(|t| surface_profiles::bake_grate(t, slot))
+                {
+                    resolved = Some(preview);
+                    self.grate_normals.insert(slot, normal);
+                    mat.note("baked two grate layers and the source mask; view-dependent pipe offset omitted");
+                }
+            }
+            if let Some(beam) = &surface.beam {
+                if let (Some(color), Some(opacity), Some(distance), Some([a, b])) =
+                    (beam.color, beam.opacity, beam.distance, beam.falloffs)
+                {
+                    if let (Some(first), Some(second)) = (decode(a), decode(b)) {
+                        self.light_beams.insert(
+                            slot,
+                            MapLightBeam {
+                                color,
+                                opacity,
+                                distance,
+                                falloffs: [first, second],
+                            },
+                        );
+                    }
+                }
+            }
             apply_ue3_surface(
                 &mut mat,
                 &mut resolved,
@@ -1070,9 +1123,14 @@ impl Ue3SlotTable {
         let normal = if mat.unlit {
             None
         } else {
-            ue3_texture_in(ctx, mat_ref, map, search, Channel::Normal)
-                .texture
-                .and_then(|texture| texture.to_gltf_normal())
+            self.grate_normals
+                .get(&slot)
+                .and_then(IrTexture::to_gltf_normal)
+                .or_else(|| {
+                    ue3_texture_in(ctx, mat_ref, map, search, Channel::Normal)
+                        .texture
+                        .and_then(|texture| texture.to_gltf_normal())
+                })
                 .map(|mut texture| {
                     texture.name = self.unique_name(&texture.name, slot);
                     mat.attach_ir_texture(
@@ -1936,10 +1994,13 @@ fn load_ue3_map(
                         .entry(slot)
                         .or_insert_with(|| {
                             let source = *source_refs.get(&slot)?;
-                            let mut normal =
+                            let mut normal = if let Some(normal) = slots.grate_normals.get(&slot) {
+                                normal.clone()
+                            } else {
                                 ue3_texture(source, (pkg, data), search, Channel::Normal)
                                     .texture?
-                                    .to_unreal_normal()?;
+                                    .to_unreal_normal()?
+                            };
                             normal.name = format!(
                                 "ue3_bsp_normal_{slot}_{}",
                                 sanitize_texture_name(&normal.name)
@@ -1975,6 +2036,8 @@ fn load_ue3_map(
         placed_collision: Some(placed_collision),
         baked_lighting,
         baked_specular: slots.baked_specular,
+        reprojected_grates: slots.grate_normals.into_keys().collect(),
+        light_beams: slots.light_beams,
         liquids,
         actors,
         materials: slots.materials,

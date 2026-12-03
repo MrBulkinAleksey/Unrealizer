@@ -580,6 +580,7 @@ pub(crate) struct Surface {
     pub alpha_cutoff: Option<f32>,
     pub opacity: Option<OpacityInput>,
     pub beam: Option<BeamParameters>,
+    pub grate: Option<[i32; 5]>,
     pub glass_stain: Option<i32>,
     pub specular: Option<Specular>,
 }
@@ -588,12 +589,16 @@ pub(crate) struct Surface {
 pub(crate) struct BeamParameters {
     pub color: Option<[f32; 4]>,
     pub opacity: Option<f32>,
+    pub distance: Option<f32>,
+    pub falloffs: Option<[i32; 2]>,
 }
 
 impl BeamParameters {
     pub fn inherit(&mut self, parent: Self) {
         self.color = self.color.or(parent.color);
         self.opacity = self.opacity.or(parent.opacity);
+        self.distance = self.distance.or(parent.distance);
+        self.falloffs = self.falloffs.or(parent.falloffs);
     }
 }
 
@@ -659,6 +664,9 @@ pub(crate) fn beam_overrides(pkg: &Package, data: &[u8], reference: i32) -> Beam
                 params.opacity = instance_parameter(pkg, payload, "Opacity")
                     .and_then(|p| PkgReader::new(p, pkg).read_f32().ok())
                     .filter(|v| v.is_finite());
+                params.distance = instance_parameter(pkg, payload, "Distance")
+                    .and_then(|p| PkgReader::new(p, pkg).read_f32().ok())
+                    .filter(|v| v.is_finite() && *v > 0.0);
             }
             _ => {}
         }
@@ -692,6 +700,12 @@ fn beam_defaults(pkg: &Package, data: &[u8], expressions: &[u8]) -> BeamParamete
                     .ok()
                     .filter(|v| v.is_finite());
             }
+            "Distance" => {
+                params.distance = PkgReader::new(value, pkg)
+                    .read_f32()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0);
+            }
             _ => {}
         }
     }
@@ -719,6 +733,7 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
     let name = export.object_name.to_ascii_lowercase();
     let is_beam = name == "m_un_volumetrics_lightbeam_cheap_02";
     let is_window = name.starts_with("m_hu_deck_sm_fwindow_glass");
+    let is_grate = name == "m_lt_floors_bsp_grate_pipes";
     let mut phong = true;
     let mut opacity = None;
     let mut opacity_mask = None;
@@ -759,6 +774,33 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
             "Opacity" => opacity = Some(*payload),
             "OpacityMask" => opacity_mask = Some(*payload),
             _ => {}
+        }
+    }
+    if let Some((_, payload)) = tags.iter().find(|(t, _)| t.name == "ReferencedTextures") {
+        let refs = obj_array(pkg, payload);
+        let texture_ref = |name| {
+            refs.iter()
+                .copied()
+                .find(|&r| object_name(pkg, ObjectRef::from_raw(r)).eq_ignore_ascii_case(name))
+        };
+        if let Some(beam) = &mut surface.beam {
+            beam.falloffs = (|| {
+                Some([
+                    texture_ref("T_EV_LightBeam_Falloff_01")?,
+                    texture_ref("T_EV_LightBeam_Falloff_02")?,
+                ])
+            })();
+        }
+        if is_grate {
+            surface.grate = (|| {
+                Some([
+                    texture_ref("T_LT_Floors_BSP_Grate_alpha")?,
+                    texture_ref("T_LT_Floors_BSP_Recycle05")?,
+                    texture_ref("T_LT_Bridge_SM_Bridge_engine_D")?,
+                    texture_ref("T_LT_Floors_BSP_Recycle05_N")?,
+                    texture_ref("T_LT_Bridge_SM_Bridge_engine_N")?,
+                ])
+            })();
         }
     }
     let input = match surface.blend {

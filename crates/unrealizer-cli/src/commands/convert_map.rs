@@ -112,7 +112,7 @@ pub fn run(
     );
     let mut animations = Vec::new();
     let has_tex_anims = closure.texture_animations.iter().any(Option::is_some);
-    let gltf_text = if has_tex_anims {
+    let gltf_text = if has_tex_anims || !closure.reprojected_grates.is_empty() {
         let mut gltf_json: serde_json::Value =
             serde_json::from_str(&doc.json).context("glTF document is not JSON")?;
         for (slot, anim) in closure.texture_animations.iter().enumerate() {
@@ -137,6 +137,23 @@ pub fn run(
                 "frames": frames,
                 "fps": anim.fps,
             }));
+        }
+        if !closure.reprojected_grates.is_empty() {
+            const TRANSFORM: &str = "KHR_texture_transform";
+            let used = &mut gltf_json["extensionsUsed"];
+            if used.is_null() {
+                *used = serde_json::json!([]);
+            }
+            used.as_array_mut()
+                .context("invalid glTF extensions")?
+                .push(serde_json::json!(TRANSFORM));
+            for &slot in &closure.reprojected_grates {
+                let material = &mut gltf_json["materials"][slot];
+                let uv = serde_json::json!({ "scale": [0.5, 0.5] });
+                material["pbrMetallicRoughness"]["baseColorTexture"]["extensions"][TRANSFORM] =
+                    uv.clone();
+                material["normalTexture"]["extensions"][TRANSFORM] = uv;
+            }
         }
         serde_json::to_string(&gltf_json)?
     } else {
@@ -253,6 +270,31 @@ pub fn run(
             output_dir.join("import_ue_map.py"),
             include_str!("../../../../scripts/import_ue_map.py"),
         )?;
+        if !closure.light_beams.is_empty() {
+            let folder = output_dir.join("light_beams");
+            std::fs::create_dir_all(&folder)?;
+            let mut beams = serde_json::Map::new();
+            for (slot, beam) in closure.light_beams {
+                let mut files = Vec::new();
+                for (i, texture) in beam.falloffs.iter().enumerate() {
+                    let name = format!("beam_{slot}_{i}.png");
+                    std::fs::write(folder.join(&name), encode_texture_png(texture)?)?;
+                    files.push(serde_json::json!({"file": name, "srgb": texture.srgb}));
+                }
+                beams.insert(
+                    slot.to_string(),
+                    serde_json::json!({
+                        "falloffs": files, "color": beam.color, "opacity": beam.opacity,
+                        "distance": beam.distance,
+                    }),
+                );
+            }
+            manifest["light_beams"] = serde_json::Value::Object(beams);
+            std::fs::write(
+                output_dir.join("import_ue_light_beams.py"),
+                include_str!("../../../../scripts/import_ue_light_beams.py"),
+            )?;
+        }
         if !closure.liquids.surfaces.is_empty()
             || !closure.liquids.mist.is_empty()
             || closure.liquids.slime.is_some()
@@ -521,6 +563,8 @@ mod tests {
             ]),
             baked_lighting: None,
             baked_specular: Default::default(),
+            reprojected_grates: vec![],
+            light_beams: Default::default(),
             actors: vec![
                 (IrActor::new("Door", "StaticMeshActor"), Some(0)),
                 (IrActor::new("Light", "PointLight"), None),

@@ -487,6 +487,11 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
                 gltf_path, destination, gltf, baked['bsp'], by_node, atlas_assets,
                 specular_manifest=baked.get('specular'), **decal_options)
 
+    beam_surfaces = 0
+    if beams := sidecar.get('light_beams'):
+        helper = runpy.run_path(str(gltf_path.with_name('import_ue_light_beams.py')))
+        beam_surfaces = helper['import_light_beams'](gltf_path.parent, destination, beams, by_node)
+
     map_actors = sidecar.get('map_actors', [])
     start_count = sum(1 for _ in _player_starts(
         editor, map_actors, player_start_class or unreal.PlayerStart))
@@ -511,7 +516,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             raise RuntimeError(f'Could not save assets in {destination}')
         if not levels.save_current_level():
             raise RuntimeError('Could not save the level')
-    return {**liquid_counts, 'mesh_assets': len(assets), 'mesh_actors': len(by_node),
+    return {**liquid_counts, 'light_beam_surfaces': beam_surfaces, 'mesh_assets': len(assets), 'mesh_actors': len(by_node),
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),
             'disabled_actors': disabled_count, 'additive_materials': len(additive_materials),
