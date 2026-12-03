@@ -1046,11 +1046,11 @@ fn load_package_asset(path: &Path, object: Option<&PackageEntry>) -> anyhow::Res
             format!("{source} › {name}"),
         )));
     }
-    if pkg
-        .exports
-        .iter()
-        .any(|e| export_class_name(&pkg, e).eq_ignore_ascii_case("Class"))
-    {
+    // A UClass export has a null class reference.
+    if pkg.exports.iter().any(|e| {
+        e.class == unrealizer_core::package::ObjectRef::Null
+            && !e.object_name.eq_ignore_ascii_case("None")
+    }) {
         return Ok(LoadedAsset::Script {
             path: path.to_path_buf(),
             class: None,
