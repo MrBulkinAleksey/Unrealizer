@@ -365,6 +365,122 @@ pub fn plan_character_install(install: &GameInstall, character: &str) -> Install
     }
 }
 
+/// Plan a weapon install into a game folder or UE5 project.
+pub fn plan_weapon_install(install: &GameInstall, weapon: &str) -> InstallPlan {
+    let name = sanitize_name(weapon);
+    let file = |path: String, description: &str, status: FileStatus| PlannedFile {
+        path: PathBuf::from(path),
+        description: description.into(),
+        status,
+    };
+    let (files, playable, notes): (Vec<PlannedFile>, bool, Vec<String>) = match install.game {
+        Game::Ut2004 => (
+            vec![
+                file(
+                    format!("{name}/Classes/{name}.uc"),
+                    "UT2004 Weapon subclass + #exec mesh/skin import",
+                    FileStatus::Ready,
+                ),
+                file(
+                    format!("{name}/Classes/{name}Fire.uc"),
+                    "weapon fire mode subclass",
+                    FileStatus::Ready,
+                ),
+                file(
+                    format!("{name}/Classes/{name}Pickup.uc"),
+                    "weapon pickup subclass",
+                    FileStatus::Ready,
+                ),
+                file(
+                    format!("{name}/Models/{name}.psk"),
+                    "weapon skeletal mesh (ActorX)",
+                    FileStatus::Ready,
+                ),
+            ],
+            false,
+            vec!["Compile once with `ucc make` to build System/<Name>.u".into()],
+        ),
+        Game::Ue5Project => {
+            let dir = format!("Content/Unrealizer/Weapons/{name}");
+            (
+                vec![
+                    file(
+                        format!("{dir}/{name}.gltf"),
+                        "glTF weapon mesh + animations + sockets",
+                        FileStatus::Ready,
+                    ),
+                    file(format!("{dir}/{name}.bin"), "glTF buffers", FileStatus::Ready),
+                    file(
+                        format!("{dir}/weapon.json"),
+                        "weapon sockets, parts, and fire-mode specs",
+                        FileStatus::Ready,
+                    ),
+                ],
+                false,
+                vec!["The UE5 editor imports the glTF on Content scan; sockets and fire modes live in weapon.json".into()],
+            )
+        }
+        Game::Ut99 => (
+            vec![file(
+                format!("System/{name}.u"),
+                "weapon package",
+                blocked("UE1 weapon package"),
+            )],
+            true,
+            vec![],
+        ),
+        Game::Ut3 => (
+            vec![file(
+                format!("UTGame/Published/CookedPC/{name}.upk"),
+                "cooked UE3 weapon package",
+                blocked("cooked UE3 package"),
+            )],
+            true,
+            vec![],
+        ),
+        Game::Ut4 => (
+            vec![file(
+                format!("UnrealTournament/Content/Paks/{name}-WindowsNoEditor.pak"),
+                "cooked weapon pak",
+                blocked("cooked UE4 .pak"),
+            )],
+            true,
+            vec![],
+        ),
+        Game::Uc2 => (
+            vec![],
+            false,
+            vec![
+                "Unreal Championship 2 is an Xbox game; there is no PC install to write into"
+                    .into(),
+            ],
+        ),
+    };
+    let ready = !files.is_empty() && files.iter().all(|f| f.status == FileStatus::Ready);
+    let content_dir = match install.game {
+        Game::Ut2004 => PathBuf::from(&name),
+        _ => files
+            .first()
+            .and_then(|f| f.path.parent())
+            .map(Path::to_path_buf)
+            .unwrap_or_default(),
+    };
+    let build_steps = match install.game {
+        Game::Ut2004 => ut2004::build_steps(&install.root, &name),
+        _ => Vec::new(),
+    };
+    InstallPlan {
+        game: install.game,
+        root: install.root.clone(),
+        character: name,
+        files,
+        content_dir,
+        playable_after_install: playable && ready,
+        build_steps,
+        notes,
+    }
+}
+
 /// Write a plan's files. `payloads` maps each planned relative path to its
 /// bytes; extra payload entries under the plan's `content_dir` (e.g.
 /// `textures/*.png` next to the glTF) are written too. Nothing is written
@@ -543,5 +659,45 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("refusing"));
+    }
+
+    #[test]
+    fn weapon_install_plans_cover_ut2004_ue5_and_blocked_games() {
+        let ut2004 = plan_weapon_install(
+            &GameInstall {
+                game: Game::Ut2004,
+                root: "/g".into(),
+            },
+            "Rocket CAR!",
+        );
+        assert_eq!(ut2004.character, "Rocket_CAR_");
+        assert!(ut2004.is_installable());
+        assert!(!ut2004.playable_after_install);
+        assert!(ut2004
+            .files
+            .iter()
+            .any(|f| f.path == PathBuf::from("Rocket_CAR_/Classes/Rocket_CAR_Fire.uc")));
+
+        let ue5 = plan_weapon_install(
+            &GameInstall {
+                game: Game::Ue5Project,
+                root: "/proj".into(),
+            },
+            "PulseRifle",
+        );
+        assert!(ue5.is_installable());
+        assert_eq!(
+            ue5.content_dir,
+            PathBuf::from("Content/Unrealizer/Weapons/PulseRifle")
+        );
+
+        let ut99 = plan_weapon_install(
+            &GameInstall {
+                game: Game::Ut99,
+                root: "/old".into(),
+            },
+            "PulseRifle",
+        );
+        assert!(!ut99.is_installable());
     }
 }

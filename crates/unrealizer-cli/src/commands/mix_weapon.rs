@@ -2,12 +2,15 @@
 
 use std::collections::HashMap;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
+use unrealizer_core::games::{
+    apply_install, identify, plan_weapon_install, sanitize_name, ut2004, Game, GameInstall,
+};
 use unrealizer_core::mixer::weapon::{
-    analyze, load_projectile, load_weapon, mix_weapon, write_weapon_folder, WeaponRecipe,
-    WeaponSourceRef, WeaponView,
+    analyze, load_projectile, load_weapon, mix_weapon, weapon_payloads, write_weapon_folder,
+    WeaponRecipe, WeaponSourceRef, WeaponView,
 };
 
 /// Build a weapon recipe whose package paths are already resolved.
@@ -15,11 +18,10 @@ pub fn run(
     recipe: WeaponRecipe,
     output: &Path,
     install: Option<&Path>,
+    overwrite: bool,
+    compile: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    if install.is_some() {
-        bail!("installing weapons into a game is not supported yet; drop --install");
-    }
     let mut sources = HashMap::new();
     for (id, src) in &recipe.sources {
         let w = load_weapon(id, src).with_context(|| {
@@ -44,6 +46,50 @@ pub fn run(
     let files = write_weapon_folder(output, &recipe, &weapon, &projectiles)
         .with_context(|| format!("failed to write {}", output.display()))?;
 
+    let mut installed = Vec::new();
+    let mut plan_json = serde_json::Value::Null;
+    let mut build_steps: Vec<String> = Vec::new();
+    let mut compile_json = serde_json::Value::Null;
+    if let Some(root) = install {
+        let Some(game) = identify(root) else {
+            bail!(
+                "{} is not a recognized game install or UE5 project",
+                root.display()
+            );
+        };
+        let name = sanitize_name(&weapon.name);
+        let inst = GameInstall {
+            game,
+            root: root.to_path_buf(),
+        };
+        let plan = plan_weapon_install(&inst, &name);
+        plan_json = serde_json::to_value(&plan)?;
+        let install_payloads: HashMap<PathBuf, Vec<u8>> = match game {
+            Game::Ut2004 => ut2004::weapon_files(&weapon, &name)
+                .context("failed to build UT2004 weapon files")?,
+            Game::Ue5Project => weapon_payloads(&recipe, &weapon, &projectiles)?
+                .into_iter()
+                .map(|(rel, b)| (plan.content_dir.join(rel), b))
+                .collect(),
+            _ => HashMap::new(),
+        };
+        installed = apply_install(&plan, &install_payloads, overwrite)
+            .with_context(|| format!("install into {} failed", root.display()))?;
+        build_steps = plan.build_steps.clone();
+        if compile && game == Game::Ut2004 {
+            let outcome = ut2004::compile_package(&inst, &name)
+                .with_context(|| format!("ucc make failed in {}", root.display()))?;
+            if !outcome.success {
+                bail!("ucc make failed:\n{}", outcome.log);
+            }
+            compile_json = serde_json::json!({
+                "output": outcome.output.display().to_string(),
+                "patched_meshes": outcome.patched_meshes,
+            });
+            build_steps.clear();
+        }
+    }
+
     let mesh = &weapon.closure.character.mesh;
     if json {
         let out = serde_json::json!({
@@ -56,6 +102,10 @@ pub fn run(
             "sockets": weapon.sockets,
             "fire_modes": weapon.fire_modes,
             "files": files,
+            "install_plan": plan_json,
+            "installed": installed,
+            "compiled": compile_json,
+            "build_steps": build_steps,
             "report": weapon.closure.report,
         });
         serde_json::to_writer_pretty(std::io::stdout(), &out)?;
@@ -88,6 +138,12 @@ pub fn run(
         }
         for d in &weapon.closure.report.decisions {
             println!("  [{:?}] {}", d.severity, d.message);
+        }
+        for path in &installed {
+            println!("  installed: {}", path.display());
+        }
+        for (i, step) in build_steps.iter().enumerate() {
+            println!("  next {}: {step}", i + 1);
         }
     }
     Ok(())
@@ -122,6 +178,15 @@ pub fn info(
     {
         (load_ue45_weapon_closure(package, asset)?, None)
     } else {
+        if asset.is_none() && class.is_none() {
+            anyhow::bail!(
+                "weapon-info needs to know which weapon in {}: pass --asset <Mesh> or \
+                 --class <WeaponClass>.\n  What to do: Run `unrealizer scan {}` to see the \
+                 meshes and classes it holds.",
+                package.display(),
+                package.display()
+            );
+        }
         let w = load_weapon("weapon", &r)
             .with_context(|| format!("failed to load a weapon from {}", package.display()))?;
         (w.closure, w.class_info)

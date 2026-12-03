@@ -13,6 +13,7 @@ use crate::ir::{
 };
 use crate::package::{ObjectRef, Package};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 const MAX_INSTANCES_PER_COMPONENT: usize = 200_000;
 
@@ -49,6 +50,106 @@ pub struct LevelPlacements {
     pub landscapes: Vec<LandscapeTile>,
     /// Components skipped, with why (unreadable properties, missing ref, ...).
     pub skipped: Vec<String>,
+}
+
+impl LevelPlacements {
+    /// Merge placements, lights, landscape tiles, and skipped notes from another
+    /// level/actor package (such as a World Partition `__ExternalActors__` cell).
+    /// When `source` is `Some((pkg_path, ext_pkg))`, any internal landscape
+    /// heightmap export is converted to an external `(pkg_path, export_name)`
+    /// reference so callers can load it later without keeping `ext_pkg` alive.
+    pub fn extend(&mut self, mut other: LevelPlacements, source: Option<(&str, &Package)>) {
+        self.placements.extend(other.placements);
+        self.lights.extend(other.lights);
+        if let Some((pkg_path, ext_pkg)) = source {
+            for tile in &mut other.landscapes {
+                if let (Some(idx), None) = (tile.heightmap_export, &tile.heightmap_package) {
+                    if let Some(exp) = ext_pkg.exports.get(idx) {
+                        tile.heightmap_export = None;
+                        tile.heightmap_package =
+                            Some((pkg_path.to_string(), exp.object_name.clone()));
+                    }
+                }
+            }
+        }
+        self.landscapes.extend(other.landscapes);
+        self.skipped.extend(other.skipped);
+    }
+}
+
+/// Maps a level path (`.../Content/<Rel>/<Map>.umap` or `/Game/<Rel>/<Map>`)
+/// to its World Partition external actors prefix
+/// (`.../Content/__ExternalActors__/<Rel>/<Map>/` or `/Game/__ExternalActors__/<Rel>/<Map>/`).
+pub fn external_actor_prefix_for_map(map_path: &str) -> Option<String> {
+    let clean = map_path.replace('\\', "/");
+    let no_ext = clean.strip_suffix(".umap").or_else(|| {
+        clean
+            .rsplit_once('.')
+            .filter(|(_, e)| e.eq_ignore_ascii_case("umap"))
+            .map(|(s, _)| s)
+    })?;
+    let low = no_ext.to_ascii_lowercase();
+    for marker in ["/content/", "/game/"] {
+        if let Some(pos) = low.find(marker) {
+            let split = pos + marker.len();
+            return Some(format!(
+                "{}__ExternalActors__/{}/",
+                &no_ext[..split],
+                &no_ext[split..]
+            ));
+        }
+    }
+    if low.starts_with("content/") {
+        return Some(format!("content/__ExternalActors__/{}/", &no_ext[8..]));
+    }
+    if low.starts_with("game/") {
+        return Some(format!("game/__ExternalActors__/{}/", &no_ext[5..]));
+    }
+    None
+}
+
+/// Walk `<Content>/__ExternalActors__/<Rel>/<Map>/` on disk for a loose `.umap`.
+pub fn external_actor_files_on_disk(map_path: &Path) -> Vec<PathBuf> {
+    let Some(content_root) = map_path.ancestors().find(|a| {
+        a.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("Content"))
+    }) else {
+        return Vec::new();
+    };
+    let Ok(rel) = map_path.strip_prefix(content_root) else {
+        return Vec::new();
+    };
+    let stem = rel.with_extension("");
+    let dir = content_root.join("__ExternalActors__").join(stem);
+    if !dir.is_dir() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    collect_uassets(&dir, &mut out, 0);
+    out.sort();
+    out
+}
+
+fn collect_uassets(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_uassets(&p, out, depth + 1);
+        } else if p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("uasset"))
+        {
+            out.push(p);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1166,5 +1267,35 @@ mod tests {
         assert_eq!(mesh.indices.len(), 24); // 4 quads * 2 tris * 3
         assert!((mesh.vertices[4].position[2] - 128.0).abs() < 1e-4);
         assert!(mesh.vertices.iter().all(|v| v.normal[2] > 0.0));
+    }
+
+    #[test]
+    fn maps_world_partition_external_actor_prefixes_and_walks_disk() {
+        assert_eq!(
+            external_actor_prefix_for_map("MyGame/Content/Maps/OpenWorld.umap").as_deref(),
+            Some("MyGame/Content/__ExternalActors__/Maps/OpenWorld/")
+        );
+        assert_eq!(
+            external_actor_prefix_for_map("/Game/Maps/OpenWorld.umap").as_deref(),
+            Some("/Game/__ExternalActors__/Maps/OpenWorld/")
+        );
+        assert_eq!(
+            external_actor_prefix_for_map("Content/Maps/Test.umap").as_deref(),
+            Some("content/__ExternalActors__/Maps/Test/")
+        );
+        assert!(external_actor_prefix_for_map("/Game/Meshes/SM_Box.uasset").is_none());
+
+        let root = std::env::temp_dir().join(format!("unrealizer-wp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let map_path = root.join("Content/Maps/ZoneA.umap");
+        let ext_dir = root.join("Content/__ExternalActors__/Maps/ZoneA/1/AB");
+        std::fs::create_dir_all(map_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(&map_path, b"").unwrap();
+        std::fs::write(ext_dir.join("Actor1.uasset"), b"").unwrap();
+        std::fs::write(ext_dir.join("Actor1.uexp"), b"").unwrap();
+        let found = external_actor_files_on_disk(&map_path);
+        assert_eq!(found, vec![ext_dir.join("Actor1.uasset")]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -18,6 +18,54 @@ use super::Dialect;
 /// UT3's Steam app id, for finding its Proton/Wine prefix.
 const UT3_STEAM_APP_ID: &str = "13210";
 
+/// Stock UE1/UE2/UE3 packages that must never be deleted or overwritten by
+/// an Unrealizer compile.
+const STOCK_PACKAGES: &[&str] = &[
+    "Core",
+    "Engine",
+    "Editor",
+    "Fire",
+    "IpDrv",
+    "UWeb",
+    "Botpack",
+    "UnrealShare",
+    "UnrealI",
+    "UPak",
+    "GUI2K4",
+    "Gameplay",
+    "UnrealGame",
+    "XInterface",
+    "XGame",
+    "XWeapons",
+    "XEffects",
+    "XPickups",
+    "XAdmin",
+    "XVoting",
+    "XWebAdmin",
+    "UT2k4Assault",
+    "UT2k4AssaultFull",
+    "Onslaught",
+    "OnslaughtBP",
+    "OnslaughtFull",
+    "BonusPack",
+    "SkaarjPack",
+    "SkaarjPack_rc",
+    "Vehicles",
+    "UTClassic",
+    "WebAdmin",
+    "UTV2004c",
+    "UTV2004s",
+    "StreamlineFX",
+    "UTGame",
+    "UTEditor",
+];
+
+fn is_reserved_package(package: &str) -> bool {
+    STOCK_PACKAGES
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(package))
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompilePlan {
     pub game: Game,
@@ -60,6 +108,11 @@ impl CompilePlan {
 
 /// Plan a compile of `package` for an installed game.
 pub fn plan(install: &GameInstall, package: &str) -> Result<CompilePlan, String> {
+    if is_reserved_package(package) {
+        return Err(format!(
+            "Refusing to compile over stock game package `{package}` — choose a custom mod name."
+        ));
+    }
     let root = &install.root;
     let mut problems = Vec::new();
     let launcher = if cfg!(windows) {
@@ -237,6 +290,20 @@ pub struct CompileResult {
 
 /// Run the plan. Blocking; call it off the UI thread.
 pub fn run(plan: &CompilePlan) -> std::io::Result<CompileResult> {
+    if is_reserved_package(&plan.package) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to delete/compile reserved stock package `{}`",
+                plan.package
+            ),
+        ));
+    }
+    let backup = plan
+        .output
+        .is_file()
+        .then(|| std::fs::read(&plan.output))
+        .transpose()?;
     if plan.output.is_file() {
         std::fs::remove_file(&plan.output)?;
     }
@@ -252,7 +319,16 @@ pub fn run(plan: &CompilePlan) -> std::io::Result<CompileResult> {
         .args(&plan.args)
         .current_dir(&plan.working_dir)
         .env("WINEDEBUG", "-all")
-        .output()?;
+        .output();
+    let out = match out {
+        Ok(o) => o,
+        Err(e) => {
+            if let Some(bytes) = backup {
+                let _ = std::fs::write(&plan.output, bytes);
+            }
+            return Err(e);
+        }
+    };
     let mut log = String::from_utf8_lossy(&out.stdout).into_owned();
     log.push_str(&String::from_utf8_lossy(&out.stderr));
     let diagnostics = parse_diagnostics(&log);
@@ -262,6 +338,11 @@ pub fn run(plan: &CompilePlan) -> std::io::Result<CompileResult> {
         && plan.output.is_file()
         && !failed_text
         && !diagnostics.iter().any(|d| d.severity == Severity::Error);
+    if !success && !plan.output.exists() {
+        if let Some(bytes) = backup {
+            let _ = std::fs::write(&plan.output, bytes);
+        }
+    }
     Ok(CompileResult {
         success,
         log,

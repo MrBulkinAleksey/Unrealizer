@@ -458,10 +458,40 @@ pub fn read_texture(p: &LoadedPackage, name: Option<&str>) -> Result<IrTexture> 
 /// meshes, landscape heightmaps, and lights as one glTF scene, plus `map.json`
 /// listing every placement and what was missing.
 pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
-    use unrealizer_core::assets::ue45::level::{build_landscape_mesh, read_level};
+    use unrealizer_core::assets::ue45::level::{
+        build_landscape_mesh, external_actor_files_on_disk, read_level,
+    };
     let map = load(source)?;
-    let level =
+    let mut level =
         read_level(&map.package, &map.data).context("failed to read the map's placements")?;
+    let mut loaded_from_archive = false;
+    if let Some(g) = game()? {
+        let pkgs = g.external_actor_packages(&map.path);
+        if !pkgs.is_empty() {
+            loaded_from_archive = true;
+            for ext_path in pkgs {
+                match g.load_package(ext_path) {
+                    Ok(ext) => match read_level(&ext.package, &ext.data) {
+                        Ok(sub) => level.extend(sub, Some((ext_path, &ext.package))),
+                        Err(e) => level.skipped.push(format!("{ext_path}: {e}")),
+                    },
+                    Err(e) => level.skipped.push(format!("{ext_path}: {e}")),
+                }
+            }
+        }
+    }
+    if !loaded_from_archive && source.is_file() {
+        for ext_file in external_actor_files_on_disk(source) {
+            let label = ext_file.display().to_string();
+            match LoadedPackage::open(&ext_file) {
+                Ok(ext) => match read_level(&ext.package, &ext.data) {
+                    Ok(sub) => level.extend(sub, Some((&label, &ext.package))),
+                    Err(e) => level.skipped.push(format!("{label}: {e}")),
+                },
+                Err(e) => level.skipped.push(format!("{label}: {e}")),
+            }
+        }
+    }
     let name = source
         .file_stem()
         .and_then(|s| s.to_str())
@@ -514,7 +544,12 @@ pub fn convert_map(source: &Path, output: &Path) -> Result<()> {
                 ue45::texture::read_texture(&map.package, e, &map.data, map.bulk.as_deref()).ok()
             })
         } else if let Some((ref pkg_path, ref obj_name)) = tile.heightmap_package {
-            load_relative(pkg_path, content_root.as_deref())
+            let loaded = if source.is_file() && Path::new(pkg_path).is_file() {
+                LoadedPackage::open(Path::new(pkg_path)).map_err(anyhow::Error::from)
+            } else {
+                load_relative(pkg_path, content_root.as_deref())
+            };
+            loaded
                 .ok()
                 .and_then(|lp| read_texture(&lp, Some(obj_name)).ok())
         } else {

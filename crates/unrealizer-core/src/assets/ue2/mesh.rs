@@ -50,25 +50,26 @@ struct RawMaterial {
     texture_index: i32,
 }
 
-/// Parse a UE2 `USkeletalMesh` export into IR, returning the mesh and the
-/// package index of its referenced `UMeshAnimation` (0 = none).
-pub(super) fn parse_skeletal_mesh(
-    pkg: &Package,
-    export: &ExportEntry,
-    data: &[u8],
-) -> Result<(IrSkeletalMesh, i32)> {
-    let mut r = export_reader(pkg, export, data)?;
+struct SkeletalHeader<'a> {
+    r: PkgReader<'a>,
+    version: i32,
+    textures: Vec<i32>,
+    placement: crate::ir::mesh::LegacyMeshPlacement,
+}
 
-    // UObject::Serialize: script-property tag list.
+fn read_skeletal_mesh_header<'a>(
+    pkg: &'a Package,
+    export: &ExportEntry,
+    data: &'a [u8],
+) -> Result<SkeletalHeader<'a>> {
+    let mut r = export_reader(pkg, export, data)?;
     skip_property_list(&mut r, pkg)?;
-    // UPrimitive::Serialize: bounding box + sphere.
     let _bounding_box = read_fbox(&mut r)?;
     let _bounding_sphere = read_fsphere(&mut r)?;
 
-    // ULodMesh::Serialize. All ULodMesh arrays are plain TArray (not TLazyArray).
     let version = r.read_i32()?;
     let _vertex_count = r.read_i32()?;
-    let verts = r.read_array_count()?; // TArray<FMeshVert> (empty for skeletal meshes)
+    let verts = r.read_array_count()?; // TArray<FMeshVert>
     skip_fixed(&mut r, verts, 4)?;
     let textures = read_object_ref_array(&mut r)?;
     let mesh_scale = r.read_fvector()?;
@@ -80,11 +81,32 @@ pub(super) fn parse_skeletal_mesh(
         scale: [mesh_scale.x, mesh_scale.y, mesh_scale.z],
     };
     let _face_level = read_u16_array(&mut r)?;
-    let lod_faces = r.read_array_count()?; // TArray<FMeshFace> (empty for skeletal meshes)
+    let lod_faces = r.read_array_count()?;
     skip_fixed(&mut r, lod_faces, 8)?;
     let _collapse_wedge_thus = read_u16_array(&mut r)?;
-    let lod_wedges = r.read_array_count()?; // TArray<FMeshWedge> (empty for skeletal meshes)
+    let lod_wedges = r.read_array_count()?;
     skip_fixed(&mut r, lod_wedges, 10)?;
+    Ok(SkeletalHeader {
+        r,
+        version,
+        textures,
+        placement,
+    })
+}
+
+/// Parse a UE2 `USkeletalMesh` export into IR, returning the mesh and the
+/// package index of its referenced `UMeshAnimation` (0 = none).
+pub(super) fn parse_skeletal_mesh(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<(IrSkeletalMesh, i32)> {
+    let SkeletalHeader {
+        mut r,
+        version,
+        textures,
+        placement,
+    } = read_skeletal_mesh_header(pkg, export, data)?;
     let materials = read_materials(&mut r)?;
     let _mesh_scale_max = r.read_f32()?;
     let _lod_hysteresis = r.read_f32()?;
@@ -256,6 +278,30 @@ fn read_u16_tlazy(r: &mut PkgReader<'_>) -> Result<Vec<u16>> {
         out.push(r.read_u16()?);
     }
     Ok(out)
+}
+
+/// Return `(texture_count, vec![(file_offset_of_texture_index, poly_flags, texture_index)])`
+/// for a UE2 `USkeletalMesh` export (used to patch `ucc make`'s zeroed
+/// `FMeshMaterial.TextureIndex` values back to `0..N-1`).
+pub(super) fn skeletal_mesh_material_offsets(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<(usize, Vec<(usize, u32, i32)>)> {
+    let SkeletalHeader {
+        mut r, textures, ..
+    } = read_skeletal_mesh_header(pkg, export, data)?;
+
+    let base = export.serial_offset.max(0) as usize;
+    let count = ensure_count(r.read_array_count()?, "materials")?;
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let poly_flags = r.read_u32()?;
+        let tex_idx_offset = base + r.position() as usize;
+        let texture_index = r.read_i32()?;
+        out.push((tex_idx_offset, poly_flags, texture_index));
+    }
+    Ok((textures.len(), out))
 }
 
 fn read_materials(r: &mut PkgReader<'_>) -> Result<Vec<RawMaterial>> {

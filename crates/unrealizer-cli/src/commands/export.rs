@@ -12,11 +12,14 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
 
     let character = match package.header.generation {
         EngineGeneration::Ue1 => ue1::read_character(&package, &raw)
-            .with_context(|| format!("failed to read character from {}", package_path.display()))?,
+            .with_context(|| format!("failed to read character from {}", package_path.display()))
+            .map_err(|e| super::explain_missing_asset(e, package_path))?,
         EngineGeneration::Ue2 => ue2::read_character(&package, &raw)
-            .with_context(|| format!("failed to read character from {}", package_path.display()))?,
+            .with_context(|| format!("failed to read character from {}", package_path.display()))
+            .map_err(|e| super::explain_missing_asset(e, package_path))?,
         EngineGeneration::Ue3 => ue3::read_character(&package, &raw)
-            .with_context(|| format!("failed to read character from {}", package_path.display()))?,
+            .with_context(|| format!("failed to read character from {}", package_path.display()))
+            .map_err(|e| super::explain_missing_asset(e, package_path))?,
         other => {
             bail!("character export for {other} is not implemented yet (Phase B targets UE1-UE3)")
         }

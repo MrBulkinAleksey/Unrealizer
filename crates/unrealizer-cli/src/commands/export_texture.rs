@@ -128,7 +128,9 @@ pub fn run(
                     if let Some(msg) = procedural_only_message(&package) {
                         bail!("{msg}");
                     }
-                    return Err(e).context("failed to read texture");
+                    return Err(e)
+                        .context("failed to read texture")
+                        .map_err(|e| super::explain_missing_asset(e, package_path));
                 }
             }
         }

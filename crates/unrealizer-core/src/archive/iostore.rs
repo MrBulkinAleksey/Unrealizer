@@ -116,6 +116,92 @@ fn be40(b: &[u8]) -> u64 {
     b.iter().fold(0u64, |acc, &x| (acc << 8) | x as u64)
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct ContainerHeader {
+    pub imported_packages: HashMap<u64, Vec<u64>>,
+}
+
+const CONTAINER_HEADER_SIGNATURE: u32 = 0x496F_436E;
+
+/// Parse an `FIoContainerHeader` (`ChunkId::CONTAINER_HEADER`) chunk to recover
+/// `PackageId -> ImportedPackages` dependency lists (CUE4Parse `FIoContainerHeader.cs`).
+pub fn parse_container_header(data: &[u8]) -> Option<ContainerHeader> {
+    let mut c = Cursor::new(data);
+    let sig = c.u32().ok()?;
+    if sig != CONTAINER_HEADER_SIGNATURE {
+        return None;
+    }
+    let version = c.i32().ok()?;
+    if !(0..=16).contains(&version) {
+        return None;
+    }
+    let _container_id = c.u64().ok()?;
+    let mut imported_packages = HashMap::new();
+    if version < 2 {
+        // Initial (v0) & LocalizedPackages (v1) serialize a u32 PackageCount before PackageIds.
+        let _pkg_count = c.u32().ok()?;
+        read_pkg_ids_and_entries(&mut c, data, version, &mut imported_packages)?;
+    } else {
+        read_pkg_ids_and_entries(&mut c, data, version, &mut imported_packages)?;
+        if c.pos + 12 <= data.len() {
+            let _ = read_pkg_ids_and_entries(&mut c, data, version, &mut imported_packages);
+        }
+    }
+    Some(ContainerHeader { imported_packages })
+}
+
+fn read_pkg_ids_and_entries(
+    c: &mut Cursor<'_>,
+    data: &[u8],
+    version: i32,
+    out: &mut HashMap<u64, Vec<u64>>,
+) -> Option<()> {
+    let id_count = c.count(8).ok()?;
+    let mut pkg_ids = Vec::with_capacity(id_count);
+    for _ in 0..id_count {
+        pkg_ids.push(c.u64().ok()?);
+    }
+    let store_entries_size = c.i32().ok()?;
+    if store_entries_size < 0 {
+        return None;
+    }
+    let entries_start = c.pos;
+    let entries_end = entries_start.checked_add(store_entries_size as usize)?;
+    if entries_end > data.len() {
+        return None;
+    }
+    for pkg_id in pkg_ids {
+        if version < 3 {
+            // ExportCount (i32) + ExportBundleCount (i32)
+            c.bytes(8).ok()?;
+        }
+        // FFilePackageStoreEntry::ImportedPackages (`TArrayView<FPackageId>`)
+        let view_pos = c.pos;
+        let num = c.i32().ok()?;
+        let rel_off = c.i32().ok()?;
+        // ShaderMapHashes (`TArrayView`)
+        c.bytes(8).ok()?;
+        if num > 0 {
+            let count = usize::try_from(num).ok()?;
+            let abs = isize::try_from(view_pos)
+                .ok()?
+                .checked_add(rel_off as isize)?;
+            let start = usize::try_from(abs).ok()?;
+            let byte_len = count.checked_mul(8)?;
+            let slice = data.get(start..start.checked_add(byte_len)?)?;
+            let mut deps = Vec::with_capacity(count);
+            for chunk in slice.chunks_exact(8) {
+                deps.push(u64::from_le_bytes(chunk.try_into().unwrap()));
+            }
+            out.insert(pkg_id, deps);
+        } else {
+            out.entry(pkg_id).or_default();
+        }
+    }
+    c.pos = entries_end;
+    Some(())
+}
+
 impl IoStore {
     /// Opens `Name.utoc` and its `Name.ucas` / `Name_sN.ucas` partitions.
     pub fn open(utoc: &Path, key: Option<AesKey>) -> Result<Self> {
@@ -398,6 +484,17 @@ impl IoStore {
         self.read_chunk(&e.chunk)
     }
 
+    /// Reads and parses this container's `CONTAINER_HEADER` chunk when present.
+    pub fn container_header(&self) -> Option<ContainerHeader> {
+        let id = self
+            .chunks
+            .iter()
+            .map(|(id, _, _)| *id)
+            .find(|id| id.kind == ChunkId::CONTAINER_HEADER)?;
+        let bytes = self.read_chunk(&id).ok()?;
+        parse_container_header(&bytes)
+    }
+
     fn read_range(&self, offset: u64, length: u64) -> Result<Vec<u8>> {
         const MAX_IO_ALLOC: usize = 64 * 1024 * 1024;
         let bs = self.compression_block_size.max(1) as u64;
@@ -487,5 +584,42 @@ mod tests {
     fn decodes_big_endian_40_bit_offsets() {
         assert_eq!(be40(&[0, 0, 0, 1, 0]), 256);
         assert_eq!(be40(&[1, 0, 0, 0, 0]), 1 << 32);
+    }
+
+    #[test]
+    fn parses_v0_and_v3_container_headers() {
+        for version in [0i32, 3] {
+            let mut d = Vec::new();
+            d.extend(CONTAINER_HEADER_SIGNATURE.to_le_bytes());
+            d.extend(version.to_le_bytes());
+            d.extend(0xAABB_u64.to_le_bytes()); // ContainerId
+            if version < 2 {
+                d.extend(1u32.to_le_bytes()); // PackageCount (v0/v1 only)
+            }
+            d.extend(1i32.to_le_bytes()); // 1 PackageId
+            d.extend(0x1111_2222_3333_4444_u64.to_le_bytes());
+
+            let entry_size = if version < 3 { 24 } else { 16 };
+            let deps_payload_size = 16usize; // 2 imported u64 package ids
+            let store_entries_size = (entry_size + deps_payload_size) as i32;
+            d.extend(store_entries_size.to_le_bytes());
+            if version < 3 {
+                d.extend(0i32.to_le_bytes()); // ExportCount
+                d.extend(0i32.to_le_bytes()); // ExportBundleCount
+            }
+            // CArrayView { num = 2, offset_from_here = 16 (skips this 8B view + 8B shader view) }
+            d.extend(2i32.to_le_bytes());
+            d.extend(16i32.to_le_bytes());
+            d.extend(0u64.to_le_bytes()); // ShaderMapHashes empty CArrayView
+            d.extend(0xAAAA_u64.to_le_bytes());
+            d.extend(0xBBBB_u64.to_le_bytes());
+
+            let hdr = parse_container_header(&d).expect("valid header");
+            assert_eq!(
+                hdr.imported_packages.get(&0x1111_2222_3333_4444),
+                Some(&vec![0xAAAA_u64, 0xBBBB_u64])
+            );
+        }
+        assert!(parse_container_header(&[0u8; 32]).is_none());
     }
 }

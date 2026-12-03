@@ -176,24 +176,17 @@ pub fn run(
             bail!("png texture export is exposed via `export-texture`; use `unrealizer export-texture --help`")
         }
         "ue45" => {
-            // First modern-hub writer: try to load the package and route the
-            // first export through the library. If we cannot resolve a concrete
-            // IR asset in this commit, return a clear not-implemented note.
+            // First modern-hub writer: load the package and route the first
+            // texture (or the named asset) through the library. It writes
+            // textures only so far, so anything else fails with a pointer to
+            // the target that does handle it.
             let mut warnings: Vec<String> = Vec::new();
             let mut errors: Vec<String> = Vec::new();
             let mut resolved: Option<ConvertedPackage> = None;
 
-            // Try to open the package with its raw bytes, because the
+            // Open the package with its raw bytes, because the
             // texture/material readers need the byte stream.
-            let (pkg, raw) = match unrealizer_core::package::Package::open(source) {
-                Ok(pair) => pair,
-                Err(_) => {
-                    errors.push(format!("unable to open package {}", source.display()));
-                    return Err(anyhow::anyhow!(
-                        "unable to parse source package; check that it is a valid Unreal package"
-                    ));
-                }
-            };
+            let (pkg, raw) = super::open_package(source)?;
 
             let routed = asset.map(str::to_string).or_else(|| {
                 pkg.exports.iter().find_map(|e| {
@@ -240,22 +233,26 @@ pub fn run(
                 warnings.push("package has no exports we can route yet".into());
             }
 
-            let (pkg, msgs) = if let Some(p) = resolved {
-                (Some(p), warnings)
-            } else {
-                (
-                    None,
-                    vec![
-                        "UE4/UE5 package writer is a v1 target and is not implemented yet. See PROGRESS.md.".into(),
-                    ],
-                )
+            let Some(converted) = resolved else {
+                if let Some(e) = errors.first() {
+                    bail!("{e}");
+                }
+                let file = source
+                    .file_name()
+                    .unwrap_or(source.as_os_str())
+                    .to_string_lossy();
+                let holds = unrealizer_core::diagnose::PackageContents::of(&pkg).describe();
+                let why = match asset {
+                    Some(name) => format!("`{name}` in {file} is not a texture"),
+                    None => format!("{file} has no texture to write (it holds {holds})"),
+                };
+                bail!(
+                    "--to ue45 writes textures only so far, and {why}.\n  What to do: \
+                     For a character, mesh or map use `--to gltf` and import the result \
+                     into Unreal Engine."
+                );
             };
-            (
-                "unimplemented_or_partial",
-                pkg.as_ref().map(|_| _output),
-                msgs,
-                pkg,
-            )
+            ("ok", Some(_output), warnings, Some(converted))
         }
         other => bail!(
             "unsupported target `{other}`; run `unrealizer convert --help` for supported targets"
@@ -528,7 +525,8 @@ fn run_gltf_closure(
             closure
         })
     }
-    .context("failed to load mesh closure")?;
+    .context("failed to load mesh closure")
+    .map_err(|e| super::explain_missing_asset(e, source))?;
 
     write_gltf_closure_dir(source, asset, &closure, output_dir, report_path, json)
 }
@@ -800,7 +798,8 @@ fn run_gltf_static_mesh(
     } else {
         load_static_mesh(pkg, data, name, &mut search)
     }
-    .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    .with_context(|| format!("failed to load StaticMesh {name}"))
+    .map_err(|e| super::explain_missing_asset(e, source))?;
     let safe_mesh = sanitize_output_stem(name);
     let mut meshes = vec![closure.mesh.clone()];
     meshes.extend(collision_meshes(&closure, &format!("UCX_{name}")));
@@ -909,7 +908,8 @@ fn run_ut2004_static_mesh(
             source.display()
         ),
     }
-    .with_context(|| format!("failed to load StaticMesh {name}"))?;
+    .with_context(|| format!("failed to load StaticMesh {name}"))
+    .map_err(|e| super::explain_missing_asset(e, source))?;
     let package = format!("{}Pkg", sanitize_name(name));
     let files = ut2004::static_mesh_files(&closure, &package);
     let mut written = Vec::new();

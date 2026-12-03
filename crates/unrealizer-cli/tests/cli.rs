@@ -150,6 +150,28 @@ fn export_missing_package_fails() {
     assert!(stderr.contains("failed to open"));
 }
 
+/// `unrealizer list pkg | head` closes the pipe early; that must end the
+/// command quietly, not with a "failed printing to stdout" panic.
+#[cfg(unix)]
+#[test]
+fn closed_output_pipe_does_not_panic() {
+    let path = temp_file("pipe.u");
+    std::fs::write(&path, minimal_ue1_package()).unwrap();
+
+    let mut child = Command::new(bin())
+        .arg("list")
+        .arg(&path)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take()); // the reader goes away before anything is written
+    let out = child.wait_with_output().unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "stderr: {stderr}");
+}
+
 #[test]
 fn export_package_without_skeletal_mesh_fails_cleanly() {
     let path = temp_file("no-mesh.u");
@@ -166,6 +188,123 @@ fn export_package_without_skeletal_mesh_fails_cleanly() {
     assert!(!out.status.success());
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("no SkeletalMesh export found"));
+    // Wrong command for the file: say what it holds and where to look, in
+    // place of the parser's "invalid data at offset 0".
+    assert!(stderr.contains("it holds 1 texture"), "stderr: {stderr}");
+    assert!(stderr.contains("unrealizer scan"), "stderr: {stderr}");
+    assert!(!stderr.contains("invalid data"), "stderr: {stderr}");
+}
+
+#[test]
+fn print_and_render_without_a_mesh_say_what_the_package_holds() {
+    // UE2 tries a character, then a static mesh; a texture package has neither.
+    let path = temp_file("no-mesh-ue2.utx");
+    std::fs::write(
+        &path,
+        minimal_compact_package(126, false, "Texture", "Skin"),
+    )
+    .unwrap();
+
+    for (command, output) in [("print", "no-mesh.3mf"), ("render", "no-mesh.png")] {
+        let out = Command::new(bin())
+            .arg(command)
+            .arg(&path)
+            .arg("-o")
+            .arg(temp_file(output))
+            .output()
+            .unwrap();
+
+        assert!(!out.status.success(), "{command} succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("it holds 1 texture"),
+            "{command} stderr: {stderr}"
+        );
+        assert!(
+            stderr.contains("unrealizer scan"),
+            "{command} stderr: {stderr}"
+        );
+        assert!(
+            !stderr.contains("invalid data"),
+            "{command} stderr: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn weapon_info_without_asset_or_class_says_what_to_pass() {
+    let path = temp_file("weapon-info.usx");
+    std::fs::write(
+        &path,
+        minimal_compact_package(126, false, "StaticMesh", "MyMesh2"),
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("weapon-info")
+        .arg(&path)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--asset"), "stderr: {stderr}");
+    assert!(stderr.contains("--class"), "stderr: {stderr}");
+    assert!(stderr.contains("unrealizer scan"), "stderr: {stderr}");
+    // The mixer's internal source label is not something the user typed.
+    assert!(!stderr.contains("weapon source"), "stderr: {stderr}");
+}
+
+#[test]
+fn print_names_a_scale_it_cannot_read() {
+    let out = Command::new(bin())
+        .arg("print")
+        .arg(temp_file("scale.ukx"))
+        .args(["--scale", "banana"])
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--scale banana"), "stderr: {stderr}");
+    assert!(stderr.contains("1:10"), "stderr: {stderr}");
+}
+
+#[test]
+fn mix_and_build_map_say_a_package_is_not_a_recipe() {
+    let path = temp_file("not-a-recipe.utx");
+    std::fs::write(&path, minimal_ue1_package()).unwrap();
+
+    for command in ["mix", "build-map"] {
+        let out = Command::new(bin())
+            .arg(command)
+            .arg(&path)
+            .arg("-o")
+            .arg(temp_file("not-a-recipe-out"))
+            .output()
+            .unwrap();
+
+        assert!(!out.status.success(), "{command} succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(".json"), "{command} stderr: {stderr}");
+        assert!(!stderr.contains("UTF-8"), "{command} stderr: {stderr}");
+    }
+}
+
+#[test]
+fn games_names_a_folder_that_does_not_exist() {
+    let missing = temp_file("no-such-install");
+    let out = Command::new(bin())
+        .arg("games")
+        .arg(&missing)
+        .env("HOME", temp_file("empty-home"))
+        .env("USERPROFILE", temp_file("empty-home"))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no-such-install"), "stderr: {stderr}");
+    assert!(stderr.contains("does not exist"), "stderr: {stderr}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,6 +1166,36 @@ fn convert_to_gltf_writes_a_character_folder() {
 }
 
 #[test]
+fn convert_to_ue45_fails_when_the_package_has_no_texture() {
+    // `--to ue45` writes textures only; a character package used to print
+    // "unimplemented_or_partial", write nothing and exit 0.
+    let Some(source) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
+    else {
+        return;
+    };
+    let out_path = temp_file("merc-female-a-ue45");
+    let _ = std::fs::remove_file(&out_path);
+
+    let out = Command::new(bin())
+        .arg("convert")
+        .arg(&source)
+        .arg("--to")
+        .arg("ue45")
+        .arg("-o")
+        .arg(&out_path)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    assert!(!out_path.exists());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("textures only"), "stderr: {stderr}");
+    assert!(stderr.contains("skeletal mesh"), "stderr: {stderr}");
+    assert!(stderr.contains("--to gltf"), "stderr: {stderr}");
+}
+
+#[test]
 fn convert_to_gltf_writes_a_ue1_weapon_folder() {
     // UT99-era first-person grenade launcher: a UE1 LodMesh with four
     // textures in the same package and eight vertex-animation sequences.
@@ -1095,7 +1264,14 @@ fn convert_to_gltf_writes_a_ue1_map_folder() {
     let gltf: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out_dir.join("UT-Logo-Map.gltf")).unwrap())
             .unwrap();
-    assert_eq!(gltf["nodes"][0]["children"].as_array().unwrap().len(), 20);
+    assert_eq!(gltf["nodes"][0]["children"].as_array().unwrap().len(), 21);
+    assert_eq!(
+        gltf["extensions"]["KHR_lights_punctual"]["lights"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     let manifest: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(out_dir.join("map.json")).unwrap()).unwrap();
     assert_eq!(manifest["textures_unresolved"].as_array().unwrap().len(), 4);
@@ -1308,4 +1484,98 @@ fn mix_builds_a_weapon_from_a_weapon_recipe() {
         info["class"]["fire_modes"][0]["projectile_class"],
         "UPakRocket"
     );
+}
+
+#[test]
+fn mix_installs_character_and_weapon_into_ut2004_folder() {
+    let Some(ukx) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
+    else {
+        return;
+    };
+    let Some(upak) =
+        unrealizer_core::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "ue1/UPak.u")
+    else {
+        return;
+    };
+    let game_dir = temp_file("ut2004-install");
+    let _ = std::fs::remove_dir_all(&game_dir);
+    std::fs::create_dir_all(game_dir.join("System")).unwrap();
+    std::fs::write(game_dir.join("System/UT2004.exe"), b"").unwrap();
+    std::fs::write(
+        game_dir.join("System/UT2004.ini"),
+        b"[Editor.EditorEngine]\r\n",
+    )
+    .unwrap();
+
+    // Character install
+    let char_recipe = temp_file("install-char.recipe.json");
+    std::fs::write(
+        &char_recipe,
+        serde_json::to_vec(&serde_json::json!({
+            "name": "TestMerc",
+            "base": "merc",
+            "sources": { "merc": { "package": ukx, "asset": "MercFemaleB" } },
+            "parts": [{ "source": "merc", "regions": ["head"] }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let char_out = temp_file("install-char-out");
+    let _ = std::fs::remove_dir_all(&char_out);
+    let out = Command::new(bin())
+        .args(["--json", "mix"])
+        .arg(&char_recipe)
+        .arg("-o")
+        .arg(&char_out)
+        .arg("--install")
+        .arg(&game_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(game_dir.join("TestMerc/Classes/TestMerc.uc").is_file());
+    assert!(game_dir.join("TestMerc/Models/TestMerc.psk").is_file());
+    assert!(game_dir.join("System/TestMerc.upl").is_file());
+
+    // Weapon install
+    let w_recipe = temp_file("install-weapon.recipe.json");
+    std::fs::write(
+        &w_recipe,
+        serde_json::to_vec(&serde_json::json!({
+            "name": "InstallCAR",
+            "base": "car",
+            "fire_modes": [{ "mode": "primary", "overrides": { "damage": 80 } }],
+            "sources": { "car": { "package": upak, "class": "CARifle" } }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let w_out = temp_file("install-weapon-out");
+    let _ = std::fs::remove_dir_all(&w_out);
+    let out = Command::new(bin())
+        .args(["--json", "mix"])
+        .arg(&w_recipe)
+        .arg("-o")
+        .arg(&w_out)
+        .arg("--install")
+        .arg(&game_dir)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(game_dir.join("InstallCAR/Classes/InstallCAR.uc").is_file());
+    assert!(game_dir
+        .join("InstallCAR/Classes/InstallCARFire.uc")
+        .is_file());
+    assert!(game_dir
+        .join("InstallCAR/Classes/InstallCARPickup.uc")
+        .is_file());
+    assert!(game_dir.join("InstallCAR/Models/InstallCAR.psk").is_file());
 }

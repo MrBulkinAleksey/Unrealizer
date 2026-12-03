@@ -58,6 +58,23 @@ pub fn rotator_axes(pitch: i32, yaw: i32, roll: i32) -> [[f32; 3]; 3] {
     ]
 }
 
+/// Convert UnrealEd light `LightHue` / `LightSaturation` (0..=255; saturation
+/// 255 = pure white) to RGB `[r, g, b]` in `[0.0, 1.0]`.
+pub fn ue_light_hsv_to_rgb(hue: u8, saturation: u8) -> [f32; 3] {
+    let h = hue as f32 / 255.0 * 6.0;
+    let x = 1.0 - ((h % 2.0) - 1.0).abs();
+    let (r, g, b) = match h as u32 {
+        0 => (1.0, x, 0.0),
+        1 => (x, 1.0, 0.0),
+        2 => (0.0, 1.0, x),
+        3 => (0.0, x, 1.0),
+        4 => (x, 0.0, 1.0),
+        _ => (1.0, 0.0, x),
+    };
+    let white = saturation as f32 / 255.0;
+    [r, g, b].map(|c: f32| c + (1.0 - c) * white)
+}
+
 /// Rotate an Unreal-space vector by `rotator_axes` rows.
 pub fn rotate_by_axes(axes: &[[f32; 3]; 3], v: [f32; 3]) -> [f32; 3] {
     let mut out = [0.0; 3];

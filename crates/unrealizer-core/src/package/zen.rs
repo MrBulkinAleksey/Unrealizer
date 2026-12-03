@@ -140,6 +140,14 @@ impl ScriptObjects {
     }
 }
 
+/// Resolves `IndexKind::Package` Zen imports using container-header dependency
+/// IDs, package mount paths, and target package `PublicExportHash -> ExportName` maps.
+pub struct ZenImportResolver<'a> {
+    pub imported_package_ids: &'a [u64],
+    pub package_paths: &'a HashMap<u64, String>,
+    pub resolve_export: &'a dyn Fn(u64, u64) -> Option<String>,
+}
+
 /// A parsed zen package plus what is needed to read its export data.
 #[derive(Debug, Clone)]
 pub struct ZenPackage {
@@ -153,6 +161,8 @@ pub struct ZenPackage {
     /// True when the package carries no versioning info (cooked games): its
     /// properties are unversioned and need a `.usmap` to decode.
     pub unversioned: bool,
+    /// Public export hashes (`PublicExportHash`) matching `package.exports` 1:1.
+    pub public_export_hashes: Vec<u64>,
 }
 
 struct Summary {
@@ -161,6 +171,7 @@ struct Summary {
     name: (u32, u32),
     flags: u32,
     cooked_header_size: u32,
+    imported_public_export_hashes: usize,
     import_map: usize,
     export_map: usize,
     export_bundle_entries: usize,
@@ -174,12 +185,20 @@ pub fn is_zen_package(data: &[u8]) -> bool {
 }
 
 pub fn parse_zen(data: &[u8], script: Option<&ScriptObjects>) -> Result<ZenPackage> {
+    parse_zen_with_resolver(data, script, None)
+}
+
+pub fn parse_zen_with_resolver(
+    data: &[u8],
+    script: Option<&ScriptObjects>,
+    resolver: Option<&ZenImportResolver<'_>>,
+) -> Result<ZenPackage> {
     // UE5.3+ has three ints after ExportBundleEntriesOffset, 5.0-5.2 one.
     // Pick the layout whose offsets are ordered inside the header and whose
     // name batch decodes.
     let mut last_err = None;
     for extra in [3usize, 1] {
-        match try_parse(data, script, extra) {
+        match try_parse(data, script, resolver, extra) {
             Ok(z) => return Ok(z),
             Err(e) => last_err = Some(e),
         }
@@ -193,7 +212,7 @@ fn read_summary(c: &mut Cursor, extra: usize) -> Result<Summary> {
     let name = (c.u32()?, c.u32()?);
     let flags = c.u32()?;
     let cooked_header_size = c.u32()?;
-    let _imported_hashes = c.i32()?;
+    let imported_public_export_hashes = c.i32()?;
     let import_map = c.i32()?;
     let export_map = c.i32()?;
     let export_bundle_entries = c.i32()?;
@@ -206,11 +225,17 @@ fn read_summary(c: &mut Cursor, extra: usize) -> Result<Summary> {
         message: format!("not a zen package: {m}"),
     };
     let hs = header_size as i64;
-    if !(0 < import_map && import_map <= export_map && export_map <= export_bundle_entries)
+    if !(0 < imported_public_export_hashes
+        && imported_public_export_hashes <= import_map
+        && import_map <= export_map
+        && export_map <= export_bundle_entries)
         || export_bundle_entries as i64 > hs
         || hs as usize > c.data.len()
     {
         return Err(bad("summary offsets out of order"));
+    }
+    if (import_map - imported_public_export_hashes) % 8 != 0 {
+        return Err(bad("imported public export hashes size"));
     }
     if (export_map - import_map) % 8 != 0 {
         return Err(bad("import map size"));
@@ -228,6 +253,7 @@ fn read_summary(c: &mut Cursor, extra: usize) -> Result<Summary> {
         name,
         flags,
         cooked_header_size,
+        imported_public_export_hashes: imported_public_export_hashes as usize,
         import_map: import_map as usize,
         export_map: export_map as usize,
         export_bundle_entries: export_bundle_entries as usize,
@@ -235,7 +261,12 @@ fn read_summary(c: &mut Cursor, extra: usize) -> Result<Summary> {
     })
 }
 
-fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Result<ZenPackage> {
+fn try_parse(
+    data: &[u8],
+    script: Option<&ScriptObjects>,
+    resolver: Option<&ZenImportResolver<'_>>,
+    extra: usize,
+) -> Result<ZenPackage> {
     let mut c = Cursor::new(data);
     let s = read_summary(&mut c, extra)?;
     let mut file_version_ue4 = 0;
@@ -262,6 +293,32 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
     };
     let pkg_name = mapped_name(&names, s.name.0, s.name.1);
 
+    let imported_hash_count = (s.import_map - s.imported_public_export_hashes) / 8;
+    let mut hc = Cursor::new(data);
+    hc.pos = s.imported_public_export_hashes;
+    let imported_public_export_hashes: Vec<u64> = (0..imported_hash_count)
+        .map(|_| hc.u64())
+        .collect::<Result<_>>()?;
+
+    let mut graph_pkg_ids = Vec::new();
+    if s.extra.len() == 1 {
+        let g_off = s.extra[0] as usize;
+        if g_off + 4 <= s.header_size as usize {
+            let mut gc = Cursor::new(data);
+            gc.pos = g_off;
+            if let Ok(pkg_count) = gc.u32() {
+                for _ in 0..pkg_count.min(16_384) {
+                    let Ok(pid) = gc.u64() else { break };
+                    let Ok(arcs) = gc.u32() else { break };
+                    graph_pkg_ids.push(pid);
+                    if gc.bytes((arcs as usize).saturating_mul(8)).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
     let import_count = (s.export_map - s.import_map) / 8;
     let mut ic = Cursor::new(data);
     ic.pos = s.import_map;
@@ -276,6 +333,7 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
         class: u64,
         super_: u64,
         template: u64,
+        public_hash: u64,
         flags: u32,
     }
     let mut raw_exports = Vec::with_capacity(export_count);
@@ -289,7 +347,7 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
         let class = e.u64()?;
         let super_ = e.u64()?;
         let template = e.u64()?;
-        let _public_hash = e.u64()?;
+        let public_hash = e.u64()?;
         let flags = e.u32()?;
         raw_exports.push(RawExport {
             offset,
@@ -299,6 +357,7 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
             class,
             super_,
             template,
+            public_hash,
             flags,
         });
     }
@@ -356,11 +415,21 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
 
     // Build a legacy-style import table from every import referenced as a
     // class/outer/super/template, plus the raw import map.
+    let imported_pkg_ids = resolver
+        .filter(|r| !r.imported_package_ids.is_empty())
+        .map(|r| r.imported_package_ids)
+        .unwrap_or(&graph_pkg_ids);
     let mut imports: Vec<ImportEntry> = Vec::new();
     let mut import_of: HashMap<u64, u32> = HashMap::new();
+    let mut pkg_import_of: HashMap<u64, u32> = HashMap::new();
+    #[allow(clippy::too_many_arguments)]
     fn import_ref(
         v: u64,
         script: Option<&ScriptObjects>,
+        imported_hashes: &[u64],
+        imported_pkg_ids: &[u64],
+        resolver: Option<&ZenImportResolver<'_>>,
+        pkg_import_of: &mut HashMap<u64, u32>,
         imports: &mut Vec<ImportEntry>,
         import_of: &mut HashMap<u64, u32>,
         depth: u32,
@@ -368,17 +437,26 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
         match index_kind(v) {
             IndexKind::Null => ObjectRef::Null,
             IndexKind::Export(i) => ObjectRef::Export(i),
-            IndexKind::Script(_) | IndexKind::Package(_) => {
+            IndexKind::Script(_) => {
                 if let Some(&i) = import_of.get(&v) {
                     return ObjectRef::Import(i);
                 }
-                let (name, outer) = match (index_kind(v), script.and_then(|s| s.name(v))) {
-                    (IndexKind::Script(_), Some((n, o))) => (n.to_string(), o),
-                    (IndexKind::Script(_), None) => (format!("ScriptObject_{v:016X}"), NULL_INDEX),
-                    _ => (format!("Import_{v:016X}"), NULL_INDEX),
+                let (name, outer) = match script.and_then(|s| s.name(v)) {
+                    Some((n, o)) => (n.to_string(), o),
+                    None => (format!("ScriptObject_{v:016X}"), NULL_INDEX),
                 };
                 let outer_ref = if depth < 8 && outer != NULL_INDEX {
-                    import_ref(outer, script, imports, import_of, depth + 1)
+                    import_ref(
+                        outer,
+                        script,
+                        imported_hashes,
+                        imported_pkg_ids,
+                        resolver,
+                        pkg_import_of,
+                        imports,
+                        import_of,
+                        depth + 1,
+                    )
                 } else {
                     ObjectRef::Null
                 };
@@ -399,19 +477,111 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
                 import_of.insert(v, i);
                 ObjectRef::Import(i)
             }
+            IndexKind::Package(v) => {
+                if let Some(&i) = import_of.get(&v) {
+                    return ObjectRef::Import(i);
+                }
+                let pkg_idx = ((v >> 32) & 0x3FFF_FFFF) as usize;
+                let hash_idx = (v & 0xFFFF_FFFF) as usize;
+                let pkg_id = imported_pkg_ids.get(pkg_idx).copied();
+                let pub_hash = imported_hashes.get(hash_idx).copied();
+                let mut outer_ref = ObjectRef::Null;
+                let mut object_name = format!("Import_{v:016X}");
+                let mut class_name = "Class".to_string();
+                if let (Some(pid), Some(res)) = (pkg_id, resolver) {
+                    if let Some(pkg_path) = res.package_paths.get(&pid) {
+                        let pkg_imp = *pkg_import_of.entry(pid).or_insert_with(|| {
+                            let idx = imports.len() as u32;
+                            imports.push(ImportEntry {
+                                class_package: "/Script/CoreUObject".into(),
+                                class_name: "Package".into(),
+                                outer: ObjectRef::Null,
+                                object_name: pkg_path.clone(),
+                            });
+                            idx
+                        });
+                        outer_ref = ObjectRef::Import(pkg_imp);
+                        class_name = "Object".into();
+                        if let Some(ph) = pub_hash {
+                            object_name = (res.resolve_export)(pid, ph)
+                                .unwrap_or_else(|| format!("Export_{ph:016X}"));
+                        }
+                    }
+                }
+                let i = imports.len() as u32;
+                imports.push(ImportEntry {
+                    class_package: "/Script/CoreUObject".into(),
+                    class_name,
+                    outer: outer_ref,
+                    object_name,
+                });
+                import_of.insert(v, i);
+                ObjectRef::Import(i)
+            }
         }
     }
     for &v in &raw_imports {
-        import_ref(v, script, &mut imports, &mut import_of, 0);
+        import_ref(
+            v,
+            script,
+            &imported_public_export_hashes,
+            imported_pkg_ids,
+            resolver,
+            &mut pkg_import_of,
+            &mut imports,
+            &mut import_of,
+            0,
+        );
     }
+    let public_export_hashes: Vec<u64> = raw_exports.iter().map(|e| e.public_hash).collect();
     let exports: Vec<ExportEntry> = raw_exports
         .iter()
         .enumerate()
         .map(|(i, e)| ExportEntry {
-            class: import_ref(e.class, script, &mut imports, &mut import_of, 0),
-            super_field: import_ref(e.super_, script, &mut imports, &mut import_of, 0),
-            archetype: import_ref(e.template, script, &mut imports, &mut import_of, 0),
-            outer: import_ref(e.outer, script, &mut imports, &mut import_of, 0),
+            class: import_ref(
+                e.class,
+                script,
+                &imported_public_export_hashes,
+                imported_pkg_ids,
+                resolver,
+                &mut pkg_import_of,
+                &mut imports,
+                &mut import_of,
+                0,
+            ),
+            super_field: import_ref(
+                e.super_,
+                script,
+                &imported_public_export_hashes,
+                imported_pkg_ids,
+                resolver,
+                &mut pkg_import_of,
+                &mut imports,
+                &mut import_of,
+                0,
+            ),
+            archetype: import_ref(
+                e.template,
+                script,
+                &imported_public_export_hashes,
+                imported_pkg_ids,
+                resolver,
+                &mut pkg_import_of,
+                &mut imports,
+                &mut import_of,
+                0,
+            ),
+            outer: import_ref(
+                e.outer,
+                script,
+                &imported_public_export_hashes,
+                imported_pkg_ids,
+                resolver,
+                &mut pkg_import_of,
+                &mut imports,
+                &mut import_of,
+                0,
+            ),
             object_name: e.name.clone(),
             flags: e.flags as u64,
             serial_size: e.size as i64,
@@ -490,6 +660,7 @@ fn try_parse(data: &[u8], script: Option<&ScriptObjects>, extra: usize) -> Resul
         name: pkg_name,
         legacy_offset_delta: s.cooked_header_size as i64 - s.header_size as i64,
         unversioned,
+        public_export_hashes,
     })
 }
 
@@ -600,5 +771,42 @@ pub(crate) mod tests {
         d.resize(100, 0);
         assert!(!is_zen_package(&d));
         assert!(parse_zen(&[0u8; 100], None).is_err());
+    }
+
+    #[test]
+    fn resolves_zen_package_import_refs_via_resolver() {
+        // Build via sample() and patch in 1 ImportedPublicExportHash + 1 PackageImport.
+        let (mut d, script) = sample();
+        let script = ScriptObjects::parse(&script).unwrap();
+        let pkg_id: u64 = 0xDEAD_BEEF_CAFE_0001;
+        let pub_hash: u64 = 0x1122_3344_5566_7788;
+        let pkg_import_ref: u64 = (2u64 << 62) | 0; // PackageIndex = 0, HashIndex = 0
+
+        // Insert 8-byte ImportedPublicExportHash before ImportMap + replace raw_imports[0] (8 bytes) with pkg_import_ref.
+        let old_import_map = u32::from_le_bytes(d[28..32].try_into().unwrap()) as usize;
+        d.splice(old_import_map..old_import_map, pub_hash.to_le_bytes());
+        d[old_import_map + 8..old_import_map + 16].copy_from_slice(&pkg_import_ref.to_le_bytes());
+        for off in [4, 20, 28, 32, 36, 40, 44, 48] {
+            let cur = u32::from_le_bytes(d[off..off + 4].try_into().unwrap());
+            d[off..off + 4].copy_from_slice(&(cur + 8).to_le_bytes());
+        }
+        let export_map = u32::from_le_bytes(d[32..36].try_into().unwrap()) as usize;
+        d[export_map + 56..export_map + 64].copy_from_slice(&0x9988u64.to_le_bytes());
+
+        let package_paths = HashMap::from([(pkg_id, "/Game/Meshes/SM_Prop".to_string())]);
+        let resolve =
+            |pid: u64, ph: u64| (pid == pkg_id && ph == pub_hash).then(|| "SM_Prop".to_string());
+        let resolver = ZenImportResolver {
+            imported_package_ids: &[pkg_id],
+            package_paths: &package_paths,
+            resolve_export: &resolve,
+        };
+        let z = parse_zen_with_resolver(&d, Some(&script), Some(&resolver)).unwrap();
+        assert_eq!(z.public_export_hashes, vec![0x9988]);
+        assert_eq!(z.package.imports.len(), 4);
+        assert_eq!(z.package.imports[0].object_name, "/Game/Meshes/SM_Prop");
+        assert_eq!(z.package.imports[0].class_name, "Package");
+        assert_eq!(z.package.imports[1].object_name, "SM_Prop");
+        assert_eq!(z.package.imports[1].outer, ObjectRef::Import(0));
     }
 }

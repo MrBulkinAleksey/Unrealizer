@@ -12,7 +12,7 @@ use crate::assets::common::{
     read_property_list_ue12, skip_state_frame, PkgReader, Ue12Property,
 };
 use crate::error::{ParseError, Result};
-use crate::ir::{IrActor, IrBspPoly, IrLevel};
+use crate::ir::{IrActor, IrBspPoly, IrLevel, IrLight, IrLightKind};
 use crate::package::{EngineGeneration, ExportEntry, ObjectRef, Package};
 
 /// Default properties of an actor class, root class first, each tagged with
@@ -98,7 +98,11 @@ pub fn read_level_with_defaults(
             };
             // An actor that fails to parse is skipped rather than failing the
             // whole map; callers see it missing from `actors`.
-            if let Ok(a) = read_actor(pkg, export, data, defaults(export.class)) {
+            let defs = defaults(export.class);
+            if let Ok((a, light)) = read_actor_with_light(pkg, export, data, defs) {
+                if let Some(l) = light {
+                    level.lights.push(l);
+                }
                 level.actors.push(a);
             }
         }
@@ -114,10 +118,20 @@ pub fn read_actor(
     data: &[u8],
     defaults: ClassDefaults,
 ) -> Result<IrActor> {
+    read_actor_with_light(pkg, export, data, defaults).map(|(a, _)| a)
+}
+
+fn read_actor_with_light(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    defaults: ClassDefaults,
+) -> Result<(IrActor, Option<IrLight>)> {
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame(&mut r, export)?;
     let props = read_property_list_ue12(&mut r, pkg)?;
-    let mut a = IrActor::new(export.object_name.clone(), export_class_name(pkg, export));
+    let class = export_class_name(pkg, export);
+    let mut a = IrActor::new(export.object_name.clone(), class.clone());
 
     for (package, p) in &defaults {
         apply_actor_prop(&mut a, package.as_deref(), p);
@@ -125,11 +139,137 @@ pub fn read_actor(
     for p in &props {
         apply_actor_prop(&mut a, None, p);
     }
-    Ok(a)
+    let light = extract_light(&class, &a, &defaults, &props);
+    Ok((a, light))
 }
 
-/// Apply one property; object references other than `Mesh`/`StaticMesh` are kept only
-/// when they index the level's own package (`package` is `None`).
+fn prop_float_or_byte(p: &Ue12Property) -> Option<f32> {
+    const PROP_FLOAT: u8 = 4;
+    if p.type_id == PROP_FLOAT || p.value.len() >= 4 {
+        p.as_f32()
+    } else {
+        p.as_u8().map(f32::from)
+    }
+}
+
+fn is_light_class(class: &str) -> bool {
+    matches!(
+        class.to_ascii_lowercase().as_str(),
+        "light"
+            | "sunlight"
+            | "spotlight"
+            | "triggerlight"
+            | "dynamiclight"
+            | "coronalight"
+            | "effect_dynamiclight"
+    )
+}
+
+fn extract_light(
+    class: &str,
+    actor: &IrActor,
+    defaults: &[(Option<String>, Ue12Property)],
+    props: &[Ue12Property],
+) -> Option<IrLight> {
+    let mut light_type: Option<u8> = None;
+    let mut light_effect: u8 = if class.eq_ignore_ascii_case("Sunlight") {
+        19 // ELightEffect.LE_Sunlight
+    } else if class.eq_ignore_ascii_case("Spotlight") {
+        12 // ELightEffect.LE_Spotlight
+    } else {
+        0
+    };
+    let mut hue: u8 = 0;
+    let mut saturation: u8 = 255;
+    let mut brightness: f32 = 64.0;
+    let mut radius: f32 = 64.0;
+    let mut cone: u8 = 128;
+
+    for (_, p) in defaults.iter() {
+        apply_light_prop(
+            p,
+            &mut light_type,
+            &mut light_effect,
+            &mut hue,
+            &mut saturation,
+            &mut brightness,
+            &mut radius,
+            &mut cone,
+        );
+    }
+    for p in props {
+        apply_light_prop(
+            p,
+            &mut light_type,
+            &mut light_effect,
+            &mut hue,
+            &mut saturation,
+            &mut brightness,
+            &mut radius,
+            &mut cone,
+        );
+    }
+    let is_light = match light_type {
+        Some(0) => false,
+        Some(_) => true,
+        None => is_light_class(class),
+    };
+    if !is_light || brightness <= 0.0 {
+        return None;
+    }
+    let kind = match light_effect {
+        19 | 21 => IrLightKind::Directional, // LE_Sunlight / UC2 LE_Directional
+        8 | 12 => IrLightKind::Spot,         // LE_StaticSpot / LE_Spotlight
+        _ => IrLightKind::Point,
+    };
+    let (world_radius, inner_cone_deg, outer_cone_deg) = match kind {
+        IrLightKind::Point => (radius * 25.0, 0.0, 0.0),
+        IrLightKind::Spot => {
+            let outer = (cone as f32 / 255.0 * 90.0).clamp(5.0, 89.0);
+            (radius * 25.0, outer * 0.6, outer)
+        }
+        IrLightKind::Directional | IrLightKind::Sky => (0.0, 0.0, 0.0),
+    };
+    Some(IrLight {
+        name: actor.name.clone(),
+        class: class.to_string(),
+        kind,
+        location: actor.location,
+        rotation: actor.rotation,
+        color: crate::ir::math::ue_light_hsv_to_rgb(hue, saturation),
+        intensity: (brightness / 64.0).max(0.0),
+        radius: world_radius,
+        inner_cone_deg,
+        outer_cone_deg,
+        lower_color: None,
+        lower_brightness: None,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_light_prop(
+    p: &Ue12Property,
+    light_type: &mut Option<u8>,
+    light_effect: &mut u8,
+    hue: &mut u8,
+    saturation: &mut u8,
+    brightness: &mut f32,
+    radius: &mut f32,
+    cone: &mut u8,
+) {
+    match p.name.as_str() {
+        "LightType" => *light_type = p.as_u8().or(*light_type),
+        "LightEffect" => *light_effect = p.as_u8().unwrap_or(*light_effect),
+        "LightHue" => *hue = p.as_u8().unwrap_or(*hue),
+        "LightSaturation" => *saturation = p.as_u8().unwrap_or(*saturation),
+        "LightBrightness" => *brightness = prop_float_or_byte(p).unwrap_or(*brightness),
+        "LightRadius" => *radius = prop_float_or_byte(p).unwrap_or(*radius),
+        "LightCone" => *cone = p.as_u8().unwrap_or(*cone),
+        _ => {}
+    }
+}
+
+/// Apply one actor property; external-package references keep their package tag.
 fn apply_actor_prop(a: &mut IrActor, package: Option<&str>, p: &Ue12Property) {
     let local = package.is_none();
     match p.name.as_str() {
@@ -147,17 +287,57 @@ fn apply_actor_prop(a: &mut IrActor, package: Option<&str>, p: &Ue12Property) {
             a.static_mesh = p.as_object().filter(|o| !o.is_null());
             a.static_mesh_package = package.map(str::to_string);
         }
-        "Skin" if local => a.skin = p.as_object().filter(|o| !o.is_null()),
-        "Skins" if local => {
-            a.skins = object_array(p);
-            if a.skin.is_none() {
-                a.skin = a.skins.iter().find(|(i, _)| *i == 0).map(|(_, o)| *o);
+        "Skin" => {
+            a.skin = p.as_object().filter(|o| !o.is_null());
+            a.skin_package = a.skin.and(package).map(str::to_string);
+        }
+        "Skins" => {
+            const PROP_ARRAY: u8 = 9;
+            let items = object_array(p);
+            if p.type_id == PROP_ARRAY {
+                a.skins = items;
+                a.skin_packages.clear();
+                if let Some(pkg_name) = package {
+                    for &(slot, _) in &a.skins {
+                        a.skin_packages.insert(slot, pkg_name.to_string());
+                    }
+                }
+                if let Some((_, o)) = a.skins.iter().find(|(i, _)| *i == 0) {
+                    a.skin = Some(*o);
+                    a.skin_package = a.skin_packages.get(&0).cloned();
+                } else {
+                    a.skin = None;
+                    a.skin_package = None;
+                }
+            } else {
+                a.skins.retain(|(i, _)| *i != p.array_index);
+                if let Some(&(_, o)) = items.first() {
+                    a.skins.push((p.array_index, o));
+                    if let Some(pkg_name) = package {
+                        a.skin_packages.insert(p.array_index, pkg_name.to_string());
+                    } else {
+                        a.skin_packages.remove(&p.array_index);
+                    }
+                } else {
+                    a.skin_packages.remove(&p.array_index);
+                }
+                if p.array_index == 0 {
+                    a.skin = a.skins.iter().find(|(i, _)| *i == 0).map(|(_, o)| *o);
+                    a.skin_package = a.skin_packages.get(&0).cloned();
+                }
             }
         }
-        "MultiSkins" if local => {
+        "MultiSkins" => {
+            a.skins.retain(|(i, _)| *i != p.array_index);
             if let Some(o) = p.as_object().filter(|o| !o.is_null()) {
-                a.skins.retain(|(i, _)| *i != p.array_index);
                 a.skins.push((p.array_index, o));
+                if let Some(pkg_name) = package {
+                    a.skin_packages.insert(p.array_index, pkg_name.to_string());
+                } else {
+                    a.skin_packages.remove(&p.array_index);
+                }
+            } else {
+                a.skin_packages.remove(&p.array_index);
             }
         }
         "DrawType" => a.draw_type = p.as_u8(),
@@ -636,6 +816,113 @@ mod tests {
             object_array(&uc2),
             vec![(0, ObjectRef::from_raw(-12)), (1, ObjectRef::from_raw(300)),]
         );
+    }
+
+    fn prop_byte(name: &str, v: u8, array_index: u32) -> Ue12Property {
+        Ue12Property {
+            name: name.into(),
+            type_id: 1,
+            struct_name: None,
+            array_index,
+            value: vec![v],
+            bool_value: false,
+            int32_indices: false,
+        }
+    }
+
+    fn prop_f32(name: &str, v: f32) -> Ue12Property {
+        Ue12Property {
+            name: name.into(),
+            type_id: 4,
+            struct_name: None,
+            array_index: 0,
+            value: v.to_le_bytes().to_vec(),
+            bool_value: false,
+            int32_indices: false,
+        }
+    }
+
+    fn prop_obj(name: &str, raw: i32, array_index: u32) -> Ue12Property {
+        Ue12Property {
+            name: name.into(),
+            type_id: 5,
+            struct_name: None,
+            array_index,
+            value: raw.to_le_bytes().to_vec(),
+            bool_value: false,
+            int32_indices: true,
+        }
+    }
+
+    #[test]
+    fn skins_merge_external_defaults_and_indexed_elements() {
+        let mut a = IrActor::new("Banner", "StaticMeshActor");
+        apply_actor_prop(&mut a, Some("ExtPkg"), &prop_obj("Skins", 10, 0));
+        apply_actor_prop(&mut a, Some("ExtPkg"), &prop_obj("Skins", 11, 1));
+        apply_actor_prop(&mut a, None, &prop_obj("Skins", 99, 1));
+        assert_eq!(
+            a.skins,
+            vec![(0, ObjectRef::from_raw(10)), (1, ObjectRef::from_raw(99))]
+        );
+        assert_eq!(a.skin_packages.get(&0).map(String::as_str), Some("ExtPkg"));
+        assert!(!a.skin_packages.contains_key(&1));
+    }
+
+    #[test]
+    fn extract_light_handles_ue1_ue2_lights_and_lt_none() {
+        let mut actor = IrActor::new("Sun", "Sunlight");
+        actor.hidden = true; // engine lights normally carry bHidden=true
+        let sun = extract_light(
+            "Sunlight",
+            &actor,
+            &[],
+            &[
+                prop_byte("LightHue", 0, 0),
+                prop_f32("LightBrightness", 128.0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(sun.kind, IrLightKind::Directional);
+        assert!((sun.intensity - 2.0).abs() < 1e-5);
+        assert_eq!(sun.color, [1.0, 1.0, 1.0]);
+
+        let spot = extract_light(
+            "Spot",
+            &IrActor::new("S", "Light"),
+            &[],
+            &[
+                prop_byte("LightType", 1, 0),
+                prop_byte("LightEffect", 12, 0), // LE_Spotlight
+                prop_byte("LightHue", 0, 0),
+                prop_byte("LightSaturation", 0, 0),
+                prop_byte("LightRadius", 10, 0),
+                prop_byte("LightCone", 128, 0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(spot.kind, IrLightKind::Spot);
+        assert_eq!(spot.color, [1.0, 0.0, 0.0]);
+        assert!((spot.radius - 250.0).abs() < 1e-3);
+
+        let dir_effect = extract_light(
+            "SunFx",
+            &IrActor::new("D", "Light"),
+            &[],
+            &[
+                prop_byte("LightType", 1, 0),
+                prop_byte("LightEffect", 19, 0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(dir_effect.kind, IrLightKind::Directional);
+
+        let none = extract_light(
+            "Light",
+            &IrActor::new("L", "Light"),
+            &[],
+            &[prop_byte("LightType", 0, 0)],
+        );
+        assert!(none.is_none());
     }
 
     #[test]

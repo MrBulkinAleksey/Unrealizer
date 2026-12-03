@@ -127,6 +127,46 @@ impl RecipeFile {
         serde_json::from_value(self.recipe.clone()).map_err(invalid)
     }
 
+    /// Build a portable character recipe envelope, rewriting paths under any
+    /// detected `install.root` to `<game>:<rel>` and updating `meta.games`.
+    pub fn from_character(
+        meta: RecipeMeta,
+        recipe: &MixRecipe,
+        installs: &[GameInstall],
+    ) -> Result<RecipeFile> {
+        Self::from_typed(RecipeKind::Character, meta, &recipe.name, recipe, installs)
+    }
+
+    /// Build a portable weapon recipe envelope, rewriting paths under any
+    /// detected `install.root` to `<game>:<rel>` and updating `meta.games`.
+    pub fn from_weapon(
+        meta: RecipeMeta,
+        recipe: &WeaponRecipe,
+        installs: &[GameInstall],
+    ) -> Result<RecipeFile> {
+        Self::from_typed(RecipeKind::Weapon, meta, &recipe.name, recipe, installs)
+    }
+
+    fn from_typed<T: Serialize>(
+        kind: RecipeKind,
+        mut meta: RecipeMeta,
+        fallback_title: &str,
+        recipe: &T,
+        installs: &[GameInstall],
+    ) -> Result<RecipeFile> {
+        if meta.title.trim().is_empty() {
+            meta.title = fallback_title.to_string();
+        }
+        let mut file = RecipeFile {
+            unrealizer_recipe: RECIPE_FORMAT_VERSION,
+            kind,
+            meta,
+            recipe: serde_json::to_value(recipe).map_err(invalid)?,
+        };
+        relativize_paths(&mut file, installs);
+        Ok(file)
+    }
+
     /// Problems that would stop someone else from using this recipe.
     /// Empty = shareable. Does not touch the disk.
     pub fn check(&self) -> Vec<String> {
@@ -176,8 +216,33 @@ pub fn split_game_path(path: &Path) -> Option<(Game, PathBuf)> {
     Some((game, PathBuf::from(rest.trim_start_matches(['/', '\\']))))
 }
 
+fn has_parent_dir(path: &Path) -> bool {
+    path.to_string_lossy()
+        .split(['/', '\\'])
+        .any(|seg| seg == "..")
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
+fn has_unsafe_rel_components(rel: &Path) -> bool {
+    has_parent_dir(rel)
+        || rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::Prefix(_)
+            )
+        })
+}
+
 fn portability_problem(path: &Path, games: &[String]) -> Option<String> {
-    if let Some((game, _)) = split_game_path(path) {
+    if let Some((game, rel)) = split_game_path(path) {
+        if has_unsafe_rel_components(&rel) {
+            return Some(format!(
+                "{} contains parent (`..`) or root path segments",
+                path.display()
+            ));
+        }
         if !games.iter().any(|g| g.eq_ignore_ascii_case(game.id())) {
             return Some(format!(
                 "{} uses game `{}` which meta.games does not list",
@@ -241,6 +306,12 @@ pub fn resolve_paths(
         }
         let p = PathBuf::from(&*s);
         let resolved = if let Some((game, rel)) = split_game_path(&p) {
+            if has_unsafe_rel_components(&rel) {
+                err = Some(ParseError::Unsupported(format!(
+                    "recipe game path cannot contain `..` or root prefixes ({s})"
+                )));
+                return;
+            }
             match installs.iter().find(|i| i.game == game) {
                 Some(install) => install.root.join(rel),
                 None => {
@@ -260,6 +331,50 @@ pub fn resolve_paths(
         *s = resolved.to_string_lossy().into_owned();
     });
     err.map_or(Ok(()), Err)
+}
+
+/// Rewrite package and skin paths under any detected `install.root` to
+/// portable `<game>:<relative-path>` prefixes and update `file.meta.games`.
+pub fn relativize_paths(file: &mut RecipeFile, installs: &[GameInstall]) {
+    let mut sorted: Vec<&GameInstall> = installs.iter().collect();
+    sorted.sort_by_key(|i| std::cmp::Reverse(i.root.components().count()));
+    let mut games = file.meta.games.clone();
+    for_each_package_path(&mut file.recipe, &mut |s| {
+        if let Some((game, rel)) = split_game_path(Path::new(s)) {
+            if !has_unsafe_rel_components(&rel) {
+                let id = game.id().to_string();
+                if !games.iter().any(|g| g.eq_ignore_ascii_case(&id)) {
+                    games.push(id);
+                }
+            }
+            return;
+        }
+        let p = Path::new(s.as_str());
+        if has_parent_dir(p) {
+            return;
+        }
+        for inst in &sorted {
+            if let Ok(rel) = p.strip_prefix(&inst.root) {
+                if has_unsafe_rel_components(rel) {
+                    continue;
+                }
+                let rel_str = rel
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .trim_start_matches('/')
+                    .to_string();
+                let id = inst.game.id().to_string();
+                if !games.iter().any(|g| g.eq_ignore_ascii_case(&id)) {
+                    games.push(id.clone());
+                }
+                *s = format!("{id}:{rel_str}");
+                break;
+            }
+        }
+    });
+    games.sort();
+    games.dedup();
+    file.meta.games = games;
 }
 
 /// A bare recipe is a weapon's when it says so or has weapon-only keys
@@ -392,5 +507,66 @@ mod tests {
         let problems = f.check();
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("/opt/games/UPak.u"));
+    }
+
+    #[test]
+    fn relativize_and_resolve_round_trip_character_and_weapon() {
+        let installs = [GameInstall {
+            game: Game::Ut2004,
+            root: PathBuf::from("/games/UT2004"),
+        }];
+        let mut recipe = MixRecipe {
+            name: "Demo".into(),
+            base: "merc".into(),
+            parts: Vec::new(),
+            sources: Default::default(),
+        };
+        recipe.sources.insert(
+            "merc".into(),
+            crate::mixer::SourceRef {
+                package: PathBuf::from("/games/UT2004/Animations/HumanFemaleA.ukx"),
+                asset: Some("MercFemaleB".into()),
+                skins: vec![PathBuf::from("/games/UT2004/Textures/PlayerSkins.utx")],
+                ..Default::default()
+            },
+        );
+        let mut env =
+            RecipeFile::from_character(RecipeMeta::default(), &recipe, &installs).unwrap();
+        assert!(env.check().is_empty(), "{:?}", env.check());
+        assert_eq!(env.meta.games, vec!["ut2004"]);
+        let rel = env.character().unwrap();
+        assert_eq!(
+            rel.sources["merc"].package,
+            Path::new("ut2004:Animations/HumanFemaleA.ukx")
+        );
+        resolve_paths(&mut env, Path::new("."), &installs).unwrap();
+        assert_eq!(
+            env.character().unwrap().sources["merc"].package,
+            Path::new("/games/UT2004/Animations/HumanFemaleA.ukx")
+        );
+    }
+
+    #[test]
+    fn traversal_game_paths_are_rejected_and_not_relativized() {
+        let installs = [GameInstall {
+            game: Game::Ut2004,
+            root: PathBuf::from("/games/UT2004"),
+        }];
+        let bad_text =
+            ENVELOPE.replace("ut2004:Textures/PlayerSkins.utx", "ut2004:../../etc/passwd");
+        let mut bad = RecipeFile::parse(&bad_text).unwrap();
+        assert!(!bad.check().is_empty());
+        assert!(resolve_paths(&mut bad, Path::new("."), &installs).is_err());
+
+        let mut traversal = RecipeFile::parse(
+            r#"{"unrealizer_recipe":1,"kind":"character","meta":{"title":"T"},
+                "recipe":{"name":"T","base":"a","sources":{"a":{"package":"/games/UT2004/../../secret.ukx"}}}}"#,
+        )
+        .unwrap();
+        relativize_paths(&mut traversal, &installs);
+        assert_eq!(
+            traversal.character().unwrap().sources["a"].package,
+            Path::new("/games/UT2004/../../secret.ukx")
+        );
     }
 }
