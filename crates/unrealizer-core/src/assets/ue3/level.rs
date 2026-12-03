@@ -302,6 +302,13 @@ fn read_post_process(
     let mut r = PkgReader::new(bytes, pkg);
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         if tag.is_type("BoolProperty") {
+            match tag.name.as_str() {
+                "bEnableBloom" => settings.bloom_enabled = Some(props::read_bool_value(&tag)?),
+                "bEnableSceneEffect" => {
+                    settings.scene_enabled = Some(props::read_bool_value(&tag)?)
+                }
+                _ => {}
+            }
             continue;
         }
         let end = payload_end(&r, &tag)?;
@@ -420,6 +427,11 @@ fn read_map_actor(
         if tag.is_type("BoolProperty") {
             if is_blocking_collision_flag(&tag.name) {
                 collision_enabled &= props::read_bool_value(&tag)?;
+            }
+            if let Some(settings) = post_process.as_mut() {
+                if tag.name == "bEnabled" {
+                    settings.enabled = Some(props::read_bool_value(&tag)?);
+                }
             }
             continue;
         }
@@ -2277,6 +2289,52 @@ mod tests {
             w.write_i32((s.len() + 1) as i32);
             w.write_bytes(s.as_bytes());
             w.write_u8(0);
+        }
+    }
+
+    #[test]
+    fn reads_post_process_switches_without_losing_authored_values() {
+        for (endianness, version) in [(Endianness::Big, 514), (Endianness::Little, 684)] {
+            let names = [
+                "None",
+                "bEnableBloom",
+                "bEnableSceneEffect",
+                "BoolProperty",
+                "Bloom_Scale",
+                "FloatProperty",
+            ]
+            .into_iter()
+            .map(|name| NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+            let pkg = test_pkg(endianness, version, names, vec![], vec![]);
+            let mut writer = BinaryWriter::with_endianness(endianness);
+            for (name, value) in [(1, 0), (2, 1)] {
+                write_fname(&mut writer, name);
+                write_fname(&mut writer, 3);
+                writer.write_i32(0); // Booleans are stored in the tag.
+                writer.write_i32(0);
+                if version < 673 {
+                    writer.write_i32(value);
+                } else {
+                    writer.write_u8(value as u8);
+                }
+            }
+            write_fname(&mut writer, 4);
+            write_fname(&mut writer, 5);
+            writer.write_i32(4);
+            writer.write_i32(0);
+            writer.write_f32(0.25);
+            write_fname(&mut writer, 0);
+
+            let mut settings = crate::ir::level::IrPostProcess::default();
+            read_post_process(&pkg, &writer.into_bytes(), &mut settings).unwrap();
+            assert_eq!(settings.bloom_enabled, Some(false));
+            assert_eq!(settings.scene_enabled, Some(true));
+            assert_eq!(settings.bloom, Some(0.25));
+            assert_eq!(settings.enabled, None);
         }
     }
 

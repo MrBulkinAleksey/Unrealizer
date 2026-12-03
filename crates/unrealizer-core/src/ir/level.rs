@@ -186,6 +186,12 @@ pub struct IrMapActor {
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 pub struct IrPostProcess {
     pub priority: f32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bloom_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scene_enabled: Option<bool>,
     pub bloom: Option<f32>,
     pub desaturation: Option<f32>,
     pub highlights: Option<[f32; 3]>,

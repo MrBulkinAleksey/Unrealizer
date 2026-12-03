@@ -5,38 +5,99 @@ import math
 import unreal
 
 
-def _grade(volume, source):
+def _post_process_material(destination, name, location):
+    tools = unreal.AssetToolsHelpers.get_asset_tools()
+    library = unreal.MaterialEditingLibrary
+    path = f'{destination}/{name}'
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        material = unreal.load_asset(path)
+        library.delete_all_material_expressions(material)
+    else:
+        material = tools.create_asset(name, destination, unreal.Material, unreal.MaterialFactoryNew())
+    if material is None:
+        raise RuntimeError(f'Could not create {path}')
+    material.set_editor_property('material_domain', unreal.MaterialDomain.MD_POST_PROCESS)
+    material.set_editor_property('blendable_location', location)
+    return material
+
+
+def _scene_curve(destination, name, source, blendable_priority):
+    library = unreal.MaterialEditingLibrary
+    material = _post_process_material(destination, name, unreal.BlendableLocation.BL_REPLACING_TONEMAPPER)
+    material.set_editor_property('blendable_priority', blendable_priority)
+    material.set_editor_property('is_blendable', False)
+
+    def scene_input(texture_id, y, filtered=False):
+        expr = library.create_material_expression(material, unreal.MaterialExpressionSceneTexture, -620, y)
+        expr.set_editor_property('scene_texture_id', texture_id)
+        expr.set_editor_property('filtered', filtered)
+        return expr
+
+    scene = scene_input(unreal.SceneTextureId.PPI_POST_PROCESS_INPUT0, -180)
+    bloom = scene_input(unreal.SceneTextureId.PPI_POST_PROCESS_INPUT2, -40, filtered=True)
+    exposure = library.create_material_expression(material, unreal.MaterialExpressionEyeAdaptation, -620, 100)
+    curve = library.create_material_expression(material, unreal.MaterialExpressionCustom, -250, -90)
+    curve.set_editor_property('description', 'UE3 scene color curve')
+    curve.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+
+    def rgb(key, fallback):
+        values = source.get(key)
+        values = fallback if values is None else values
+        return 'float3(' + ', '.join(_literal(value) for value in values) + ')'
+
+    shadows = rgb('shadows', [0.0] * 3)
+    highlights = rgb('highlights', [1.0] * 3)
+    midtones = rgb('midtones', [1.0] * 3)
+    desaturation = _literal(source.get('desaturation') or 0.0)
+    curve.set_editor_property('code', f"""
+// Both inputs are pre-exposed. Apply the current view exposure once, as in UE's tonemapper.
+float3 color = (Scene.rgb + Bloom.rgb) * ResolvedView.OneOverPreExposure * Exposure;
+// UE3 applies the black point before the white point, then the per-channel response.
+float3 corrected = pow(saturate(color - {shadows}) / max({highlights}, 1e-4), max({midtones}, 1e-4));
+float gray = dot(corrected, float3(0.30, 0.59, 0.11));
+return pow(saturate(lerp(corrected, gray, saturate({desaturation}))), 1.0 / 2.2);
+""".strip())
+    inputs = []
+    expressions = [('Scene', scene, 'Color'), ('Bloom', bloom, 'Color'), ('Exposure', exposure, '')]
+    for name, _, _ in expressions:
+        parameter = unreal.CustomInput()
+        parameter.set_editor_property('input_name', name)
+        inputs.append(parameter)
+    curve.set_editor_property('inputs', inputs)
+    for name, expression, pin in expressions:
+        if not library.connect_material_expressions(expression, pin, curve, name):
+            raise RuntimeError(f'Could not connect UE3 color curve input {name}')
+    if not library.connect_material_property(curve, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR):
+        raise RuntimeError('Could not connect UE3 scene color curve')
+    if '-nullrhi' not in unreal.SystemLibrary.get_command_line().lower().split():
+        library.recompile_material(material)
+    return material
+
+
+def _grade(volume, source, destination, name, blendable_priority):
     settings = volume.get_editor_property('settings')
 
     def apply(name, value):
         settings.set_editor_property('override_' + name, True)
         settings.set_editor_property(name, value)
 
-    def rgb(values):
-        return unreal.Vector4(*values, 1.0)
-
-    if source.get('bloom') is not None:
+    if source.get('bloom_enabled') is False:
+        apply('bloom_intensity', 0.0)
+    elif source.get('bloom') is not None:
         apply('bloom_intensity', max(0.0, source['bloom']))
-    if source.get('desaturation') is not None:
-        saturation = min(1.0, max(0.0, 1.0 - source['desaturation']))
-        apply('color_saturation', rgb([saturation] * 3))
-
-    # Match the direction of the legacy tone controls in UE's native grading
-    # without replacing the target project's tonemapper or exposure.
-    mid = source.get('midtones') or [1.0] * 3
-    if source.get('midtones') is not None:
-        apply('color_gamma', rgb([1.0 / max(value, 0.05) for value in mid]))
-    if (high := source.get('highlights')) is not None:
-        apply('color_gain', rgb([max(h, 0.05) ** -m for h, m in zip(high, mid)]))
-    if (shadows := source.get('shadows')) is not None:
-        apply('color_offset', unreal.Vector4(*[-value for value in shadows], 0.0))
-
+        # UE3 gathers bloom from scene color values outside the displayable range.
+        apply('bloom_threshold', 1.0)
     volume.set_editor_property('settings', settings)
     volume.set_editor_property('priority', source['priority'])
     volume.set_editor_property('blend_radius', 0.0)
+    volume.set_editor_property('enabled', source.get('enabled', True))
+    has_curve = any(source.get(key) is not None for key in ('shadows', 'highlights', 'midtones', 'desaturation'))
+    if source.get('scene_enabled') is not False and has_curve:
+        material = _scene_curve(destination, name, source, blendable_priority)
+        volume.add_or_update_blendable(material, 1.0)
 
 
-def _brush_volume(world, source):
+def _brush_volume(world, source, destination, blendable_priority):
     positions, triangles, indices = [], [], {}
     for polygon in source['brush_faces']:
         face = []
@@ -51,6 +112,15 @@ def _brush_volume(world, source):
                          if len({face[0], face[i], face[i + 1]}) == 3)
     if not triangles:
         return None
+    # UE3 BSP polygons use the conventional cross-product winding.
+    # Geometry Script's DynamicMesh uses the reversed cross product. Check
+    # the signed volume after actor transforms, which can mirror the brush.
+    origin = positions[0]
+    relative = [point - origin for point in positions]
+    dot, cross = unreal.MathLibrary.dot_vector_vector, unreal.MathLibrary.cross_vector_vector
+    signed_volume = math.fsum(dot(relative[t.x], cross(relative[t.y], relative[t.z])) for t in triangles)
+    if signed_volume > 0.0:
+        triangles = [unreal.IntVector(t.x, t.z, t.y) for t in triangles]
     buffers = unreal.GeometryScriptSimpleMeshBuffers()
     buffers.vertices = positions
     buffers.triangles = triangles
@@ -66,7 +136,7 @@ def _brush_volume(world, source):
         raise RuntimeError(f'Could not rebuild UE3 post-process brush {source["id"]}')
     volume.set_actor_label(label)
     volume.set_editor_property('unbound', False)
-    _grade(volume, source['post_process'])
+    _grade(volume, source['post_process'], destination, f'M_UE3_SceneCurve_{source["id"]}', blendable_priority)
     return volume
 
 
@@ -77,19 +147,9 @@ def _literal(value):
 
 
 def _height_material(destination, layers):
-    tools = unreal.AssetToolsHelpers.get_asset_tools()
     library = unreal.MaterialEditingLibrary
-    name = 'M_UE3_HeightFog'
-    asset_path = f'{destination}/{name}'
-    if unreal.EditorAssetLibrary.does_asset_exist(asset_path):
-        material = unreal.load_asset(asset_path)
-        library.delete_all_material_expressions(material)
-    else:
-        material = tools.create_asset(name, destination, unreal.Material, unreal.MaterialFactoryNew())
-    if material is None:
-        raise RuntimeError('Could not create UE3 height fog material')
-    material.set_editor_property('material_domain', unreal.MaterialDomain.MD_POST_PROCESS)
-    material.set_editor_property('blendable_location', unreal.BlendableLocation.BL_SCENE_COLOR_BEFORE_BLOOM)
+    material = _post_process_material(destination, 'M_UE3_HeightFog',
+                                      unreal.BlendableLocation.BL_SCENE_COLOR_BEFORE_BLOOM)
 
     def expr(cls, x, y):
         return library.create_material_expression(material, cls, x, y)
@@ -161,14 +221,18 @@ return result;
 
 def import_atmosphere(editor, world, destination, height_fog, actors):
     volumes = 0
-    for actor in actors:
-        if actor.get('post_process') and actor.get('brush_faces'):
-            volumes += _brush_volume(world, actor) is not None
+    destination += '/Atmosphere'
+    brushes = [actor for actor in actors if actor.get('post_process') and actor.get('brush_faces')]
+    priorities = sorted({actor['post_process']['priority'] for actor in brushes}, reverse=True)
+    # Replacement tonemapping takes the first material in ascending blendable order.
+    ranks = {priority: rank for rank, priority in enumerate(priorities)}
+    for brush in brushes:
+        volumes += _brush_volume(world, brush, destination, ranks[brush['post_process']['priority']]) is not None
     if height_fog:
         actor = editor.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector())
         if actor is None:
             raise RuntimeError('Could not place UE3 height fog volume')
         actor.set_actor_label('UT3 Height Fog')
         actor.set_editor_property('unbound', True)
-        actor.add_or_update_blendable(_height_material(destination + '/Atmosphere', height_fog), 1.0)
+        actor.add_or_update_blendable(_height_material(destination, height_fog), 1.0)
     return len(height_fog), volumes
