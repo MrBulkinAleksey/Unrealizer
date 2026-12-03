@@ -402,6 +402,11 @@ fn explain_foreign(path: &Path, data: &[u8]) -> (String, Option<&'static str>) {
             "This is a plain tracker music module (IT/XM/S3M), not a package; most music players open it as is.",
             None,
         )
+    } else if at(0, b"LGEM") {
+        (
+            "This is an Unreal II Golem model (.gem), not a package, so it has no package tables to show.",
+            Some("Run `unrealizer scan <file>` to see what it holds, or `unrealizer convert <file> --to gltf` to convert it."),
+        )
     } else if at(0, b"<?xml") || at(0, b"\xEF\xBB\xBF<?xml") {
         (
             "This is an XML text file (for example Karma physics data), not an Unreal package.",
@@ -454,6 +459,12 @@ mod tests {
         let mut zip = b"PK\x03\x04".to_vec();
         zip.resize(64, 0);
         assert!(explain_bytes("a.utx", &zip).summary.contains("ZIP"));
+        // A Golem model is supported, just not by the package commands.
+        let mut gem = b"LGEM".to_vec();
+        gem.resize(128, 0);
+        let p = explain_bytes("Aida.gem", &gem);
+        assert!(p.summary.contains("Golem"), "{}", p.summary);
+        assert!(p.hint.unwrap().contains("unrealizer scan"));
     }
 
     #[test]

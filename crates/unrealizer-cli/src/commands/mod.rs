@@ -37,6 +37,20 @@ pub fn open_package(
         .map_err(|problem| anyhow::anyhow!("can't open {}: {problem}", path.display()))
 }
 
+/// Text of a recipe or map project. A package handed to `mix` or `build-map`
+/// is not text at all: say what was expected in place of "stream did not
+/// contain valid UTF-8".
+pub fn read_json_text(path: &std::path::Path, what: &str, hint: &str) -> anyhow::Result<String> {
+    use anyhow::Context;
+    match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => anyhow::bail!(
+            "{} is not a {what} (a .json text file).\n  What to do: {hint}",
+            path.display()
+        ),
+        text => text.with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
 /// A command found none of the asset it works on, which usually means it is
 /// the wrong command for this file. Swap the parser's wording ("invalid data
 /// at offset 0: no SkeletalMesh export...") for what the package does hold

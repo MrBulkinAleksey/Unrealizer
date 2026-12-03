@@ -231,6 +231,82 @@ fn print_and_render_without_a_mesh_say_what_the_package_holds() {
     }
 }
 
+#[test]
+fn weapon_info_without_asset_or_class_says_what_to_pass() {
+    let path = temp_file("weapon-info.usx");
+    std::fs::write(
+        &path,
+        minimal_compact_package(126, false, "StaticMesh", "MyMesh2"),
+    )
+    .unwrap();
+
+    let out = Command::new(bin())
+        .arg("weapon-info")
+        .arg(&path)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--asset"), "stderr: {stderr}");
+    assert!(stderr.contains("--class"), "stderr: {stderr}");
+    assert!(stderr.contains("unrealizer scan"), "stderr: {stderr}");
+    // The mixer's internal source label is not something the user typed.
+    assert!(!stderr.contains("weapon source"), "stderr: {stderr}");
+}
+
+#[test]
+fn print_names_a_scale_it_cannot_read() {
+    let out = Command::new(bin())
+        .arg("print")
+        .arg(temp_file("scale.ukx"))
+        .args(["--scale", "banana"])
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--scale banana"), "stderr: {stderr}");
+    assert!(stderr.contains("1:10"), "stderr: {stderr}");
+}
+
+#[test]
+fn mix_and_build_map_say_a_package_is_not_a_recipe() {
+    let path = temp_file("not-a-recipe.utx");
+    std::fs::write(&path, minimal_ue1_package()).unwrap();
+
+    for command in ["mix", "build-map"] {
+        let out = Command::new(bin())
+            .arg(command)
+            .arg(&path)
+            .arg("-o")
+            .arg(temp_file("not-a-recipe-out"))
+            .output()
+            .unwrap();
+
+        assert!(!out.status.success(), "{command} succeeded");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(".json"), "{command} stderr: {stderr}");
+        assert!(!stderr.contains("UTF-8"), "{command} stderr: {stderr}");
+    }
+}
+
+#[test]
+fn games_names_a_folder_that_does_not_exist() {
+    let missing = temp_file("no-such-install");
+    let out = Command::new(bin())
+        .arg("games")
+        .arg(&missing)
+        .env("HOME", temp_file("empty-home"))
+        .env("USERPROFILE", temp_file("empty-home"))
+        .output()
+        .unwrap();
+
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("no-such-install"), "stderr: {stderr}");
+    assert!(stderr.contains("does not exist"), "stderr: {stderr}");
+}
+
 // ---------------------------------------------------------------------------
 // UE1 character fixture (mirrors unrealizer-core/tests/ue1_character.rs)
 // ---------------------------------------------------------------------------

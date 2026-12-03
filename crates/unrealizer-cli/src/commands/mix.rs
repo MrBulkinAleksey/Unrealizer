@@ -25,8 +25,11 @@ pub fn run(
     compile: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(recipe_path)
-        .with_context(|| format!("failed to read {}", recipe_path.display()))?;
+    let text = super::read_json_text(
+        recipe_path,
+        "mixer recipe",
+        "Pass a recipe like the ones in docs/recipes/examples; to convert a package itself, run `unrealizer scan` on it.",
+    )?;
     let mut file = RecipeFile::parse(&text)
         .with_context(|| format!("invalid recipe {}", recipe_path.display()))?;
 

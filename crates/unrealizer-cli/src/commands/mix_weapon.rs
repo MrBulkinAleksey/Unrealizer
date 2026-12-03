@@ -178,6 +178,15 @@ pub fn info(
     {
         (load_ue45_weapon_closure(package, asset)?, None)
     } else {
+        if asset.is_none() && class.is_none() {
+            anyhow::bail!(
+                "weapon-info needs to know which weapon in {}: pass --asset <Mesh> or \
+                 --class <WeaponClass>.\n  What to do: Run `unrealizer scan {}` to see the \
+                 meshes and classes it holds.",
+                package.display(),
+                package.display()
+            );
+        }
         let w = load_weapon("weapon", &r)
             .with_context(|| format!("failed to load a weapon from {}", package.display()))?;
         (w.closure, w.class_info)

@@ -25,8 +25,11 @@ pub fn run(
     };
     let mut project = match (project_path, starter) {
         (Some(path), _) => {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("failed to read {}", path.display()))?;
+            let text = super::read_json_text(
+                path,
+                "map project",
+                "Pass a <Map>.map.json, or start a new map with `--starter DM-X`; to convert an existing map, use `unrealizer convert <Map> --to gltf`.",
+            )?;
             let mut p = MapProject::from_json(&text)?;
             // Package paths are relative to the project file.
             let dir = path.parent().unwrap_or(Path::new("."));
