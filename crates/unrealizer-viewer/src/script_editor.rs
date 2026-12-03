@@ -470,7 +470,12 @@ impl ScriptEditor {
                                 );
                                 self.bottom = BottomTab::Problems;
                             } else {
-                                self.note(theme::error(), format!("Compile failed: {errors} error(s). See Problems and the compiler log."));
+                                let msg = if errors == 0 {
+                                    "Compile failed. The compiler log below says why.".to_string()
+                                } else {
+                                    format!("Compile failed: {errors} error(s). See Problems and the compiler log.")
+                                };
+                                self.note(theme::error(), msg);
                                 self.bottom = if self.diagnostics.is_empty() {
                                     BottomTab::Log
                                 } else {
@@ -785,6 +790,23 @@ impl ScriptEditor {
         }
         if !plan.can_run() {
             return;
+        }
+        // A character mod is only a .upl record: registering it would make
+        // every later `ucc make` fail looking for its Classes folder.
+        let has_sources = std::fs::read_dir(&plan.classes_dir).is_ok_and(|rd| {
+            rd.flatten().any(|e| {
+                e.path()
+                    .extension()
+                    .is_some_and(|x| x.eq_ignore_ascii_case("uc"))
+            })
+        });
+        if !has_sources {
+            return self.note(
+                theme::text(),
+                format!(
+                    "{package} has no classes to compile. A character is just its .upl file: start the game and it is in the character list."
+                ),
+            );
         }
         let in_place = self
             .mod_dir
