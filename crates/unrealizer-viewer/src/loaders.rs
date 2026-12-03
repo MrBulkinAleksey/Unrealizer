@@ -86,6 +86,35 @@ pub fn guess_family(path: &Path) -> &'static str {
     }
 }
 
+/// Which game family a file belongs to. Packages are told apart by their
+/// header, because games share extensions (a UC2 map is a `.unr` too);
+/// everything else, and any package the header does not settle, goes by
+/// extension.
+pub fn file_family(path: &Path) -> &'static str {
+    header_family(path).unwrap_or_else(|| guess_family(path))
+}
+
+/// Game family from the first few hundred bytes of a package (no table reads).
+fn header_family(path: &Path) -> Option<&'static str> {
+    use std::io::Read;
+    use unrealizer_core::games::catalog::{identify_package, Title};
+    if !is_expandable_package(path) {
+        return None;
+    }
+    let mut buf = [0u8; 512];
+    let n = std::fs::File::open(path).ok()?.read(&mut buf).ok()?;
+    let mut r = unrealizer_core::binary::BinaryReader::new(&buf[..n]);
+    let header = unrealizer_core::package::PackageHeader::parse(&mut r).ok()?;
+    Some(match identify_package(&header, path).first()? {
+        Title::Unreal => "Unreal",
+        Title::Ut99 | Title::Ut99Dreamcast | Title::Ut99Ps2 => "UT99",
+        Title::Ut2003 | Title::Ut2004 | Title::Uc1 | Title::Uc2 => "UT2004 / UC2",
+        Title::Unreal2 => "Unreal II",
+        Title::Ut3 | Title::Ut3Ps3 | Title::Ut3Xbox360 | Title::Udk => "UT3",
+        Title::Ut4 | Title::Ue5 => "UE4 / UE5",
+    })
+}
+
 /// True when `path` is a multi-export Unreal package (expandable in the tree).
 pub fn is_expandable_package(path: &Path) -> bool {
     matches!(
@@ -259,7 +288,14 @@ pub fn load_from_archive(archive_path: &Path, entry_path: &str) -> anyhow::Resul
         .load_package(entry_path)
         .map_err(|e| anyhow!("failed to open {entry_path}: {e}"))?;
     let source = format!("{} · {entry_path}", file_label(archive_path));
-    load_ue45_loaded(&lp, None, source, |rel| vfs.load_package(rel))
+    let ext_actors: Vec<String> = vfs
+        .external_actor_packages(entry_path)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    load_ue45_loaded_with_actors(&lp, None, source, Some(&ext_actors), |rel| {
+        vfs.load_package(rel)
+    })
 }
 
 fn extension(path: &Path) -> String {
@@ -288,7 +324,7 @@ pub struct PackageListing {
 pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
     let (pkg, _) =
         Package::open(path).with_context(|| format!("failed to open {}", path.display()))?;
-    let viewable = pkg
+    let mut viewable: Vec<PackageEntry> = pkg
         .exports
         .iter()
         .filter_map(|e| {
@@ -302,6 +338,9 @@ pub fn list_package(path: &Path) -> anyhow::Result<PackageListing> {
                 })
         })
         .collect();
+    // By name, as the tree shows them; export order is save order, which
+    // reads as random.
+    viewable.sort_by_key(|e| e.name.to_ascii_lowercase());
     Ok(PackageListing {
         generation: pkg.header.generation.to_string(),
         export_count: pkg.exports.len(),
@@ -1154,6 +1193,18 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                     view.apply_ir_materials(&c.materials, &c.textures);
                     Ok(view)
                 }
+                // Neither kind of mesh: keep the character error in the chain
+                // so callers can tell "nothing here" from a failed read.
+                Err(char_err)
+                    if unrealizer_core::assets::common::find_static_mesh_export(
+                        &pkg,
+                        object.map(|o| o.name.as_str()),
+                    )
+                    .is_none() =>
+                {
+                    Err(anyhow::Error::new(char_err)
+                        .context(format!("no readable mesh in {}", path.display())))
+                }
                 Err(char_err) => {
                     load_ue2_static(path, &pkg, &data, object, source).map_err(|sm_err| {
                         anyhow!("no readable skeletal or static mesh: {char_err}; {sm_err}")
@@ -1182,6 +1233,18 @@ fn load_package(path: &Path, object: Option<&PackageEntry>) -> anyhow::Result<Vi
                         from_character(&c.character, AssetKind::Character, source, &c.textures);
                     view.apply_ir_materials(&c.materials, &c.textures);
                     Ok(view)
+                }
+                // Neither kind of mesh: keep the character error in the chain
+                // so callers can tell "nothing here" from a failed read.
+                Err(char_err)
+                    if unrealizer_core::assets::common::find_static_mesh_export(
+                        &pkg,
+                        object.map(|o| o.name.as_str()),
+                    )
+                    .is_none() =>
+                {
+                    Err(anyhow::Error::new(char_err)
+                        .context(format!("no readable mesh in {}", path.display())))
                 }
                 Err(char_err) => {
                     load_ue3_static(path, &pkg, &data, object, source).map_err(|sm_err| {
@@ -1254,6 +1317,22 @@ pub fn load_ue45_loaded<F>(
     lp: &unrealizer_core::archive::LoadedPackage,
     object: Option<&PackageEntry>,
     source: String,
+    load_pkg: F,
+) -> anyhow::Result<ViewMesh>
+where
+    F: FnMut(&str) -> unrealizer_core::Result<unrealizer_core::archive::LoadedPackage>,
+{
+    load_ue45_loaded_with_actors(lp, object, source, None, load_pkg)
+}
+
+/// Like [`load_ue45_loaded`], with explicit World Partition `__ExternalActors__`
+/// package paths (`Some(...)` for `.pak`/`.utoc` archives; `None` for loose
+/// disk `.umap`s to walk `__ExternalActors__` on disk).
+pub fn load_ue45_loaded_with_actors<F>(
+    lp: &unrealizer_core::archive::LoadedPackage,
+    object: Option<&PackageEntry>,
+    source: String,
+    external_actors: Option<&[String]>,
     mut load_pkg: F,
 ) -> anyhow::Result<ViewMesh>
 where
@@ -1268,7 +1347,7 @@ where
             .iter()
             .any(|e| export_class_name(&lp.package, e).eq_ignore_ascii_case("Level"));
     if is_map {
-        return load_ue45_map(lp, source, &mut load_pkg);
+        return load_ue45_map(lp, source, external_actors, &mut load_pkg);
     }
 
     let export = lp
@@ -1337,6 +1416,7 @@ fn apply_ue45_materials(
 fn load_ue45_map<F>(
     lp: &unrealizer_core::archive::LoadedPackage,
     source: String,
+    external_actors: Option<&[String]>,
     load_pkg: &mut F,
 ) -> anyhow::Result<ViewMesh>
 where
@@ -1347,8 +1427,31 @@ where
     use unrealizer_core::ir::math::rotator_axes;
     use unrealizer_core::ir::{IrSkeletalMesh, IrTexture};
 
-    let level = ue45::level::read_level(&lp.package, &lp.data)
+    let mut level = ue45::level::read_level(&lp.package, &lp.data)
         .with_context(|| format!("failed to read level {source}"))?;
+    let from_disk = external_actors.is_none();
+    match external_actors {
+        Some(paths) => {
+            for ext_path in paths {
+                if let Ok(ext) = load_pkg(ext_path) {
+                    if let Ok(sub) = ue45::level::read_level(&ext.package, &ext.data) {
+                        level.extend(sub, Some((ext_path, &ext.package)));
+                    }
+                }
+            }
+        }
+        None if !lp.path.is_empty() => {
+            for ext_file in ue45::level::external_actor_files_on_disk(Path::new(&lp.path)) {
+                let label = ext_file.display().to_string();
+                if let Ok(ext) = unrealizer_core::archive::LoadedPackage::open(&ext_file) {
+                    if let Ok(sub) = ue45::level::read_level(&ext.package, &ext.data) {
+                        level.extend(sub, Some((&label, &ext.package)));
+                    }
+                }
+            }
+        }
+        None => {}
+    }
     let map_name = Path::new(&lp.path)
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1364,7 +1467,12 @@ where
                 ue45::texture::read_texture(&lp.package, e, &lp.data, lp.bulk.as_deref()).ok()
             })
         } else if let Some((ref pkg_path, ref obj_name)) = tile.heightmap_package {
-            load_pkg(pkg_path).ok().and_then(|hp| {
+            let loaded = if from_disk && Path::new(pkg_path).is_file() {
+                unrealizer_core::archive::LoadedPackage::open(Path::new(pkg_path)).ok()
+            } else {
+                load_pkg(pkg_path).ok()
+            };
+            loaded.and_then(|hp| {
                 let exp = hp.package.exports.iter().find(|e| {
                     export_class_name(&hp.package, e).eq_ignore_ascii_case("Texture2D")
                         && e.object_name.eq_ignore_ascii_case(obj_name)
@@ -2102,6 +2210,35 @@ mod tests {
         assert!(is_archive(Path::new("Game.PAK")));
         assert!(is_archive(Path::new("Game.utoc")));
         assert!(!is_archive(Path::new("Mesh.uasset")));
+    }
+
+    #[test]
+    fn package_listing_is_sorted_by_name() {
+        let Some(path) = asset("HumanFemaleA.ukx") else {
+            return;
+        };
+        let listing = list_package(&path).unwrap();
+        let names: Vec<String> = listing
+            .viewable
+            .iter()
+            .map(|e| e.name.to_ascii_lowercase())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
+        assert!(listing.viewable.len() < listing.export_count);
+    }
+
+    #[test]
+    fn package_family_comes_from_the_header_not_the_extension() {
+        // DM-Praxis.unr is an Unreal Championship 2 map; `.unr` alone says UT99.
+        let Some(praxis) = asset("DM-Praxis.unr") else {
+            return;
+        };
+        assert_eq!(file_family(&praxis), "UT2004 / UC2");
+        // Unreadable packages and other files fall back to the extension.
+        assert_eq!(file_family(Path::new("missing/DM-Deck16.unr")), "UT99");
+        assert_eq!(file_family(Path::new("missing/shot.png")), "Image");
     }
 
     #[test]

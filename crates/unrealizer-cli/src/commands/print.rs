@@ -93,14 +93,19 @@ pub struct PrintArgs {
 }
 
 fn parse_scale(s: &str) -> anyhow::Result<f32> {
+    let number = |t: &str| {
+        t.trim().parse::<f32>().with_context(|| {
+            format!("--scale {s} is not a scale; use a ratio like 1:10 or a factor like 0.1")
+        })
+    };
     if let Some((a, b)) = s.split_once(':') {
-        let (a, b): (f32, f32) = (a.trim().parse()?, b.trim().parse()?);
+        let (a, b) = (number(a)?, number(b)?);
         if b <= 0.0 {
             bail!("scale denominator must be positive");
         }
         return Ok(a / b);
     }
-    Ok(s.trim().parse()?)
+    number(s)
 }
 
 fn parse_bed(s: &str) -> anyhow::Result<[f32; 3]> {
@@ -201,6 +206,8 @@ pub fn run(a: &PrintArgs, json: bool) -> anyhow::Result<()> {
 }
 
 fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
+    // A mistyped flag should not cost a conversion first.
+    let opts = options(a)?;
     // Maps go through the map converter; everything else through the
     // print crate's stager.
     let ext = a
@@ -238,7 +245,8 @@ fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
                 skins: a.skins.clone(),
             },
             work,
-        )?
+        )
+        .map_err(|e| super::explain_missing_asset(e, &a.input))?
     };
 
     if a.list_anims {
@@ -275,7 +283,6 @@ fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
             PathBuf::from(format!("{stem}-print.3mf"))
         }
     };
-    let opts = options(a)?;
     let pose = Pose {
         animation: a.anim.clone(),
         frame: a.frame,

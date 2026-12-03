@@ -111,13 +111,11 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
         Ok(c) => write_closure(&c, asset.unwrap_or(&c.character.name).to_string(), work_dir),
         Err(char_err) if pkg.header.generation == EngineGeneration::Ue2 => {
             // Static meshes (.usx) have no character closure.
-            let sm_export = unrealizer_core::assets::common::find_static_mesh_export(&pkg, asset)
-                .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no printable skeletal or static mesh in {}: {char_err}",
-                    path.display()
-                )
-            })?;
+            let Some(sm_export) =
+                unrealizer_core::assets::common::find_static_mesh_export(&pkg, asset)
+            else {
+                return Err(no_mesh(char_err, path));
+            };
             let mesh = ue2::read_static_mesh_export(&pkg, sm_export, &data).map_err(|e| {
                 anyhow::anyhow!(
                     "no printable skeletal or static mesh in {}: {char_err}; {e}",
@@ -129,12 +127,9 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
         Err(char_err) if pkg.header.generation == EngineGeneration::Ue3 => {
             use unrealizer_core::assets::{common::find_static_mesh_export, ue3};
 
-            let sm_export = find_static_mesh_export(&pkg, asset).ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no printable skeletal or static mesh in {}: {char_err}",
-                    path.display()
-                )
-            })?;
+            let Some(sm_export) = find_static_mesh_export(&pkg, asset) else {
+                return Err(no_mesh(char_err, path));
+            };
             let parsed =
                 ue3::static_mesh::parse_static_mesh(&pkg, sm_export, &data).map_err(|e| {
                     anyhow::anyhow!(
@@ -154,20 +149,14 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
                 EngineGeneration::Ue4 | EngineGeneration::Ue5
             ) =>
         {
-            let lp = unrealizer_core::archive::LoadedPackage::open(path).map_err(|_| {
-                anyhow::anyhow!(
-                    "no printable skeletal or static mesh in {}: {char_err}",
-                    path.display()
-                )
-            })?;
-            let export =
+            let Ok(lp) = unrealizer_core::archive::LoadedPackage::open(path) else {
+                return Err(no_mesh(char_err, path));
+            };
+            let Some(export) =
                 unrealizer_core::assets::common::find_static_mesh_export(&lp.package, asset)
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "no printable skeletal or static mesh in {}: {char_err}",
-                            path.display()
-                        )
-                    })?;
+            else {
+                return Err(no_mesh(char_err, path));
+            };
             let mesh = ue45::static_mesh::read_static_mesh(
                 &lp.package,
                 export,
@@ -184,6 +173,15 @@ pub fn to_gltf(source: &Source, work_dir: &Path) -> anyhow::Result<PathBuf> {
         }
         Err(e) => Err(e).with_context(|| format!("no printable mesh in {}", path.display())),
     }
+}
+
+/// Neither a character nor a static mesh: the character error stays in the
+/// chain so callers can tell "nothing here" from a failed read.
+fn no_mesh(char_err: unrealizer_core::ParseError, path: &Path) -> anyhow::Error {
+    anyhow::Error::new(char_err).context(format!(
+        "no printable skeletal or static mesh in {}",
+        path.display()
+    ))
 }
 
 fn write_static_mesh(

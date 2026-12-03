@@ -6,6 +6,7 @@ pub mod ase;
 pub mod fbx;
 pub mod gltf;
 pub mod png;
+pub mod psa;
 pub mod psk;
 pub mod texture;
 

@@ -22,10 +22,14 @@ pub fn run(
     install: Option<&Path>,
     game_dirs: &[PathBuf],
     overwrite: bool,
+    compile: bool,
     json: bool,
 ) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(recipe_path)
-        .with_context(|| format!("failed to read {}", recipe_path.display()))?;
+    let text = super::read_json_text(
+        recipe_path,
+        "mixer recipe",
+        "Pass a recipe like the ones in docs/recipes/examples; to convert a package itself, run `unrealizer scan` on it.",
+    )?;
     let mut file = RecipeFile::parse(&text)
         .with_context(|| format!("invalid recipe {}", recipe_path.display()))?;
 
@@ -42,7 +46,7 @@ pub fn run(
         let recipe = file
             .weapon()
             .with_context(|| format!("invalid weapon recipe {}", recipe_path.display()))?;
-        return super::mix_weapon::run(recipe, output, install, json);
+        return super::mix_weapon::run(recipe, output, install, overwrite, compile, json);
     }
     let recipe = file
         .character()
@@ -90,6 +94,7 @@ pub fn run(
     let mut installed = Vec::new();
     let mut plan_json = serde_json::Value::Null;
     let mut build_steps: Vec<String> = Vec::new();
+    let mut compile_json = serde_json::Value::Null;
     if let Some(root) = install {
         let Some(game) = identify(root) else {
             bail!(
@@ -97,13 +102,11 @@ pub fn run(
                 root.display()
             );
         };
-        let plan = plan_character_install(
-            &GameInstall {
-                game,
-                root: root.to_path_buf(),
-            },
-            &name,
-        );
+        let inst = GameInstall {
+            game,
+            root: root.to_path_buf(),
+        };
+        let plan = plan_character_install(&inst, &name);
         plan_json = serde_json::to_value(&plan)?;
         let install_payloads: HashMap<PathBuf, Vec<u8>> = match game {
             Game::Ut2004 => {
@@ -125,6 +128,18 @@ pub fn run(
         installed = apply_install(&plan, &install_payloads, overwrite)
             .with_context(|| format!("install into {} failed", root.display()))?;
         build_steps = plan.build_steps.clone();
+        if compile && game == Game::Ut2004 {
+            let outcome = ut2004::compile_package(&inst, &name)
+                .with_context(|| format!("ucc make failed in {}", root.display()))?;
+            if !outcome.success {
+                bail!("ucc make failed:\n{}", outcome.log);
+            }
+            compile_json = serde_json::json!({
+                "output": outcome.output.display().to_string(),
+                "patched_meshes": outcome.patched_meshes,
+            });
+            build_steps.clear();
+        }
     }
 
     if json {
@@ -137,6 +152,7 @@ pub fn run(
             "materials": mixed.materials.len(),
             "install_plan": plan_json,
             "installed": installed,
+            "compiled": compile_json,
             "build_steps": build_steps,
             "report": mixed.report,
         });

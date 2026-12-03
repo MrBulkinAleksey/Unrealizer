@@ -107,7 +107,11 @@ ids: `health_vial`, `health_pack`, `health_keg`, `armor_small`, `armor_big`,
   loaded on a dedicated server with no errors and played in the game. Its
   Map Check warnings (floating weapon bases, faces without a texture) are
   fixed: weapon bases now stand on the brush floor below them and untextured
-  faces get `Engine.DefaultTexture`. UT99 import is not tested yet.
+  faces get `Engine.DefaultTexture`.
+- **Proven for UT99** (2026-12-03, UT99 v436 UnrealEd 2.0 under Wine): the
+  starter map imported with no warnings, rebuilt (geometry, lighting,
+  paths), saved as a `.unr` and loaded on a dedicated server with no errors.
+  UT99's editor has no Map Check, so there is nothing to check there.
 - UT99 and UT2004 only. UT3, UT4 and UE5 get the glTF scene (geometry plus
   actor markers as named nodes), not a ready map.
 - No CSG in the preview or the glTF: overlapping brushes show both

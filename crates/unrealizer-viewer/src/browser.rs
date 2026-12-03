@@ -30,6 +30,8 @@ struct DirEntry {
     path: PathBuf,
     name: String,
     is_dir: bool,
+    /// Game family badge, worked out once when the folder is read.
+    family: &'static str,
 }
 
 /// What the tree asks the app to do after a frame.
@@ -379,7 +381,7 @@ impl ContentTree {
         hl: TreeHighlight<'_>,
         actions: &mut Vec<Action>,
     ) {
-        let family = loaders::guess_family(&entry.path);
+        let family = entry.family;
         if loaders::is_archive(&entry.path) {
             let open = self.open.contains(&entry.path);
             let r = row(ui, depth, Some(open), "🗄", &entry.name, false, Some(family));
@@ -460,10 +462,21 @@ impl ContentTree {
         }
         match self.listings.get(&entry.path) {
             Some(Ok(listing)) => {
+                // Most exports are not things to look at (animations, bones,
+                // packages), so say how many of them the rows below cover.
+                let counts = if listing.viewable.len() < listing.export_count {
+                    format!(
+                        "{} viewable of {} exports",
+                        listing.viewable.len(),
+                        listing.export_count
+                    )
+                } else {
+                    format!("{} exports", listing.export_count)
+                };
                 dim(
                     ui,
                     depth + 1,
-                    &format!("{} · {} exports", listing.generation, listing.export_count),
+                    &format!("{} · {counts}", listing.generation),
                     theme::text_dim(),
                 );
                 if listing.viewable.is_empty() {
@@ -633,7 +646,16 @@ fn read_folder(folder: &Path) -> std::io::Result<Vec<DirEntry>> {
             // Show only the *_d.3d half of UE1 vertex-mesh pairs.
             let browsable = loaders::BROWSABLE_EXTENSIONS.contains(&ext.as_str())
                 && !(ext == "3d" && name.to_ascii_lowercase().ends_with("_a.3d"));
-            (is_dir || browsable).then_some(DirEntry { path, name, is_dir })
+            (is_dir || browsable).then(|| DirEntry {
+                family: if is_dir {
+                    ""
+                } else {
+                    loaders::file_family(&path)
+                },
+                path,
+                name,
+                is_dir,
+            })
         })
         .collect();
     entries.sort_by(|a, b| {

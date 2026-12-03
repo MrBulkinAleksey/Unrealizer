@@ -240,11 +240,56 @@ pub fn run(
             unresolved.len()
         );
         if !unresolved.is_empty() {
-            println!(
-                "  unresolved: {} (pass --search <dir> for the packages that hold them)",
-                unresolved.join(", ")
-            );
+            println!("  {}", unresolved_summary(&unresolved));
         }
     }
     Ok(())
+}
+
+/// One line on the textures a map could not find. A map can miss dozens,
+/// nearly all from a handful of packages, so name the packages to look for;
+/// every texture name is in `map.json`.
+fn unresolved_summary(unresolved: &[&str]) -> String {
+    let mut packages: Vec<&str> = Vec::new();
+    for name in unresolved {
+        if let Some((package, _)) = name.split_once('.') {
+            if !packages.iter().any(|p| p.eq_ignore_ascii_case(package)) {
+                packages.push(package);
+            }
+        }
+    }
+    let from = if packages.is_empty() {
+        String::new()
+    } else {
+        format!(" from {}", packages.join(", "))
+    };
+    format!(
+        "unresolved: {} texture(s){from} (pass --search <dir> for the folder that holds \
+         those packages; every name is in map.json)",
+        unresolved.len()
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::unresolved_summary;
+
+    #[test]
+    fn unresolved_summary_names_each_package_once() {
+        let line = unresolved_summary(&[
+            "T_NK_Tech.Wall01",
+            "t_nk_tech.Wall02",
+            "T_Terrain.Rock",
+            "LooseTexture",
+        ]);
+        assert!(line.starts_with("unresolved: 4 texture(s) from T_NK_Tech, T_Terrain ("));
+        assert!(!line.contains("Wall01"));
+        assert!(line.contains("map.json"));
+    }
+
+    #[test]
+    fn unresolved_summary_without_package_names() {
+        let line = unresolved_summary(&["LooseTexture"]);
+        assert!(line.starts_with("unresolved: 1 texture(s) (pass --search"));
+    }
 }

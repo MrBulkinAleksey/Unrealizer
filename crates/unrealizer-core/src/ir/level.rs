@@ -1,6 +1,8 @@
 //! Level (map) IR: the world BSP as textured polygons plus the placed actors.
 //! All positions are Unreal units in Unreal axes; exporters convert.
 
+use std::collections::BTreeMap;
+
 use crate::package::ObjectRef;
 
 /// One BSP node polygon (a convex, planar n-gon) with its surface mapping.
@@ -47,9 +49,14 @@ pub struct IrActor {
     pub static_mesh_package: Option<String>,
     /// `Skin` property, or the first `Skins` entry on UE2.
     pub skin: Option<ObjectRef>,
+    /// Package holding `skin` when it came from class defaults in another
+    /// package; `None` for the level's own package.
+    pub skin_package: Option<String>,
     /// Per-slot material overrides: UE1 `MultiSkins[i]`, UE2 `Skins[i]`
-    /// (`(slot, material)`, level package references).
+    /// (`(slot, material)`).
     pub skins: Vec<(u32, ObjectRef)>,
+    /// Owning packages for entries in `skins` that came from external class defaults.
+    pub skin_packages: BTreeMap<u32, String>,
     /// Raw `DrawType` byte (UE1/UE2 `EDrawType`), when set.
     pub draw_type: Option<u8>,
     pub hidden: bool,
@@ -71,7 +78,9 @@ impl IrActor {
             static_mesh: None,
             static_mesh_package: None,
             skin: None,
+            skin_package: None,
             skins: Vec::new(),
+            skin_packages: BTreeMap::new(),
             draw_type: None,
             hidden: false,
         }

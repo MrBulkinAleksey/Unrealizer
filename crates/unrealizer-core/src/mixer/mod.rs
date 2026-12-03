@@ -51,11 +51,149 @@ pub struct SourceRef {
     pub bone_overrides: HashMap<String, CanonicalBone>,
 }
 
+fn one() -> f32 {
+    1.0
+}
+
+fn is_one(v: &f32) -> bool {
+    *v == 1.0
+}
+
+fn is_zero_v3(v: &[f32; 3]) -> bool {
+    *v == [0.0; 3]
+}
+
+/// Optional per-pick spatial tweak (translation in UU, XYZ Euler degrees, scale).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PartNudge {
+    pub offset: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: f32,
+}
+
+impl Default for PartNudge {
+    fn default() -> Self {
+        Self {
+            offset: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: 1.0,
+        }
+    }
+}
+
+impl PartNudge {
+    pub fn is_identity(&self) -> bool {
+        self.offset.iter().all(|v| v.abs() < 1e-6)
+            && self.rotation.iter().all(|v| v.abs() < 1e-6)
+            && (self.scale - 1.0).abs() < 1e-6
+    }
+
+    /// Canonical bit key for grouping identical nudges without float Eq issues.
+    pub fn key(self) -> ([u32; 3], [u32; 3], u32) {
+        if self.is_identity() {
+            ([0; 3], [0; 3], 1.0f32.to_bits())
+        } else {
+            let s = self.sanitized();
+            (
+                s.offset
+                    .map(|v| if v == 0.0 { 0.0f32 } else { v }.to_bits()),
+                s.rotation
+                    .map(|v| if v == 0.0 { 0.0f32 } else { v }.to_bits()),
+                s.scale.to_bits(),
+            )
+        }
+    }
+
+    /// Guard against NaN/Inf/zero/negative scales loaded from external JSON.
+    pub fn sanitized(self) -> Self {
+        let finite = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+        Self {
+            offset: self.offset.map(|v| finite(v, 0.0)),
+            rotation: self.rotation.map(|v| finite(v, 0.0)),
+            scale: finite(self.scale, 1.0).clamp(0.05, 20.0),
+        }
+    }
+
+    /// Row-major 3x3 rotation matrix from `[rx, ry, rz]` Euler angles in degrees (`Rz * Ry * Rx`).
+    pub fn rotation_matrix(&self) -> weapon::math::M3 {
+        let [rx, ry, rz] = self.sanitized().rotation.map(f32::to_radians);
+        let (sx, cx) = rx.sin_cos();
+        let (sy, cy) = ry.sin_cos();
+        let (sz, cz) = rz.sin_cos();
+        let mx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
+        let my = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
+        let mz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
+        weapon::math::m3_mul(&mz, &weapon::math::m3_mul(&my, &mx))
+    }
+
+    /// Transform a point around `pivot`, then translate by `offset`.
+    pub fn apply_point(&self, p: [f32; 3], pivot: [f32; 3]) -> [f32; 3] {
+        let s = self.sanitized();
+        if s.is_identity() {
+            return p;
+        }
+        let rot = s.rotation_matrix();
+        let rel = weapon::math::scale(weapon::math::sub(p, pivot), s.scale);
+        weapon::math::add(
+            weapon::math::add(pivot, weapon::math::mul(&rot, rel)),
+            s.offset,
+        )
+    }
+
+    /// Transform a direction/normal by the rotation matrix and renormalize.
+    pub fn apply_normal(&self, n: [f32; 3]) -> [f32; 3] {
+        if self.rotation.iter().all(|v| v.abs() < 1e-6) {
+            return n;
+        }
+        let rotated = weapon::math::mul(&self.rotation_matrix(), n);
+        weapon::math::normalize(rotated).unwrap_or(n)
+    }
+}
+
 /// One pick in a recipe: these regions come from this source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PartPick {
     pub source: String,
     pub regions: Vec<BodyRegion>,
+    /// Translation nudge `[x, y, z]` in Unreal units, applied after rebinding.
+    #[serde(default, skip_serializing_if = "is_zero_v3")]
+    pub offset: [f32; 3],
+    /// Rotation nudge `[rx, ry, rz]` in degrees around the part centroid.
+    #[serde(default, skip_serializing_if = "is_zero_v3")]
+    pub rotation: [f32; 3],
+    /// Uniform scale nudge around the part centroid.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub scale: f32,
+}
+
+impl Default for PartPick {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            regions: Vec::new(),
+            offset: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: 1.0,
+        }
+    }
+}
+
+impl PartPick {
+    pub fn new(source: impl Into<String>, regions: Vec<BodyRegion>) -> Self {
+        Self {
+            source: source.into(),
+            regions,
+            ..Default::default()
+        }
+    }
+
+    pub fn nudge(&self) -> PartNudge {
+        PartNudge {
+            offset: self.offset,
+            rotation: self.rotation,
+            scale: self.scale,
+        }
+    }
 }
 
 /// A saved mix: which source supplies each body region.
@@ -83,6 +221,21 @@ impl MixRecipe {
         for pick in &self.parts {
             for &r in &pick.regions {
                 out.insert(r, pick.source.clone());
+            }
+        }
+        out
+    }
+
+    /// Region -> winning spatial nudge after applying the base and every pick.
+    pub fn region_nudges(&self) -> BTreeMap<BodyRegion, PartNudge> {
+        let mut out: BTreeMap<BodyRegion, PartNudge> = BodyRegion::ALL
+            .into_iter()
+            .map(|r| (r, PartNudge::default()))
+            .collect();
+        for pick in &self.parts {
+            let nudge = pick.nudge();
+            for &r in &pick.regions {
+                out.insert(r, nudge);
             }
         }
         out
@@ -149,8 +302,9 @@ pub fn mix(
         BindConvention::detect(&base.character),
     );
 
-    // Group regions by source, in recipe order for stable slot numbering.
+    // Group regions by (source, nudge), in recipe order for stable slot numbering.
     let assignment = recipe.assignment();
+    let nudges = recipe.region_nudges();
     let mut order: Vec<String> = vec![recipe.base.clone()];
     for pick in &recipe.parts {
         if !order.contains(&pick.source) {
@@ -172,108 +326,162 @@ pub fn mix(
         character,
     );
     let mut triangles_by_slot: BTreeMap<usize, Vec<u32>> = BTreeMap::new();
-    // Which part (index into `order`) each output vertex came from.
+    // Which extracted piece each output vertex came from (distinct per part group).
     let mut vertex_part: Vec<usize> = Vec::new();
     let mut vertex_cut: Vec<bool> = Vec::new();
+    let mut source_slot_map: HashMap<(String, usize), usize> = HashMap::new();
+    let mut piece_index = 0usize;
 
-    for (part_index, id) in order.iter().enumerate() {
-        let regions: BTreeSet<BodyRegion> = assignment
-            .iter()
-            .filter(|(_, s)| *s == id)
-            .map(|(&r, _)| r)
-            .collect();
-        if regions.is_empty() {
+    for id in &order {
+        let mut by_nudge: BTreeMap<
+            (bool, ([u32; 3], [u32; 3], u32)),
+            (PartNudge, BTreeSet<BodyRegion>),
+        > = BTreeMap::new();
+        for (&r, s) in &assignment {
+            if s == id {
+                let n = nudges.get(&r).copied().unwrap_or_default().sanitized();
+                // Identity pieces (false) always sort before nudged pieces (true).
+                let entry = by_nudge
+                    .entry((!n.is_identity(), n.key()))
+                    .or_insert_with(|| (n, BTreeSet::new()));
+                entry.1.insert(r);
+            }
+        }
+        if by_nudge.is_empty() {
             continue;
         }
         let src = get(id)?;
         let src_ch = &src.character;
         let src_rig = RigMap::build(&src_ch.skeleton, &recipe.overrides(id));
-        let (piece, piece_cuts) = part::extract_part_with_cuts(&src_ch.mesh, &src_rig, &regions);
-        let region_list = regions
-            .iter()
-            .map(|r| format!("{r:?}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        if piece.indices.is_empty() {
-            out.report.note(
-                FidelitySeverity::Warning,
-                "mesh",
-                format!("{id} ({}) has no triangles in {region_list}", src_ch.name),
-            );
-            continue;
-        }
+        let mut retarget: Option<Option<Retargeter>> = None;
+        let mut morph_loss_noted = false;
 
-        let retarget = if id == &recipe.base {
-            None
-        } else {
-            let source = PosedRig::new(&src_ch.skeleton, src_rig, BindConvention::detect(src_ch));
-            Some(Retargeter::new(&source, &target).map_err(|e| {
-                ParseError::Unsupported(format!("cannot rebind {id} ({}): {e}", src_ch.name))
-            })?)
-        };
+        for (_, (nudge, regions)) in by_nudge {
+            let (piece, piece_cuts) =
+                part::extract_part_with_cuts(&src_ch.mesh, &src_rig, &regions);
+            let region_list = regions
+                .iter()
+                .map(|r| format!("{r:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if piece.indices.is_empty() {
+                out.report.note(
+                    FidelitySeverity::Warning,
+                    "mesh",
+                    format!("{id} ({}) has no triangles in {region_list}", src_ch.name),
+                );
+                continue;
+            }
+            if retarget.is_none() {
+                retarget = Some(if id == &recipe.base {
+                    None
+                } else {
+                    let source = PosedRig::new(
+                        &src_ch.skeleton,
+                        src_rig.clone(),
+                        BindConvention::detect(src_ch),
+                    );
+                    Some(Retargeter::new(&source, &target).map_err(|e| {
+                        ParseError::Unsupported(format!(
+                            "cannot rebind {id} ({}): {e}",
+                            src_ch.name
+                        ))
+                    })?)
+                });
+            }
+            let retarget_ref = retarget.as_ref().and_then(|o| o.as_ref());
 
-        let vertex_base = out.character.mesh.vertices.len() as u32;
-        for v in &piece.vertices {
-            let v = match &retarget {
-                Some(r) => r.retarget_vertex(v),
-                None => v.clone(),
-            };
-            out.character.mesh.vertices.push(v);
-            vertex_part.push(part_index);
-        }
-        vertex_cut.extend(piece_cuts);
+            let vertex_base = out.character.mesh.vertices.len() as u32;
+            let mut verts: Vec<crate::ir::IrVertex> = piece
+                .vertices
+                .iter()
+                .map(|v| match retarget_ref {
+                    Some(r) => r.retarget_vertex(v),
+                    None => v.clone(),
+                })
+                .collect();
 
-        let mut slot_map: HashMap<i32, usize> = HashMap::new();
-        for section in &piece.sections {
-            let new_slot = *slot_map.entry(section.material_index).or_insert_with(|| {
+            let nudged = !nudge.is_identity();
+            if nudged && !verts.is_empty() {
+                let n = verts.len() as f32;
+                let mut sum = [0.0f32; 3];
+                for v in &verts {
+                    for k in 0..3 {
+                        sum[k] += v.position[k];
+                    }
+                }
+                let centroid = [sum[0] / n, sum[1] / n, sum[2] / n];
+                for v in &mut verts {
+                    v.position = nudge.apply_point(v.position, centroid);
+                    v.normal = nudge.apply_normal(v.normal);
+                }
+            }
+
+            let cur_piece = piece_index;
+            piece_index += 1;
+            out.character.mesh.vertices.extend(verts);
+            vertex_part.resize(out.character.mesh.vertices.len(), cur_piece);
+            if nudged {
+                // Keep deliberately nudged parts from snapping back onto un-nudged seams.
+                vertex_cut.resize(out.character.mesh.vertices.len(), false);
+            } else {
+                vertex_cut.extend(piece_cuts);
+            }
+
+            for section in &piece.sections {
                 let src_slot = section.material_index.max(0) as usize;
-                let new = out.character.mesh.materials.len();
-                let mut slot = src_ch
-                    .mesh
-                    .materials
-                    .get(src_slot)
-                    .copied()
-                    .unwrap_or_default();
-                // Actor skin lists index the mixed mesh's own slots.
-                slot.skin_index = new as i32;
-                out.character.mesh.materials.push(slot);
-                out.materials
-                    .push(src.materials.get(src_slot).cloned().flatten());
-                out.textures
-                    .push(src.textures.get(src_slot).cloned().flatten());
-                out.normal_textures
-                    .push(src.normal_textures.get(src_slot).cloned().flatten());
-                new
-            });
-            let start = section.first_index as usize;
-            let end = start + section.index_count as usize;
-            triangles_by_slot
-                .entry(new_slot)
-                .or_default()
-                .extend(piece.indices[start..end].iter().map(|i| i + vertex_base));
-        }
+                let new_slot = *source_slot_map
+                    .entry((id.clone(), src_slot))
+                    .or_insert_with(|| {
+                        let new = out.character.mesh.materials.len();
+                        let mut slot = src_ch
+                            .mesh
+                            .materials
+                            .get(src_slot)
+                            .copied()
+                            .unwrap_or_default();
+                        // Actor skin lists index the mixed mesh's own slots.
+                        slot.skin_index = new as i32;
+                        out.character.mesh.materials.push(slot);
+                        out.materials
+                            .push(src.materials.get(src_slot).cloned().flatten());
+                        out.textures
+                            .push(src.textures.get(src_slot).cloned().flatten());
+                        out.normal_textures
+                            .push(src.normal_textures.get(src_slot).cloned().flatten());
+                        new
+                    });
+                let start = section.first_index as usize;
+                let end = start + section.index_count as usize;
+                triangles_by_slot
+                    .entry(new_slot)
+                    .or_default()
+                    .extend(piece.indices[start..end].iter().map(|i| i + vertex_base));
+            }
 
-        if !src_ch.mesh.morph_targets.is_empty() {
-            out.report.loss(
-                FidelitySeverity::Lossy,
-                "mesh",
-                format!("{id}: vertex morph targets are not carried into mixed parts"),
-            );
-        }
-        match &retarget {
-            None => out
-                .report
-                .preserve(format!("{region_list} from base {id} ({})", src_ch.name)),
-            Some(r) => out.report.note(
-                FidelitySeverity::Info,
-                "mesh",
-                format!(
-                    "{region_list} from {id} ({}), rebound onto {} at scale {:.3}",
-                    src_ch.name,
-                    base.character.name,
-                    r.scale()
+            if !src_ch.mesh.morph_targets.is_empty() && !morph_loss_noted {
+                morph_loss_noted = true;
+                out.report.loss(
+                    FidelitySeverity::Lossy,
+                    "mesh",
+                    format!("{id}: vertex morph targets are not carried into mixed parts"),
+                );
+            }
+            match retarget_ref {
+                None => out
+                    .report
+                    .preserve(format!("{region_list} from base {id} ({})", src_ch.name)),
+                Some(r) => out.report.note(
+                    FidelitySeverity::Info,
+                    "mesh",
+                    format!(
+                        "{region_list} from {id} ({}), rebound onto {} at scale {:.3}",
+                        src_ch.name,
+                        base.character.name,
+                        r.scale()
+                    ),
                 ),
-            ),
+            }
         }
     }
 
@@ -288,7 +496,14 @@ pub fn mix(
     }
     out.character.sync_mesh_skeleton();
 
-    if vertex_part.iter().any(|&p| p > 0) {
+    let distinct_cut_parts = vertex_cut
+        .iter()
+        .zip(&vertex_part)
+        .filter(|(&cut, _)| cut)
+        .map(|(_, &part)| part)
+        .collect::<BTreeSet<_>>()
+        .len();
+    if distinct_cut_parts > 1 {
         let region: Vec<BodyRegion> = out
             .character
             .mesh
@@ -515,10 +730,7 @@ mod tests {
         let b = character("B", [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 60.0); // UE2 style
         let sources = HashMap::from([("a".to_string(), a.clone()), ("b".to_string(), b)]);
         let m = mix(
-            &recipe(vec![PartPick {
-                source: "b".into(),
-                regions: vec![BodyRegion::Head],
-            }]),
+            &recipe(vec![PartPick::new("b", vec![BodyRegion::Head])]),
             &sources,
         )
         .unwrap();
@@ -547,22 +759,95 @@ mod tests {
     fn unknown_source_is_an_error() {
         let a = character("A", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 100.0);
         let sources = HashMap::from([("a".to_string(), a)]);
-        let r = recipe(vec![PartPick {
-            source: "zzz".into(),
-            regions: vec![BodyRegion::Head],
-        }]);
+        let r = recipe(vec![PartPick::new("zzz", vec![BodyRegion::Head])]);
         assert!(mix(&r, &sources).unwrap_err().to_string().contains("zzz"));
     }
 
     #[test]
     fn recipe_round_trips_as_json() {
-        let r = recipe(vec![PartPick {
-            source: "b".into(),
-            regions: vec![BodyRegion::Head, BodyRegion::LeftArm],
-        }]);
+        let r = recipe(vec![PartPick::new(
+            "b",
+            vec![BodyRegion::Head, BodyRegion::LeftArm],
+        )]);
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("\"left_arm\""));
+        assert!(!json.contains("offset"));
         assert_eq!(serde_json::from_str::<MixRecipe>(&json).unwrap(), r);
+
+        let legacy =
+            r#"{"name":"M","base":"a","parts":[{"source":"b","regions":["head"]}],"sources":{}}"#;
+        let parsed: MixRecipe = serde_json::from_str(legacy).unwrap();
+        assert_eq!(parsed.parts[0].offset, [0.0; 3]);
+        assert_eq!(parsed.parts[0].rotation, [0.0; 3]);
+        assert_eq!(parsed.parts[0].scale, 1.0);
+    }
+
+    #[test]
+    fn nudged_part_moves_rotates_scales_without_disturbing_rest() {
+        let a = character("A", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 180.0);
+        let b = character("B", [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 180.0);
+        let sources = HashMap::from([("a".to_string(), a.clone()), ("b".to_string(), b)]);
+        let base_only = mix(&recipe(vec![]), &sources).unwrap();
+        let nudged = mix(
+            &recipe(vec![PartPick {
+                source: "b".into(),
+                regions: vec![BodyRegion::Head],
+                offset: [0.0, 0.0, 12.0],
+                rotation: [0.0, 0.0, 90.0],
+                scale: 2.0,
+            }]),
+            &sources,
+        )
+        .unwrap();
+        let neck_bone = a.character.skeleton.bone_index("neck_01").unwrap() as u32;
+        let head_bone = a.character.skeleton.bone_index("head").unwrap() as u32;
+        let avg_z = |c: &CharacterClosure, in_head_part: bool| {
+            let pts: Vec<f32> = c
+                .character
+                .mesh
+                .vertices
+                .iter()
+                .filter(|v| {
+                    let b = v.influences[0].bone;
+                    (b == head_bone || b == neck_bone) == in_head_part
+                })
+                .map(|v| v.position[2])
+                .collect();
+            pts.iter().sum::<f32>() / pts.len() as f32
+        };
+        assert!(
+            ((avg_z(&nudged, true) - avg_z(&base_only, true)) - 12.0).abs() < 1e-2,
+            "head piece centroid Z should shift by +12 UU"
+        );
+        assert!(
+            (avg_z(&nudged, false) - avg_z(&base_only, false)).abs() < 1e-3,
+            "non-head vertices should stay put"
+        );
+
+        // Nudging a region on the base character alone does not split-weld spuriously.
+        let base_nudged = mix(
+            &recipe(vec![PartPick {
+                source: "a".into(),
+                regions: vec![BodyRegion::Head],
+                offset: [0.0, 0.0, 8.0],
+                rotation: [0.0; 3],
+                scale: 1.0,
+            }]),
+            &sources,
+        )
+        .unwrap();
+        assert!(
+            ((avg_z(&base_nudged, true) - avg_z(&base_only, true)) - 8.0).abs() < 1e-2,
+            "base head piece should shift by +8 UU without seam-weld interference"
+        );
+        assert!(
+            !base_nudged
+                .report
+                .decisions
+                .iter()
+                .any(|d| d.message.starts_with("welded")),
+            "single-source split should not emit a seam-weld pass"
+        );
     }
 
     #[test]
@@ -572,13 +857,19 @@ mod tests {
         if !path.exists() {
             return;
         }
-        struct VerGuard(Option<crate::package::ue_version::UeVersion>);
+        struct VerGuard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+            prev: Option<crate::package::ue_version::UeVersion>,
+        }
         impl Drop for VerGuard {
             fn drop(&mut self) {
-                crate::package::ue_version::set_default(self.0);
+                crate::package::ue_version::set_default(self.prev);
             }
         }
-        let _guard = VerGuard(crate::package::ue_version::default_version());
+        let _guard = VerGuard {
+            _lock: crate::package::ue_version::test_lock(),
+            prev: crate::package::ue_version::default_version(),
+        };
         crate::package::ue_version::set_default(Some(crate::package::ue_version::ue(4, 18)));
         let src = SourceRef {
             package: path,

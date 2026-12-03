@@ -54,6 +54,10 @@ fn is_one(v: &f32) -> bool {
     *v == 1.0
 }
 
+fn is_zero_v3(v: &[f32; 3]) -> bool {
+    *v == [0.0; 3]
+}
+
 /// These parts come from this source.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeaponPartPick {
@@ -62,6 +66,42 @@ pub struct WeaponPartPick {
     /// Extra size factor on top of the automatic length match.
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub scale: f32,
+    /// Translation nudge `[x, y, z]` in the base weapon's Unreal units.
+    #[serde(default, skip_serializing_if = "is_zero_v3")]
+    pub offset: [f32; 3],
+    /// Rotation nudge `[rx, ry, rz]` in degrees around the part's mount anchor.
+    #[serde(default, skip_serializing_if = "is_zero_v3")]
+    pub rotation: [f32; 3],
+}
+
+impl Default for WeaponPartPick {
+    fn default() -> Self {
+        Self {
+            source: String::new(),
+            parts: Vec::new(),
+            scale: 1.0,
+            offset: [0.0; 3],
+            rotation: [0.0; 3],
+        }
+    }
+}
+
+impl WeaponPartPick {
+    pub fn new(source: impl Into<String>, parts: Vec<WeaponPart>) -> Self {
+        Self {
+            source: source.into(),
+            parts,
+            ..Default::default()
+        }
+    }
+
+    pub fn nudge(&self) -> crate::mixer::PartNudge {
+        crate::mixer::PartNudge {
+            offset: self.offset,
+            rotation: self.rotation,
+            scale: self.scale,
+        }
+    }
 }
 
 /// One fire mode of the new weapon.
@@ -352,74 +392,99 @@ pub fn mix_weapon(
     }
     let base_an = &ans[&recipe.base];
     let base_axes = base_an.frame.axes();
-    let mut pick_scale: BTreeMap<WeaponPart, f32> = BTreeMap::new();
+    let mut pick_nudge: BTreeMap<WeaponPart, crate::mixer::PartNudge> = BTreeMap::new();
     for pick in &recipe.parts {
+        let n = pick.nudge().sanitized();
         for &p in &pick.parts {
-            pick_scale.insert(p, pick.scale);
+            pick_nudge.insert(p, n);
         }
     }
     let anchor_of = |an: &WeaponAnalysis, p: WeaponPart| {
         an.frame.to_mesh(parts::anchor(p, &an.boxes, &an.frame))
     };
     // A donor's part, turned into the base's frame and sized by the two
-    // weapons' lengths, with its anchor moved to `to`.
+    // weapons' lengths, with its anchor moved to `to` (nudge applied separately).
     let donor = |id: &str, p: WeaponPart, to: V3| {
         let an = &ans[id];
         Placement {
             rot: basis_change(&an.frame.axes(), &base_axes),
-            size: base_an.frame.length() / an.frame.length()
-                * pick_scale.get(&p).copied().unwrap_or(1.0),
+            size: base_an.frame.length() / an.frame.length(),
             from: anchor_of(an, p),
             to,
         }
     };
     // Where part `p` attaches: on the base's body, or on a swapped-in body
-    // where that body's own weapon had it.
+    // where that body's own weapon had it (following any Body nudge).
     let body_src = assignment
         .get(&WeaponPart::Body)
         .filter(|s| **s != recipe.base)
         .cloned();
-    let mount = |p: WeaponPart| match &body_src {
-        Some(b) => donor(b, WeaponPart::Body, anchor_of(base_an, WeaponPart::Body))
-            .apply(anchor_of(&ans[b], p)),
-        None => anchor_of(base_an, p),
+    let body_nudge = pick_nudge
+        .get(&WeaponPart::Body)
+        .copied()
+        .unwrap_or_default();
+    let body_anchor = anchor_of(base_an, WeaponPart::Body);
+    let mount = |p: WeaponPart| {
+        let raw = match &body_src {
+            Some(b) => donor(b, WeaponPart::Body, body_anchor).apply(anchor_of(&ans[b], p)),
+            None => anchor_of(base_an, p),
+        };
+        if p == WeaponPart::Body || p == WeaponPart::Hands {
+            raw
+        } else {
+            body_nudge.apply_point(raw, body_anchor)
+        }
+    };
+    let pivot = |p: WeaponPart| {
+        if p == WeaponPart::Body {
+            body_anchor
+        } else {
+            mount(p)
+        }
     };
     let placement = |id: &str, p: WeaponPart| {
         if id != recipe.base {
-            let to = if p == WeaponPart::Body {
-                anchor_of(base_an, p)
-            } else {
-                mount(p)
-            };
-            donor(id, p, to)
-        } else if body_src.is_some() && p != WeaponPart::Hands {
-            // A kept base part follows the new body.
+            donor(id, p, pivot(p))
+        } else if (body_src.is_some() || !body_nudge.is_identity())
+            && p != WeaponPart::Body
+            && p != WeaponPart::Hands
+        {
+            // A kept base part follows the new or nudged body.
             Placement::translate(anchor_of(base_an, p), mount(p))
         } else {
             Placement::IDENTITY
         }
     };
 
-    // Base geometry of the parts it keeps, one group per placement.
+    // Base geometry of the parts it keeps, one group per (placement, non-identity nudge).
     let keep: BTreeSet<WeaponPart> = assignment
         .iter()
         .filter(|(_, s)| **s == recipe.base)
         .map(|(&p, _)| p)
         .collect();
-    let mut groups: Vec<(Placement, Vec<WeaponPart>)> = Vec::new();
+    let mut groups: Vec<(Placement, Option<WeaponPart>, Vec<WeaponPart>)> = Vec::new();
     for &p in &keep {
         let place = placement(&recipe.base, p);
-        match groups.iter_mut().find(|(g, _)| *g == place) {
-            Some((_, parts)) => parts.push(p),
-            None => groups.push((place, vec![p])),
+        let nudged_part = pick_nudge.get(&p).filter(|n| !n.is_identity()).map(|_| p);
+        match groups
+            .iter_mut()
+            .find(|(g, np, _)| *g == place && *np == nudged_part)
+        {
+            Some((_, _, parts)) => parts.push(p),
+            None => groups.push((place, nudged_part, vec![p])),
         }
     }
-    for (place, group) in &groups {
+    for (place, nudged_part, group) in &groups {
         let tris: Vec<usize> = (0..base_an.triangle_parts.len())
             .filter(|&t| group.contains(&base_an.triangle_parts[t]))
             .collect();
+        let nudge = nudged_part
+            .and_then(|p| pick_nudge.get(&p).copied())
+            .unwrap_or_default();
+        let nudged_pivot = nudged_part.map(&pivot).unwrap_or([0.0; 3]);
         let remap = append_triangles(&mut out, &base.closure, &tris, &mut by_slot, |v| IrVertex {
-            position: place.apply(v.position),
+            position: nudge.apply_point(place.apply(v.position), nudged_pivot),
+            normal: nudge.apply_normal(v.normal),
             ..v.clone()
         });
         for (k, target) in base_mesh.morph_targets.iter().enumerate() {
@@ -427,7 +492,12 @@ pub fn mix_weapon(
             deltas.resize(out.character.mesh.vertices.len(), [0.0; 3]);
             for (src, dst) in remap.iter().enumerate() {
                 if let (Some(d), Some(&delta)) = (dst, target.position_deltas.get(src)) {
-                    deltas[*d] = delta;
+                    let rotated = if nudge.is_identity() {
+                        delta
+                    } else {
+                        scale(mul(&nudge.rotation_matrix(), delta), nudge.scale)
+                    };
+                    deltas[*d] = rotated;
                 }
             }
         }
@@ -445,10 +515,18 @@ pub fn mix_weapon(
     ));
 
     // Moved parts.
-    let mut muzzle = match assignment.get(&WeaponPart::Barrel) {
-        Some(id) => placement(id, WeaponPart::Barrel).apply(ans[id].muzzle),
-        None => mount(WeaponPart::Barrel),
-    };
+    let barrel_nudge = pick_nudge
+        .get(&WeaponPart::Barrel)
+        .copied()
+        .unwrap_or_default();
+    let barrel_pivot = pivot(WeaponPart::Barrel);
+    let mut muzzle = barrel_nudge.apply_point(
+        match assignment.get(&WeaponPart::Barrel) {
+            Some(id) => placement(id, WeaponPart::Barrel).apply(ans[id].muzzle),
+            None => mount(WeaponPart::Barrel),
+        },
+        barrel_pivot,
+    );
     for pick in &recipe.parts {
         if pick.source == recipe.base {
             continue;
@@ -471,12 +549,14 @@ pub fn mix_weapon(
                     format!("{} ({}) has no {}", pick.source, an.name, part.label()),
                 );
                 if part == WeaponPart::Barrel {
-                    muzzle = mount(WeaponPart::Barrel);
+                    muzzle = barrel_nudge.apply_point(mount(WeaponPart::Barrel), barrel_pivot);
                 }
                 continue;
             }
             present.insert(part);
             let place = placement(&pick.source, part);
+            let nudge = pick_nudge.get(&part).copied().unwrap_or_default();
+            let part_pivot = pivot(part);
             let carrier = carrier(base_ch, base_an, part);
             let bone = match &carrier {
                 Carrier::Bone(b) => *b,
@@ -484,8 +564,8 @@ pub fn mix_weapon(
             };
             let first_new = out.character.mesh.vertices.len();
             append_triangles(&mut out, &src.closure, &tris, &mut by_slot, |v| IrVertex {
-                position: place.apply(v.position),
-                normal: mul(&rot, v.normal),
+                position: nudge.apply_point(place.apply(v.position), part_pivot),
+                normal: nudge.apply_normal(mul(&rot, v.normal)),
                 uv: v.uv,
                 influences: vec![IrInfluence { bone, weight: 1.0 }],
             });
@@ -511,7 +591,7 @@ pub fn mix_weapon(
                     part.label(),
                     pick.source,
                     an.name,
-                    place.size
+                    place.size * nudge.scale
                 ),
             );
         }
@@ -553,10 +633,15 @@ pub fn mix_weapon(
         if part == WeaponPart::Hands {
             continue;
         }
+        let pos = pick_nudge
+            .get(&part)
+            .copied()
+            .unwrap_or_default()
+            .apply_point(mount(part), pivot(part));
         sockets.push((
             format!("{}Mount", part.label()),
             part,
-            mount(part),
+            pos,
             carrier(base_ch, base_an, part),
         ));
     }
@@ -1001,11 +1086,7 @@ mod tests {
             ("a".to_string(), rod("A", 100.0, None)),
             ("b".to_string(), rod("B", 50.0, None)),
         ]);
-        let r = recipe(vec![WeaponPartPick {
-            source: "b".into(),
-            parts: vec![WeaponPart::Barrel],
-            scale: 1.0,
-        }]);
+        let r = recipe(vec![WeaponPartPick::new("b", vec![WeaponPart::Barrel])]);
         let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
         let mesh = &w.closure.character.mesh;
         // A's barrel (6 tris) replaced by B's (6 tris), scaled x2.
@@ -1026,11 +1107,7 @@ mod tests {
             ("a".to_string(), rod("A", 100.0, Some(5.0))),
             ("b".to_string(), rod("B", 80.0, None)),
         ]);
-        let r = recipe(vec![WeaponPartPick {
-            source: "b".into(),
-            parts: vec![WeaponPart::Barrel],
-            scale: 1.0,
-        }]);
+        let r = recipe(vec![WeaponPartPick::new("b", vec![WeaponPart::Barrel])]);
         let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
         let mesh = &w.closure.character.mesh;
         let deltas = &mesh.morph_targets[0].position_deltas;
@@ -1066,6 +1143,7 @@ mod tests {
             source: "b".into(),
             parts: vec![WeaponPart::Barrel, WeaponPart::Scope],
             scale: 1.25,
+            ..Default::default()
         }]);
         r.sources.insert(
             "b".into(),
@@ -1078,6 +1156,62 @@ mod tests {
         );
         let json = serde_json::to_string(&r).unwrap();
         assert!(json.contains("\"scope\"") && json.contains("\"-y\""));
+        assert!(!json.contains("\"offset\""));
         assert_eq!(serde_json::from_str::<WeaponRecipe>(&json).unwrap(), r);
+    }
+
+    #[test]
+    fn weapon_part_nudge_moves_barrel_and_muzzle() {
+        let sources = HashMap::from([
+            ("a".to_string(), rod("A", 100.0, None)),
+            ("b".to_string(), rod("B", 50.0, None)),
+        ]);
+        let r = recipe(vec![WeaponPartPick {
+            source: "b".into(),
+            parts: vec![WeaponPart::Barrel],
+            scale: 1.0,
+            offset: [15.0, 2.0, -3.0],
+            rotation: [0.0, 0.0, 0.0],
+        }]);
+        let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
+        let muzzle = w.sockets.iter().find(|s| s.name == "Muzzle").unwrap();
+        assert!(
+            (muzzle.position[0] - 115.0).abs() < 1e-3,
+            "{:?}",
+            muzzle.position
+        );
+        assert!(
+            (muzzle.position[1] - 2.0).abs() < 1e-3,
+            "{:?}",
+            muzzle.position
+        );
+        assert!(
+            (muzzle.position[2] - (0.5 - 3.0)).abs() < 1e-3,
+            "{:?}",
+            muzzle.position
+        );
+    }
+
+    #[test]
+    fn body_nudge_moves_attached_part_mounts() {
+        let sources = HashMap::from([
+            ("a".to_string(), rod("A", 100.0, None)),
+            ("b".to_string(), rod("B", 50.0, None)),
+        ]);
+        let r = recipe(vec![
+            WeaponPartPick {
+                source: "b".into(),
+                parts: vec![WeaponPart::Body],
+                scale: 2.0,
+                offset: [10.0, 0.0, 0.0],
+                rotation: [0.0; 3],
+            },
+            WeaponPartPick::new("a", vec![WeaponPart::Barrel]),
+        ]);
+        let w = mix_weapon(&r, &sources, &HashMap::new()).unwrap();
+        let muzzle = w.sockets.iter().find(|s| s.name == "Muzzle").unwrap();
+        // Scaled Body doubles distance from Body center (47.5) to Barrel mount (70 -> 92.5),
+        // then +10 Body offset shifts barrel+muzzle to > 130 X.
+        assert!(muzzle.position[0] > 130.0, "{:?}", muzzle.position);
     }
 }
