@@ -1,5 +1,8 @@
 //! A shared UV0 mask sample and two view-dependent UE3 layer patterns.
-use super::{expression, finite_float, input_expression, object_value, property, tagged, Tagged};
+use super::{
+    expression, finite_float, input_expression, object_value, parameter_name, property, tagged,
+    Tagged,
+};
 use crate::package::Package;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -15,6 +18,16 @@ pub(crate) struct GlassLayer {
     pub stain_gain: Option<f32>,
     pub distortion: GlassDistortion,
     pub damage: Option<(i32, f32)>,
+    pub emissive_bias: f32,
+    pub reflection: Option<GlassReflection>,
+    pub normal: Option<i32>,
+}
+
+pub(crate) struct GlassReflection {
+    pub reference: i32,
+    pub parameter: Option<String>,
+    pub direction_scale: [f32; 3],
+    pub gain: f32,
 }
 
 pub(crate) enum GlassDistortion {
@@ -55,7 +68,7 @@ fn mask_sample(pkg: &Package, data: &[u8], input: &[u8]) -> Option<MaskSample> {
     })
 }
 
-fn constant(pkg: &Package, data: &[u8], input: &[u8]) -> Option<f32> {
+pub(super) fn constant(pkg: &Package, data: &[u8], input: &[u8]) -> Option<f32> {
     let (class, fields) = expression(pkg, data, input_expression(pkg, input)?)?;
     if class != "MaterialExpressionConstant" {
         return None;
@@ -91,21 +104,92 @@ fn opacity_ramp(pkg: &Package, data: &[u8], input: &[u8]) -> Option<(MaskSample,
     biased(a, b).or_else(|| biased(b, a))
 }
 
-/// Read the UV0 texture contributions to emissive. Reflection-vector samples
-/// and other expressions still need their own renderer.
+#[derive(Default)]
+struct EmissiveSamples {
+    textures: Vec<(i32, f32)>,
+    reflections: Vec<GlassReflection>,
+    bias: f32,
+}
+
+fn reflection_direction(pkg: &Package, data: &[u8], input: &[u8]) -> Option<[f32; 3]> {
+    let (class, fields) = expression(pkg, data, input_expression(pkg, input)?)?;
+    if class == "MaterialExpressionReflectionVector" {
+        return Some([1.0; 3]);
+    }
+    if class != "MaterialExpressionMultiply" {
+        return None;
+    }
+    let scale = |direction, factor| {
+        let (class, _) = expression(pkg, data, input_expression(pkg, direction)?)?;
+        if class != "MaterialExpressionReflectionVector" {
+            return None;
+        }
+        let (class, fields) = expression(pkg, data, input_expression(pkg, factor)?)?;
+        match class.as_str() {
+            "MaterialExpressionConstant" => Some([constant(pkg, data, factor)?; 3]),
+            "MaterialExpressionConstant3Vector" => {
+                let value =
+                    |name| property(&fields, name).map_or(Some(0.0), |b| finite_float(pkg, b));
+                Some([value("R")?, value("G")?, value("B")?])
+            }
+            _ => None,
+        }
+    };
+    let a = property(&fields, "A")?;
+    let b = property(&fields, "B")?;
+    scale(a, b).or_else(|| scale(b, a))
+}
+
+fn reflection_sample(
+    pkg: &Package,
+    data: &[u8],
+    input: &[u8],
+    gain: f32,
+) -> Option<GlassReflection> {
+    let (class, fields) = expression(pkg, data, input_expression(pkg, input)?)?;
+    if !matches!(
+        class.as_str(),
+        "MaterialExpressionTextureSampleParameterCube" | "MaterialExpressionTextureSample"
+    ) {
+        return None;
+    }
+    let direction_scale = reflection_direction(pkg, data, property(&fields, "Coordinates")?)?;
+    if direction_scale.iter().all(|v| *v == 0.0) {
+        return None;
+    }
+    Some(GlassReflection {
+        reference: object_value(pkg, property(&fields, "Texture")?)?,
+        parameter: parameter_name(pkg, &fields),
+        direction_scale,
+        gain,
+    })
+}
+
+/// Read additive UV0 and reflected cube samples, including scalar gains.
 fn emissive_samples(
     pkg: &Package,
     data: &[u8],
     input: &[u8],
     scale: f32,
     depth: usize,
-    samples: &mut Vec<(i32, f32)>,
+    samples: &mut EmissiveSamples,
 ) {
     if depth == 0 || !scale.is_finite() {
         return;
     }
     if let Some(reference) = texture_sample(pkg, data, input) {
-        samples.push((reference, scale));
+        samples.textures.push((reference, scale));
+        return;
+    }
+    if let Some(sample) = reflection_sample(pkg, data, input, scale) {
+        samples.reflections.push(sample);
+        return;
+    }
+    if let Some(value) = constant(pkg, data, input) {
+        let bias = samples.bias + value * scale;
+        if bias.is_finite() {
+            samples.bias = bias;
+        }
         return;
     }
     let Some((class, fields)) = input_expression(pkg, input).and_then(|r| expression(pkg, data, r))
@@ -134,16 +218,23 @@ fn emissive_samples(
 pub(super) fn glass(pkg: &Package, data: &[u8], root: &Tagged<'_>) -> Option<GlassLayer> {
     let opacity = property(root, "Opacity")?;
     let distortion = property(root, "Distortion")?;
-    let mut samples = Vec::new();
+    let mut samples = EmissiveSamples::default();
     if let Some(input) = property(root, "EmissiveColor") {
         emissive_samples(pkg, data, input, 1.0, 8, &mut samples);
     }
+    let reflection = if samples.reflections.len() == 1 {
+        samples.reflections.pop()
+    } else {
+        None
+    };
+    let normal_input = property(root, "Normal").and_then(|input| texture_sample(pkg, data, input));
     if let Some((mask, gain, bias)) = opacity_ramp(pkg, data, opacity) {
         let (offset_mask, strength) = ramp(pkg, data, distortion)?;
         if offset_mask != mask {
             return None;
         }
         let stain_gain = samples
+            .textures
             .iter()
             .find(|(r, _)| *r == mask.reference)
             .map(|(_, g)| *g);
@@ -153,7 +244,13 @@ pub(super) fn glass(pkg: &Package, data: &[u8], root: &Tagged<'_>) -> Option<Gla
             bias,
             stain_gain,
             distortion: GlassDistortion::DirtRamp(strength),
-            damage: samples.into_iter().find(|(r, _)| *r != mask.reference),
+            damage: samples
+                .textures
+                .into_iter()
+                .find(|(r, _)| *r != mask.reference),
+            emissive_bias: samples.bias,
+            reflection,
+            normal: normal_input,
         });
     }
 
@@ -161,12 +258,10 @@ pub(super) fn glass(pkg: &Package, data: &[u8], root: &Tagged<'_>) -> Option<Gla
     // normal sample for distortion. Require one identifiable emissive stain.
     let bias = constant(pkg, data, opacity)?;
     let normal = mask_sample(pkg, data, distortion)?;
-    if normal.channel >= 3
-        || texture_sample(pkg, data, property(root, "Normal")?)? != normal.reference
-    {
+    if normal.channel >= 3 || normal_input != Some(normal.reference) {
         return None;
     }
-    let [(reference, strength)] = samples.as_slice() else {
+    let [(reference, strength)] = samples.textures.as_slice() else {
         return None;
     };
     Some(GlassLayer {
@@ -179,6 +274,9 @@ pub(super) fn glass(pkg: &Package, data: &[u8], root: &Tagged<'_>) -> Option<Gla
         stain_gain: Some(*strength),
         distortion: GlassDistortion::NormalChannel(normal),
         damage: None,
+        emissive_bias: samples.bias,
+        reflection,
+        normal: normal_input,
     })
 }
 

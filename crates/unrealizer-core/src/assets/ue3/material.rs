@@ -14,12 +14,14 @@ use crate::ir::material::BlendMode;
 use crate::package::{ObjectRef, Package};
 
 use super::props::{self, PropTag};
+mod beam;
 mod fog_sheet;
 pub(crate) mod layers;
 mod specular;
 mod surface_mask;
+pub(crate) use beam::{Beam, Falloff as BeamFalloff};
 pub(crate) use specular::Specular;
-pub(crate) use surface_mask::GlassDistortion;
+pub(crate) use surface_mask::{GlassDistortion, GlassReflection};
 
 const MAX_DEPTH: usize = 8;
 
@@ -583,30 +585,13 @@ pub(crate) struct Surface {
     pub two_sided: bool,
     pub alpha_cutoff: Option<f32>,
     pub opacity: Option<OpacityInput>,
-    pub beam: Option<BeamParameters>,
+    pub beam: Option<Beam>,
     pub fog_sheet: Option<fog_sheet::FogSheet>,
     pub layers: Option<layers::Layers>,
     pub glass_stain: Option<i32>,
     pub glass_layer: Option<surface_mask::GlassLayer>,
     pub reflection_layer: Option<surface_mask::ReflectionLayer>,
     pub specular: Option<Specular>,
-}
-
-#[derive(Default)]
-pub(crate) struct BeamParameters {
-    pub color: Option<[f32; 4]>,
-    pub opacity: Option<f32>,
-    pub distance: Option<f32>,
-    pub falloffs: Option<[i32; 2]>,
-}
-
-impl BeamParameters {
-    pub fn inherit(&mut self, parent: Self) {
-        self.color = self.color.or(parent.color);
-        self.opacity = self.opacity.or(parent.opacity);
-        self.distance = self.distance.or(parent.distance);
-        self.falloffs = self.falloffs.or(parent.falloffs);
-    }
 }
 
 pub(crate) enum SurfaceSource {
@@ -677,70 +662,29 @@ fn instance_parameter<'a>(
     None
 }
 
-pub(crate) fn beam_overrides(pkg: &Package, data: &[u8], reference: i32) -> BeamParameters {
-    let Some(tags) = export_bytes(pkg, data, reference)
+pub(crate) fn apply_beam_overrides(beam: &mut Beam, pkg: &Package, data: &[u8], reference: i32) {
+    let Some(fields) = export_bytes(pkg, data, reference)
         .and_then(|b| b.get(4..))
         .and_then(|b| tagged(pkg, b))
     else {
-        return BeamParameters::default();
+        return;
     };
-    let mut params = BeamParameters::default();
-    for (tag, payload) in tags {
-        match tag.name.as_str() {
-            "VectorParameterValues" => {
-                params.color =
-                    instance_parameter(pkg, payload, "Color").and_then(|p| linear_color(pkg, p));
-            }
-            "ScalarParameterValues" => {
-                params.opacity = instance_parameter(pkg, payload, "Opacity")
-                    .and_then(|p| PkgReader::new(p, pkg).read_f32().ok())
-                    .filter(|v| v.is_finite());
-                params.distance = instance_parameter(pkg, payload, "Distance")
-                    .and_then(|p| PkgReader::new(p, pkg).read_f32().ok())
-                    .filter(|v| v.is_finite() && *v > 0.0);
-            }
-            _ => {}
+    if let Some(values) = property(&fields, "VectorParameterValues") {
+        if let Some(color) = instance_parameter(pkg, values, &beam.color_parameter)
+            .and_then(|payload| linear_color(pkg, payload))
+        {
+            beam.color = color;
         }
     }
-    params
-}
-
-fn beam_defaults(pkg: &Package, data: &[u8], expressions: &[u8]) -> BeamParameters {
-    let mut params = BeamParameters::default();
-    for expr in obj_array(pkg, expressions) {
-        let Some(fields) = export_bytes(pkg, data, expr)
-            .and_then(|b| b.get(4..))
-            .and_then(|b| tagged(pkg, b))
-        else {
-            continue;
-        };
-        let Some((tag, name)) = fields.iter().find(|(tag, _)| tag.name == "ParameterName") else {
-            continue;
-        };
-        let Ok(name) = props::read_fname_value(&mut PkgReader::new(name, pkg), pkg, tag) else {
-            continue;
-        };
-        let Some((_, value)) = fields.iter().find(|(tag, _)| tag.name == "DefaultValue") else {
-            continue;
-        };
-        match name.as_str() {
-            "Color" => params.color = linear_color(pkg, value),
-            "Opacity" => {
-                params.opacity = PkgReader::new(value, pkg)
-                    .read_f32()
-                    .ok()
-                    .filter(|v| v.is_finite());
-            }
-            "Distance" => {
-                params.distance = PkgReader::new(value, pkg)
-                    .read_f32()
-                    .ok()
-                    .filter(|v| v.is_finite() && *v > 0.0);
-            }
-            _ => {}
+    if let Some(values) = property(&fields, "ScalarParameterValues") {
+        let get = |name| instance_parameter(pkg, values, name).and_then(|p| finite_float(pkg, p));
+        if let Some(opacity) = get(&beam.opacity_parameter).filter(|v| *v >= 0.0) {
+            beam.opacity = opacity;
+        }
+        if let Some(distance) = get(&beam.distance_parameter).filter(|v| *v > 0.0) {
+            beam.distance = distance;
         }
     }
-    params
 }
 
 /// The render state lives on the base material, even when the mesh uses an
@@ -762,7 +706,6 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
 
     let mut surface = Surface::default();
     let name = export.object_name.to_ascii_lowercase();
-    let is_beam = name == "m_un_volumetrics_lightbeam_cheap_02";
     let is_fog_sheet = name == "m_ev_fogsheet_master_01";
     let is_window = name.starts_with("m_hu_deck_sm_fwindow_glass");
     let mut phong = true;
@@ -795,7 +738,6 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
                     .filter(|v| v.is_finite())
                     .map(|v| v.clamp(0.0, 1.0));
             }
-            "Expressions" if is_beam => surface.beam = Some(beam_defaults(pkg, data, payload)),
             "Expressions" if is_fog_sheet => {
                 surface.fog_sheet = Some(fog_sheet::FogSheet::from_expressions(pkg, data, payload));
             }
@@ -810,21 +752,8 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
             _ => {}
         }
     }
-    if let Some((_, payload)) = tags.iter().find(|(t, _)| t.name == "ReferencedTextures") {
-        let refs = obj_array(pkg, payload);
-        let texture_ref = |name| {
-            refs.iter()
-                .copied()
-                .find(|&r| object_name(pkg, ObjectRef::from_raw(r)).eq_ignore_ascii_case(name))
-        };
-        if let Some(beam) = &mut surface.beam {
-            beam.falloffs = (|| {
-                Some([
-                    texture_ref("T_EV_LightBeam_Falloff_01")?,
-                    texture_ref("T_EV_LightBeam_Falloff_02")?,
-                ])
-            })();
-        }
+    if surface.blend == BlendMode::Translucent && surface.unlit {
+        surface.beam = beam::read(pkg, data, &tags);
     }
     if surface.blend == BlendMode::Translucent
         && tags
@@ -936,6 +865,18 @@ fn input_expression(pkg: &Package, payload: &[u8]) -> Option<i32> {
 }
 
 /// `TArray<FTextureParameterValue>`: count, then one tagged list per element.
+pub(crate) fn texture_parameter_override(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    name: &str,
+) -> Option<i32> {
+    let fields = tagged(pkg, export_bytes(pkg, data, reference)?.get(4..)?)?;
+    texture_parameters(pkg, property(&fields, "TextureParameterValues")?)
+        .into_iter()
+        .find_map(|(parameter, value)| parameter.eq_ignore_ascii_case(name).then_some(value))
+}
+
 fn texture_parameters(pkg: &Package, payload: &[u8]) -> Vec<(String, i32)> {
     let mut out = Vec::new();
     let mut r = PkgReader::new(payload, pkg);

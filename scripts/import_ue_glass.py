@@ -1,12 +1,30 @@
 """Restore source-masked translucent window materials on their imported mesh slots."""
 
 import math
+import re
 
 import unreal
 
 
+def _import_cube(tools, path, destination, srgb):
+    task = unreal.AssetImportTask()
+    task.filename = str(path)
+    task.destination_path = destination
+    task.automated = True
+    task.replace_existing = True
+    tools.import_asset_tasks([task])
+    if len(task.imported_object_paths) != 1:
+        raise RuntimeError(f'Could not import reflection cube {path}')
+    texture = unreal.load_asset(task.imported_object_paths[0])
+    if not isinstance(texture, unreal.TextureCube):
+        raise RuntimeError(f'Reflection file must import as a TextureCube: {path}')
+    texture.set_editor_property('srgb', srgb)
+    return texture
+
+
 def import_glass(folder, destination, layers, components, place, import_texture):
     glasses = {slot: layer for slot, layer in layers.items() if layer['kind'] == 'glass'}
+    cubes = {}
 
     def build(tools, folder, destination, slot, source):
         channel = source['channel']
@@ -81,14 +99,63 @@ def import_glass(folder, destination, layers, components, place, import_texture)
             f'return saturate({curve} + {bias:.9g});',
             unreal.CustomMaterialOutputType.CMOT_FLOAT1, -320, -240,
         )
+        normal = sample('normal', -850, 380) if source.get('normal') else None
         color_inputs = [mask_input]
         stain = (f'SourceMask.rgb * {stain_gain:.9g}' if stain_gain is not None
                  else 'lerp(float3(0.016, 0.019, 0.025), float3(0.065, 0.061, 0.055), '
                       f'saturate({curve}))')
+        emissive_bias = source.get('emissive_bias', 0.0)
+        if not math.isfinite(emissive_bias):
+            raise ValueError(f'Invalid UE3 emissive bias for {slot}')
+        if emissive_bias:
+            stain += f' + {emissive_bias:.9g}'
         if source.get('damage'):
             damage = sample('damage', -850, 0)
             color_inputs.append(('Damage', damage, 'RGB'))
             stain += f' + {source["damage_gain"]:.9g} * Damage'
+        reflection = source.get('reflection')
+        if reflection:
+            filename = reflection['file']
+            scale = reflection['direction_scale']
+            strength = reflection['gain']
+            if (not re.fullmatch(r'layer_[0-9]+_reflection\.dds', filename)
+                    or type(reflection['srgb']) is not bool
+                    or len(scale) != 3 or not any(scale)
+                    or not all(math.isfinite(x) for x in (*scale, strength))):
+                raise ValueError(f'Invalid UE3 reflection for {slot}')
+            key = (filename, reflection['srgb'])
+            if key not in cubes:
+                cubes[key] = _import_cube(tools, folder / 'surface_layers' / filename,
+                                         destination, reflection['srgb'])
+            cube = node(unreal.MaterialExpressionTextureSample, -540, 30)
+            cube.set_editor_property('texture', cubes[key])
+            cube.set_editor_property('sampler_type', unreal.MaterialSamplerType.SAMPLERTYPE_COLOR
+                                     if reflection['srgb'] else unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
+            camera = node(unreal.MaterialExpressionCameraVectorWS, -1040, 130)
+            tangent = node(unreal.MaterialExpressionTransform, -850, 130)
+            tangent.set_editor_property('transform_source_type',
+                                        unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_WORLD)
+            tangent.set_editor_property('transform_type', unreal.MaterialVectorCoordTransform.TRANSFORM_TANGENT)
+            if not library.connect_material_expressions(camera, '', tangent, 'Input'):
+                raise RuntimeError('Could not connect the glass camera vector')
+            direction_inputs = [('ViewTS', tangent, '')]
+            surface_normal = 'float3(0, 0, 1)'
+            if normal is not None:
+                direction_inputs.append(('NormalTS', normal, 'RGB'))
+                surface_normal = 'normalize(NormalTS)'
+            x, y, z = scale
+            direction = custom(
+                'UE3 tangent-space reflection', direction_inputs,
+                f'return reflect(-normalize(ViewTS), {surface_normal}) * float3({x:.9g}, {y:.9g}, {z:.9g});',
+                unreal.CustomMaterialOutputType.CMOT_FLOAT3, -680, 130,
+            )
+            if not library.connect_material_expressions(direction, '', cube, 'Coordinates'):
+                raise RuntimeError('Could not connect the reflection cube coordinates')
+            gain_node = node(unreal.MaterialExpressionScalarParameter, -530, 150)
+            gain_node.set_editor_property('parameter_name', 'ReflectionGain')
+            gain_node.set_editor_property('default_value', strength)
+            color_inputs.extend([('Reflection', cube, 'RGB'), ('ReflectionGain', gain_node, '')])
+            stain += ' + Reflection * ReflectionGain'
         color = custom(
             'UE3 emissive dirt and damage', color_inputs, f'return {stain};',
             unreal.CustomMaterialOutputType.CMOT_FLOAT3, -320, -10,
@@ -98,9 +165,8 @@ def import_glass(folder, destination, layers, components, place, import_texture)
         if distortion['kind'] == 'dirt_ramp' and math.isfinite(distortion['gain']):
             offset_inputs = [mask_input]
             offset_value = ramp(distortion['gain'])
-        elif (distortion['kind'] == 'normal_channel' and type(distortion['channel']) is int
-              and 0 <= distortion['channel'] < 3):
-            normal = sample('normal', -850, 380)
+        elif (distortion['kind'] == 'normal_channel' and normal is not None
+              and type(distortion['channel']) is int and 0 <= distortion['channel'] < 3):
             offset_inputs = [('NormalMap', normal, 'RGB')]
             offset_value = f'NormalMap[{distortion["channel"]}]'
         else:

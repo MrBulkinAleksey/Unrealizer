@@ -20,7 +20,7 @@ use crate::compression::{self, CompressionCodec};
 use crate::error::{ParseError, Result};
 use crate::ir::{IrTexture, IrTextureMip};
 use crate::package::property_tag::PropertyTag;
-use crate::package::{NameTableEntry, Package};
+use crate::package::{NameTableEntry, ObjectRef, Package};
 
 /// `BULKDATA_StoreInSeparateFile`: the payload lives in a separate texture
 /// file cache (`.tfc`), not inline in this archive.
@@ -359,6 +359,66 @@ fn expected_mip_bytes(format: TextureFormat, width: u32, height: u32) -> usize {
         }
         _ => 0,
     }
+}
+
+/// UE3 2D sampler addressing. Missing properties keep the wrapping default.
+pub(crate) fn address_modes(
+    data: &[u8],
+    package: &Package,
+    index: usize,
+) -> Option<[&'static str; 2]> {
+    use super::props;
+    use crate::assets::common::export_reader;
+
+    let mut reader = export_reader(package, package.exports.get(index)?, data).ok()?;
+    props::skip_net_index(&mut reader).ok()?;
+    let mut modes = ["wrap"; 2];
+    while let Some(tag) = props::read_tag(&mut reader, package).ok()? {
+        let axis = match tag.name.as_str() {
+            "AddressX" => 0,
+            "AddressY" => 1,
+            _ => {
+                props::skip_value(&mut reader, &tag).ok()?;
+                continue;
+            }
+        };
+        modes[axis] = match props::read_enum_value(&mut reader, package, &tag)
+            .ok()?
+            .as_str()
+        {
+            "TA_Clamp" | "1" => "clamp",
+            "TA_Mirror" | "2" => "mirror",
+            _ => "wrap",
+        };
+    }
+    Some(modes)
+}
+
+/// UE3 cube faces in DDS/Direct3D axis order.
+pub(crate) fn cube_faces(data: &[u8], package: &Package, index: usize) -> Option<[ObjectRef; 6]> {
+    use super::props;
+    use crate::assets::common::{export_class_name, export_reader};
+
+    let export = package.exports.get(index)?;
+    if export_class_name(package, export) != "TextureCube" {
+        return None;
+    }
+    let names = [
+        "FacePosX", "FaceNegX", "FacePosY", "FaceNegY", "FacePosZ", "FaceNegZ",
+    ];
+    let mut faces = [ObjectRef::Null; 6];
+    let mut reader = export_reader(package, export, data).ok()?;
+    props::skip_net_index(&mut reader).ok()?;
+    while let Some(tag) = props::read_tag(&mut reader, package).ok()? {
+        if let Some(face) = names.iter().position(|name| tag.name == *name) {
+            if tag.is_type("ObjectProperty") && tag.size == 4 {
+                faces[face] = ObjectRef::from_raw(reader.read_i32().ok()?);
+                continue;
+            }
+        }
+        props::skip_value(&mut reader, &tag).ok()?;
+    }
+    faces.iter().all(|face| !face.is_null()).then_some(faces)
 }
 
 pub fn read_texture(data: &[u8], package: &Package, export_index: usize) -> Result<IrTexture> {

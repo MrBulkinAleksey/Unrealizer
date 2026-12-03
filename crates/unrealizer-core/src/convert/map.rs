@@ -165,6 +165,11 @@ pub struct MapLightBeam {
     pub opacity: f32,
     pub distance: f32,
     pub falloffs: [IrTexture; 2],
+    pub address: [[&'static str; 2]; 2],
+    pub projection: [f32; 3],
+    pub depth_scale: f32,
+    pub depth_max: f32,
+    pub two_sided: bool,
 }
 
 pub struct MapFogSheet {
@@ -185,7 +190,10 @@ pub enum MapSurfaceLayer {
         bias: f32,
         stain_gain: Option<f32>,
         distortion: MapGlassDistortion,
+        normal: Option<IrTexture>,
         damage: Option<(IrTexture, f32)>,
+        emissive_bias: f32,
+        reflection: Option<Box<MapGlassReflection>>,
     },
     Reflection {
         mask: Option<IrTexture>,
@@ -197,7 +205,15 @@ pub enum MapSurfaceLayer {
 
 pub enum MapGlassDistortion {
     DirtRamp(f32),
-    NormalChannel { texture: IrTexture, channel: usize },
+    NormalChannel(usize),
+}
+
+pub struct MapGlassReflection {
+    pub asset_key: (Option<String>, usize),
+    pub faces: [crate::ir::IrTextureMip; 6],
+    pub srgb: bool,
+    pub direction_scale: [f32; 3],
+    pub gain: f32,
 }
 
 /// Phong inputs used by UE3 baked specular. They are separate from glTF PBR.
@@ -1109,8 +1125,15 @@ impl Ue3SlotTable {
             .unwrap_or_else(|| format!("{}_{slot}", sanitize_texture_name(&label)));
         let mut mat = translate_legacy_to_pbr(&name, resolved.clone(), None, None, 0, false);
         mat.source_name = fallback_name;
-        if let Some((owner, surface, mut specular, layered, fog_sheet)) =
-            ue3_material_surface(ctx, mat_ref, map, search, slot)
+        if let Some(ResolvedSurface {
+            owner,
+            surface,
+            mut specular,
+            layered,
+            fog_sheet,
+            glass_reflection,
+            light_beam,
+        }) = ue3_material_surface(ctx, mat_ref, map, search, slot)
         {
             if let Some(specular) = specular.as_mut() {
                 if let Some(texture) = specular.texture.as_mut() {
@@ -1145,35 +1168,24 @@ impl Ue3SlotTable {
             if let Some(fog_sheet) = fog_sheet {
                 self.fog_sheets.insert(slot, fog_sheet);
             }
+            if let Some(beam) = light_beam {
+                self.light_beams.insert(slot, beam);
+                mat.note("source light shaft falloff supplied to the UE importer");
+            }
             let mut decode =
                 |r| decode_ue3_texture_ref(owner.as_deref(), ObjectRef::from_raw(r), map, search).1;
-            if let Some(beam) = &surface.beam {
-                if let (Some(color), Some(opacity), Some(distance), Some([a, b])) =
-                    (beam.color, beam.opacity, beam.distance, beam.falloffs)
-                {
-                    if let (Some(first), Some(second)) = (decode(a), decode(b)) {
-                        self.light_beams.insert(
-                            slot,
-                            MapLightBeam {
-                                color,
-                                opacity,
-                                distance,
-                                falloffs: [first, second],
-                            },
-                        );
-                    }
-                }
-            }
             if let Some(glass) = &surface.glass_layer {
                 let profile = (|| {
                     let mask = decode(glass.mask.reference)?;
+                    let normal = glass
+                        .normal
+                        .and_then(&mut decode)
+                        .and_then(|t| t.to_unreal_normal());
                     let distortion = match glass.distortion {
                         GlassDistortion::DirtRamp(gain) => MapGlassDistortion::DirtRamp(gain),
                         GlassDistortion::NormalChannel(sample) => {
-                            MapGlassDistortion::NormalChannel {
-                                texture: decode(sample.reference)?.to_unreal_normal()?,
-                                channel: sample.channel,
-                            }
+                            normal.as_ref()?;
+                            MapGlassDistortion::NormalChannel(sample.channel)
                         }
                     };
                     let damage = glass.damage.and_then(|(reference, strength)| {
@@ -1186,7 +1198,10 @@ impl Ue3SlotTable {
                         bias: glass.bias,
                         stain_gain: glass.stain_gain,
                         distortion,
+                        normal,
                         damage,
+                        emissive_bias: glass.emissive_bias,
+                        reflection: glass_reflection.map(Box::new),
                     })
                 })();
                 if let Some(profile) = profile {
@@ -1270,22 +1285,141 @@ impl Ue3SlotTable {
     }
 }
 
+fn resolve_texture_parameter<'a>(
+    owner: Option<&'a str>,
+    reference: i32,
+    name: Option<&str>,
+    instances: &'a [(Option<String>, i32)],
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> (Option<&'a str>, i32) {
+    use crate::assets::ue3::material::texture_parameter_override;
+
+    name.and_then(|name| {
+        instances.iter().find_map(|(package, index)| {
+            let (pkg, data) = package_in(package.as_deref(), map, search)?;
+            let reference = texture_parameter_override(pkg, data, *index, name)?;
+            Some((package.as_deref(), reference))
+        })
+    })
+    .unwrap_or((owner, reference))
+}
+
+fn read_glass_reflection(
+    source: &crate::assets::ue3::material::GlassReflection,
+    owner: Option<&str>,
+    instances: &[(Option<String>, i32)],
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<MapGlassReflection> {
+    use crate::assets::ue3::texture::cube_faces;
+
+    let (context, reference) = resolve_texture_parameter(
+        owner,
+        source.reference,
+        source.parameter.as_deref(),
+        instances,
+        map,
+        search,
+    );
+    let asset_key = locate(context, ObjectRef::from_raw(reference), map, search)?;
+    let (owner, index) = &asset_key;
+    let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+    let textures = cube_faces(data, pkg, *index)?
+        .into_iter()
+        .map(|r| decode_ue3_texture_ref(owner.as_deref(), r, map, search).1)
+        .collect::<Option<Vec<_>>>()?;
+    let first = textures.first()?;
+    let srgb = first.srgb;
+    if textures.iter().any(|t| t.srgb != srgb) {
+        return None;
+    }
+    // A streamed cube can have different available mip chains per face.
+    // Use the largest square mip shared by all faces.
+    let faces = first.mips.iter().find_map(|mip| {
+        if mip.width == 0 || mip.width != mip.height {
+            return None;
+        }
+        textures
+            .iter()
+            .map(|t| {
+                t.mips
+                    .iter()
+                    .find(|m| m.width == mip.width && m.height == mip.height)
+                    .cloned()
+            })
+            .collect::<Option<Vec<_>>>()?
+            .try_into()
+            .ok()
+    })?;
+    Some(MapGlassReflection {
+        asset_key,
+        faces,
+        srgb,
+        direction_scale: source.direction_scale,
+        gain: source.gain,
+    })
+}
+
+fn read_light_beam(
+    beam: &crate::assets::ue3::material::Beam,
+    two_sided: bool,
+    owner: Option<&str>,
+    instances: &[(Option<String>, i32)],
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<MapLightBeam> {
+    use crate::assets::ue3::texture::address_modes;
+
+    let mut fetch = |sample: &crate::assets::ue3::material::BeamFalloff| {
+        let (package, reference) = resolve_texture_parameter(
+            owner,
+            sample.reference,
+            sample.parameter.as_deref(),
+            instances,
+            map,
+            search,
+        );
+        let reference = ObjectRef::from_raw(reference);
+        let (storage, index) = locate(package, reference, map, search)?;
+        let (pkg, data) = package_in(storage.as_deref(), map, search)?;
+        let address = address_modes(data, pkg, index)?;
+        let texture = decode_ue3_texture_ref(package, reference, map, search).1?;
+        Some((texture, address))
+    };
+    let (a, address_a) = fetch(&beam.falloffs[0])?;
+    let (b, address_b) = fetch(&beam.falloffs[1])?;
+    Some(MapLightBeam {
+        color: beam.color,
+        opacity: beam.opacity,
+        distance: beam.distance,
+        falloffs: [a, b],
+        address: [address_a, address_b],
+        projection: beam.projection,
+        depth_scale: beam.depth_scale,
+        depth_max: beam.depth_max,
+        two_sided,
+    })
+}
+
+struct ResolvedSurface {
+    owner: Option<String>,
+    surface: crate::assets::ue3::material::Surface,
+    specular: Option<BakedSpecular>,
+    layered: Option<LayeredMaterial>,
+    fog_sheet: Option<MapFogSheet>,
+    glass_reflection: Option<MapGlassReflection>,
+    light_beam: Option<MapLightBeam>,
+}
+
 fn ue3_material_surface(
     ctx: Option<&str>,
     mut reference: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
     slot: usize,
-) -> Option<(
-    Option<String>,
-    crate::assets::ue3::material::Surface,
-    Option<BakedSpecular>,
-    Option<LayeredMaterial>,
-    Option<MapFogSheet>,
-)> {
-    use crate::assets::ue3::material::{
-        beam_overrides, surface_source, BeamParameters, SurfaceSource,
-    };
+) -> Option<ResolvedSurface> {
+    use crate::assets::ue3::material::{apply_beam_overrides, surface_source, SurfaceSource};
 
     let mut ctx = ctx.map(str::to_string);
     let mut instances: Vec<(Option<String>, i32)> = Vec::new();
@@ -1294,16 +1428,21 @@ fn ue3_material_surface(
         let (pkg, data) = package_in(owner.as_deref(), map, search)?;
         match surface_source(pkg, data, index as i32 + 1)? {
             SurfaceSource::Material(mut surface) => {
-                if let Some(defaults) = surface.beam.take() {
-                    let mut beam = BeamParameters::default();
-                    for (package, index) in &instances {
+                let light_beam = surface.beam.as_mut().and_then(|beam| {
+                    for (package, index) in instances.iter().rev() {
                         if let Some((pkg, data)) = package_in(package.as_deref(), map, search) {
-                            beam.inherit(beam_overrides(pkg, data, *index));
+                            apply_beam_overrides(beam, pkg, data, *index);
                         }
                     }
-                    beam.inherit(defaults);
-                    surface.beam = Some(beam);
-                }
+                    read_light_beam(
+                        beam,
+                        surface.two_sided,
+                        owner.as_deref(),
+                        &instances,
+                        map,
+                        search,
+                    )
+                });
                 let layered = surface.layers.take().and_then(|layers| {
                     let mut bake = |mut program: crate::assets::ue3::material::layers::Program,
                                     name,
@@ -1379,6 +1518,13 @@ fn ue3_material_surface(
                         .1?,
                     })
                 });
+                let glass_reflection = surface
+                    .glass_layer
+                    .as_ref()
+                    .and_then(|glass| glass.reflection.as_ref())
+                    .and_then(|reflection| {
+                        read_glass_reflection(reflection, owner.as_deref(), &instances, map, search)
+                    });
                 let specular = surface.specular.take().and_then(|mut source| {
                     let mut sample = source
                         .texture
@@ -1413,7 +1559,15 @@ fn ue3_material_surface(
                         texture,
                     })
                 });
-                return Some((owner, surface, specular, layered, fog_sheet));
+                return Some(ResolvedSurface {
+                    owner,
+                    surface,
+                    specular,
+                    layered,
+                    fog_sheet,
+                    glass_reflection,
+                    light_beam,
+                });
             }
             SurfaceSource::Parent(parent) => {
                 instances.push((owner.clone(), index as i32 + 1));
@@ -1463,30 +1617,26 @@ fn apply_ue3_surface(
         }
     }
 
-    if let Some(beam) = surface.beam {
-        if let (Some(texture), Some(rgba), Some(opacity)) =
-            (color.as_mut(), beam.color, beam.opacity)
-        {
-            for mip in &mut texture.mips {
-                for pixel in mip.pixels.chunks_exact_mut(4) {
-                    let falloff = if texture.srgb {
-                        decode_srgb(pixel[0])
-                    } else {
-                        f32::from(pixel[0]) / 255.0
-                    };
-                    pixel[3] = (falloff * 255.0).round() as u8;
-                    for (channel, &value) in pixel[..3].iter_mut().zip(&rgba[..3]) {
-                        *channel = encode_srgb(value * rgba[3]);
-                    }
+    if let (Some(beam), Some(texture)) = (surface.beam, color.as_mut()) {
+        for mip in &mut texture.mips {
+            for pixel in mip.pixels.chunks_exact_mut(4) {
+                let falloff = if texture.srgb {
+                    decode_srgb(pixel[0])
+                } else {
+                    f32::from(pixel[0]) / 255.0
+                };
+                pixel[3] = (falloff * 255.0).round() as u8;
+                for (channel, &value) in pixel[..3].iter_mut().zip(&beam.color[..3]) {
+                    *channel = encode_srgb(value * beam.color[3]);
                 }
             }
-            texture.srgb = true;
-            material.base_color_tint[3] = opacity.clamp(0.0, 1.0);
-            material.note(
-                "beam color and opacity from UE3 parameters; view-dependent falloff approximated",
-            );
-            return;
         }
+        texture.srgb = true;
+        material.base_color_tint[3] = beam.opacity.clamp(0.0, 1.0);
+        material.note(
+            "beam color and opacity from UE3 parameters; view-dependent falloff approximated",
+        );
+        return;
     }
 
     match surface.opacity {

@@ -287,13 +287,17 @@ pub fn run(
                 for (i, texture) in beam.falloffs.iter().enumerate() {
                     let name = format!("beam_{slot}_{i}.png");
                     std::fs::write(folder.join(&name), encode_texture_png(texture)?)?;
-                    files.push(serde_json::json!({"file": name, "srgb": texture.srgb}));
+                    files.push(serde_json::json!({
+                        "file": name, "srgb": texture.srgb, "address": beam.address[i],
+                    }));
                 }
                 beams.insert(
                     slot.to_string(),
                     serde_json::json!({
                         "falloffs": files, "color": beam.color, "opacity": beam.opacity,
-                        "distance": beam.distance,
+                        "distance": beam.distance, "projection": beam.projection,
+                        "depth_scale": beam.depth_scale, "depth_max": beam.depth_max,
+                        "two_sided": beam.two_sided,
                     }),
                 );
             }
@@ -338,7 +342,10 @@ pub fn run(
             let folder = output_dir.join("surface_layers");
             std::fs::create_dir_all(&folder)?;
             let mut layers = serde_json::Map::new();
-            for (slot, layer) in closure.surface_layers {
+            let mut cubes = std::collections::HashMap::new();
+            let sorted_layers: std::collections::BTreeMap<_, _> =
+                closure.surface_layers.into_iter().collect();
+            for (slot, layer) in sorted_layers {
                 let write =
                     |texture: &unrealizer_core::ir::IrTexture, role: &str| -> anyhow::Result<_> {
                         let name = format!("layer_{slot}_{role}.png");
@@ -353,16 +360,37 @@ pub fn run(
                         bias,
                         stain_gain,
                         distortion,
+                        normal,
                         damage,
+                        emissive_bias,
+                        reflection,
                     } => {
-                        let (distortion, normal) = match distortion {
+                        let distortion = match distortion {
                             MapGlassDistortion::DirtRamp(gain) => {
-                                (serde_json::json!({"kind": "dirt_ramp", "gain": gain}), None)
+                                serde_json::json!({"kind": "dirt_ramp", "gain": gain})
                             }
-                            MapGlassDistortion::NormalChannel { texture, channel } => (
-                                serde_json::json!({"kind": "normal_channel", "channel": channel}),
-                                Some(write(&texture, "normal")?),
-                            ),
+                            MapGlassDistortion::NormalChannel(channel) => {
+                                serde_json::json!({"kind": "normal_channel", "channel": channel})
+                            }
+                        };
+                        let normal = normal.as_ref().map(|t| write(t, "normal")).transpose()?;
+                        let reflection = if let Some(reflection) = reflection {
+                            let name = match cubes.entry(reflection.asset_key.clone()) {
+                                std::collections::hash_map::Entry::Occupied(entry) => {
+                                    entry.into_mut()
+                                }
+                                std::collections::hash_map::Entry::Vacant(entry) => {
+                                    let name = format!("layer_{slot}_reflection.dds");
+                                    write_cube(&folder.join(&name), &reflection)?;
+                                    entry.insert(name)
+                                }
+                            };
+                            Some(serde_json::json!({
+                                "file": name, "srgb": reflection.srgb,
+                                "direction_scale": reflection.direction_scale, "gain": reflection.gain,
+                            }))
+                        } else {
+                            None
                         };
                         let cracks = damage
                             .as_ref()
@@ -372,6 +400,7 @@ pub fn run(
                             "kind": "glass", "mask": write(&mask, "mask")?, "channel": channel,
                             "gain": gain, "bias": bias, "stain_gain": stain_gain,
                             "distortion": distortion, "normal": normal, "damage": cracks,
+                            "emissive_bias": emissive_bias, "reflection": reflection,
                             "damage_gain": damage.map_or(0.0, |(_, strength)| strength),
                         })
                     }
@@ -548,6 +577,40 @@ pub fn run(
             println!("  {}", unresolved_summary(&unresolved));
         }
     }
+    Ok(())
+}
+
+/// Writes a single uncompressed mip on each Direct3D cube face.
+fn write_cube(
+    path: &Path,
+    cube: &unrealizer_core::convert::map::MapGlassReflection,
+) -> anyhow::Result<()> {
+    use std::io::{BufWriter, Write};
+
+    let width = cube.faces[0].width;
+    let dxgi_format = if cube.srgb { 29 } else { 28 }; // R8G8B8A8_UNORM[_SRGB]
+    let mut file = BufWriter::new(std::fs::File::create(path)?);
+    let mut header = [0u32; 36];
+    header[0] = 124; // DDS_HEADER size
+    header[1] = 0x100f; // caps, height, width, pitch, pixel format
+    header[2] = width;
+    header[3] = width;
+    header[4] = width * 4;
+    header[6] = 1;
+    header[18] = 32; // DDS_PIXELFORMAT size
+    header[19] = 0x4; // FOURCC
+    header[20] = u32::from_le_bytes(*b"DX10");
+    header[26] = 0x1008; // texture, complex
+    header[27] = 0xfe00; // cubemap, all six faces
+    header[31..35].copy_from_slice(&[dxgi_format, 3, 0x4, 1]); // TEXTURE2D, cube, one cube
+    file.write_all(b"DDS ")?;
+    for value in header {
+        file.write_all(&value.to_le_bytes())?;
+    }
+    for face in &cube.faces {
+        file.write_all(&face.pixels)?;
+    }
+    file.flush()?;
     Ok(())
 }
 
