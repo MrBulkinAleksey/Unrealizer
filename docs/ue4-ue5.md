@@ -40,16 +40,15 @@ The GUI viewer (`unrealizer-viewer`) browses `.pak`/`.utoc` archives and loose `
 | Archives | `.pak` v1-v11 (AES, zlib/gzip/Oodle/zstd/LZ4), IoStore `.utoc/.ucas` with zen packages. `_P` patch paks override base archives using natural patch order. |
 | Static meshes | LOD0 to glTF/FBX (`read_static_mesh`), from inline data or `.ubulk`, with resolved material slots, PBR parameters, and diffuse/normal maps. |
 | Skeletal meshes | LOD0 with reference skeleton, skin weights, and resolved PBR materials/textures (UE4.13-4.18, 4.19-4.23, and 4.24+ layouts), including UT4 hybrid (`4.16/4.15`). Supported in `convert`, `mix`, `print`, `render`, `viewer`, and Blender. |
-| Animations | Cooked `USkeleton` + `UAnimSequence` (`--anim`, repeatable) covering UE4.0-4.27+ track formats (`TransferPerTrackData`, `ACF_*`/`AKF_*`) unified onto glTF keyframe samplers. |
-| Materials & Textures | `Material` and nested `MaterialInstanceConstant` chains resolving base color/normal/emissive/opacity maps, tints, scalars, and blend modes; `Texture2D` to PNG/TGA/EXR. |
+| Animations | Cooked `USkeleton` + `UAnimSequence` (`--anim`, repeatable) covering UE4.0-4.27+ track formats (`TransferPerTrackData`, `ACF_*`/`AKF_*`) and inline ACL `compressed_tracks` (`AnimBoneCompressionCodec_ACL`, ACL 2.0-2.1 `qvvf`) unified onto glTF keyframe samplers. |
+| Materials & Textures | `Material` and nested `MaterialInstanceConstant` chains resolving base color/normal/emissive/opacity maps, tints, scalars, and blend modes; `Texture2D` (including UE5.4+ `bHasCpuCopy` `FSharedImage` fallback) to PNG/TGA/EXR. |
 | Sounds | Cooked `USoundWave` (`FFormatContainer`, `FStreamedAudioChunk` inline + `.ubulk`) to `.ogg`, `.opus`, ADPCM, or 16-bit PCM `.wav`. |
-| Maps | `.umap` `StaticMeshComponent`, `InstancedStaticMeshComponent` / `HISM` / `FoliageInstancedStaticMeshComponent`, `SkeletalMeshComponent`, `LandscapeComponent` heightmaps, and punctual/sky lights (`KHR_lights_punctual`) with slot deduplication and `MaterialCache`. |
+| Maps | `.umap` `StaticMeshComponent`, `InstancedStaticMeshComponent` / `HISM` / `FoliageInstancedStaticMeshComponent`, `SkeletalMeshComponent`, `LandscapeComponent` heightmaps, World Partition `__ExternalActors__` / `_Generated_` cells (plus Zen `PackageId` import resolution), and punctual/sky lights (`KHR_lights_punctual`) with slot deduplication and `MaterialCache`. |
 
 ## Not yet
 
-- ACL-compressed `AnimSequence` tracks used by some UE5 titles.
-- World Partition streaming cells (`.umap` converts persistent level placements).
-- UE5.4+ textures with a CPU copy, and Nanite-only meshes without a fallback LOD.
+- Database-split ACL `AnimSequence` (`has_database`) and stripped-keyframe ACL clips (`has_stripped_keyframes`).
+- Nanite-only meshes without a fallback LOD.
 - AES-CTR IoStore encryption.
 
 ## Checked on

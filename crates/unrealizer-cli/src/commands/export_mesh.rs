@@ -26,9 +26,11 @@ pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
             .with_context(|| format!("failed to open {}", package_path.display()))?;
         match package.header.generation {
             EngineGeneration::Ue2 => (
-                ue2::read_static_mesh(&package, &raw).with_context(|| {
-                    format!("failed to read static mesh from {}", package_path.display())
-                })?,
+                ue2::read_static_mesh(&package, &raw)
+                    .with_context(|| {
+                        format!("failed to read static mesh from {}", package_path.display())
+                    })
+                    .map_err(|e| super::explain_missing_asset(e, package_path))?,
                 None,
             ),
             EngineGeneration::Ue4 | EngineGeneration::Ue5 => {

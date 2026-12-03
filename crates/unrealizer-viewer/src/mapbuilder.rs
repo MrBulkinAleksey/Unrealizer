@@ -105,18 +105,7 @@ fn marker(kind: &ItemKind) -> Option<(BrushShape, [f32; 4])> {
 
 /// UnrealEd light hue/saturation (0-255; saturation 255 = white) as RGB.
 fn hue_rgb(hue: u8, saturation: u8) -> [f32; 3] {
-    let h = hue as f32 / 255.0 * 6.0;
-    let x = 1.0 - ((h % 2.0) - 1.0).abs();
-    let (r, g, b) = match h as u32 {
-        0 => (1.0, x, 0.0),
-        1 => (x, 1.0, 0.0),
-        2 => (0.0, 1.0, x),
-        3 => (0.0, x, 1.0),
-        4 => (x, 0.0, 1.0),
-        _ => (1.0, 0.0, x),
-    };
-    let white = saturation as f32 / 255.0;
-    [r, g, b].map(|c: f32| c + (1.0 - c) * white)
+    unrealizer_core::ir::math::ue_light_hsv_to_rgb(hue, saturation)
 }
 
 fn preview_key(item: &MapItem, selected: bool) -> String {

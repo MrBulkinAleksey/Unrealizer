@@ -12,6 +12,9 @@ pub fn run(paths: &[PathBuf], json: bool) -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default();
+    for path in paths.iter().filter(|p| !p.is_dir()) {
+        eprintln!("{} does not exist or is not a folder.", path.display());
+    }
     let installs = detect_installs(&default_steam_roots(&home), paths);
     let plans: Vec<_> = installs
         .iter()

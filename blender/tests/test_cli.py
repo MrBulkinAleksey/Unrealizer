@@ -7,6 +7,7 @@ target/release, then target/debug) and skip otherwise.
 """
 
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -83,6 +84,9 @@ class ConvertTests(unittest.TestCase):
     def setUp(self):
         self.bin = built_binary()
         self.tmp = tempfile.mkdtemp(prefix="unrealizer-addon-test-")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
 
     def _route(self, package):
         kind, meshes = cli.importable_assets(cli.list_exports(self.bin, package))

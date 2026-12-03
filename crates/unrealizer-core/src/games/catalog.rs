@@ -188,7 +188,7 @@ const UE1_QUIRKS: &[Quirk] = &[
 const UT2_SUPPORT: &[Support] = &[
     s(Characters, Works, "skeletal mesh, skeleton, animations and slot skins to one glTF folder"),
     s(Weapons, Works, "Weapons.ukx with WeaponSkins.utx, same path as characters"),
-    s(Maps, Works, "BSP, static meshes, terrain (dominant layer) and actors; no emitters or layer blending yet"),
+    s(Maps, Works, "BSP, static meshes, blended terrain layers (rotation, inversion, edge turn, hidden quads, pan and alpha maps), movers with their skins, skeletal mesh actors and lights; no emitters yet"),
     s(StaticMeshes, Works, ".usx to glTF or FBX"),
     s(Textures, Works, "DXT1/3/5, P8, RGBA8; shaders resolve to their diffuse"),
     s(Sounds, Works, "first WAV in a .uax"),
@@ -516,9 +516,9 @@ pub static CATALOG: &[TitleInfo] = &[
         extensions: &["uasset", "uexp", "umap", "uproject"],
         layout: "<Project>/Content",
         support: &[
-            s(Characters, Partial, "cooked SkeletalMesh + AnimSequence (--anim) + materials to glTF, and UE5.7 Skeleton payload round-trip; ACL compressed UE5 animations and full .uasset SkeletalMesh writer not yet"),
+            s(Characters, Partial, "cooked SkeletalMesh + AnimSequence (--anim) + materials to glTF, and UE5.7 Skeleton payload round-trip; inline ACL animations; full .uasset SkeletalMesh writer not yet"),
             s(Weapons, Partial, "as characters"),
-            s(Maps, Partial, ".umap static, instanced/foliage, skeletal placements, landscapes, and lights to glTF; World Partition streaming cells not yet"),
+            s(Maps, Partial, ".umap static, instanced/foliage, skeletal placements, landscapes, World Partition cells and lights to glTF"),
             s(StaticMeshes, Works, "cooked static meshes with materials/textures (UE5.1 checked) to glTF/FBX, from loose files or .pak/.utoc (--game); unversioned games need --usmap"),
             s(Textures, Works, "read cooked textures (inline or .ubulk); write cooked Texture2D .uasset (convert --to ue45)"),
             s(Sounds, Partial, "cooked SoundWave (Ogg/Opus/PCM -> WAV) via export-sound and batch; checked on UE4/UT4 samples"),

@@ -117,6 +117,7 @@ struct CompressedAnimData {
     track_offsets: Vec<i32>,
     track_to_skeleton: Vec<i32>,
     byte_stream: Vec<u8>,
+    acl_bytes: Option<Vec<u8>>,
     compressed_num_frames: Option<i32>,
     use_raw_only: bool,
 }
@@ -256,6 +257,56 @@ pub fn read_anim_sequence(
     let bone_lookup = build_target_bone_lookup(target_skeleton);
 
     if let Some(c) = &compressed {
+        if let Some(acl_bytes) = &c.acl_bytes {
+            let clip = super::acl::decode_raw_acl_clip(acl_bytes)?;
+            let clip_frames = (clip.num_samples as i32).max(1);
+            let clip_rate = if prop_num_frames > 0 {
+                rate
+            } else {
+                clip.sample_rate
+            };
+            let frames = if prop_num_frames > 0 {
+                num_frames
+            } else {
+                clip_frames
+            };
+            seq.rate = clip_rate;
+            seq.num_frames = frames;
+            let mut seen_bones = vec![false; target_skeleton.bone_count()];
+            for (track_idx, (trans_opt, rot_opt)) in clip.tracks.into_iter().enumerate() {
+                let skel_bone = if c.track_to_skeleton.is_empty() {
+                    track_idx as i32
+                } else if let Some(&sb) = c.track_to_skeleton.get(track_idx) {
+                    sb
+                } else {
+                    continue;
+                };
+                let Some(target_bone) = resolve_target_bone(
+                    skel_bone,
+                    source_skeleton,
+                    &bone_lookup,
+                    target_skeleton.bone_count(),
+                ) else {
+                    continue;
+                };
+                if seen_bones[target_bone] {
+                    continue;
+                }
+                if let Some(track) = assemble_bone_track(
+                    target_bone,
+                    trans_opt.unwrap_or_default(),
+                    Vec::new(),
+                    rot_opt.unwrap_or_default(),
+                    Vec::new(),
+                    frames,
+                    clip_rate,
+                ) {
+                    seen_bones[target_bone] = true;
+                    seq.tracks.push(track);
+                }
+            }
+            return Ok(seq);
+        }
         if !c.use_raw_only && !c.track_offsets.is_empty() && !c.byte_stream.is_empty() {
             decode_compressed_tracks(
                 c,
@@ -527,6 +578,7 @@ fn read_pre412_compressed(r: &mut BinaryReader, props: &Props) -> Result<Compres
         track_offsets,
         track_to_skeleton,
         byte_stream,
+        acl_bytes: None,
         compressed_num_frames: None,
         use_raw_only: false,
     })
@@ -613,6 +665,7 @@ fn read_compressed_v1(
         track_offsets,
         track_to_skeleton,
         byte_stream,
+        acl_bytes: None,
         compressed_num_frames,
         use_raw_only: false,
     })
@@ -672,6 +725,7 @@ fn read_compressed_v2(r: &mut BinaryReader, ctx: &Ctx) -> Result<CompressedAnimD
         track_offsets,
         track_to_skeleton,
         byte_stream,
+        acl_bytes: None,
         compressed_num_frames: Some(compressed_num_frames),
         use_raw_only: false,
     })
@@ -711,14 +765,23 @@ fn read_compressed_v3(r: &mut BinaryReader, ctx: &Ctx) -> Result<CompressedAnimD
             track_offsets: Vec::new(),
             track_to_skeleton,
             byte_stream: Vec::new(),
+            acl_bytes: None,
             compressed_num_frames: None,
             use_raw_only: true,
         });
     }
     if bone_codec.to_ascii_lowercase().contains("acl") {
-        return Err(ParseError::Unsupported(format!(
-            "ACL-compressed animation ({bone_codec}) is not supported yet"
-        )));
+        return Ok(CompressedAnimData {
+            key_format: KeyFormat::ConstantKeyLerp,
+            trans_format: Acf::None,
+            rot_format: Acf::None,
+            track_offsets: Vec::new(),
+            track_to_skeleton,
+            byte_stream: Vec::new(),
+            acl_bytes: Some(serialized.to_vec()),
+            compressed_num_frames: None,
+            use_raw_only: false,
+        });
     }
 
     let compressed_num_frames = r.read_i32()?;
@@ -750,6 +813,7 @@ fn read_compressed_v3(r: &mut BinaryReader, ctx: &Ctx) -> Result<CompressedAnimD
         track_offsets,
         track_to_skeleton,
         byte_stream,
+        acl_bytes: None,
         compressed_num_frames: Some(compressed_num_frames),
         use_raw_only: false,
     })

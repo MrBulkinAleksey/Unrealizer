@@ -25,8 +25,7 @@ validator (213 of 214 converted stock UT99 and UT2004 maps were checked: all zer
 errors). FBX is available for static meshes.
 
 **Can I put a converted character back into a game?**
-UE5 projects: yes, as a glTF the editor imports. UT2004: in progress (the
-game's own `ucc make` builds the package). UT99, UT3 and UT4 need package
+UE5 projects: yes, as a glTF the editor imports. UT2004: yes, `mix --install ... --compile` (or the viewer's Compile button) builds the package with the game's own `ucc make`. UT99, UT3 and UT4 need package
 writers that do not exist yet; `unrealizer games` shows what each install
 supports today.
 

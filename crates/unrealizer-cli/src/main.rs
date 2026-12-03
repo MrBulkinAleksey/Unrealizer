@@ -213,6 +213,9 @@ enum Command {
         /// Replace files that already exist in the install
         #[arg(long)]
         overwrite: bool,
+        /// Also compile UT2004 installs into System/<Name>.u via ucc make
+        #[arg(long)]
+        compile: bool,
     },
     /// Build a map from a map project JSON (see docs/map-builder.md): writes
     /// an UnrealEd .t3d for UT99/UT2004 and a glTF scene
@@ -293,6 +296,14 @@ enum RecipeAction {
 }
 
 fn main() -> anyhow::Result<()> {
+    // Rust ignores SIGPIPE, so `unrealizer list pkg | head` would panic with
+    // "failed printing to stdout" once head exits. Restore the default: the
+    // command just ends when its reader goes away.
+    #[cfg(unix)]
+    // SAFETY: called once, before any other thread exists.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     tracing_subscriber::fmt::init();
 
     let cli = Cli::parse();
@@ -422,12 +433,14 @@ fn main() -> anyhow::Result<()> {
             install,
             game_dirs,
             overwrite,
+            compile,
         } => commands::mix::run(
             &recipe,
             &output,
             install.as_deref(),
             &game_dirs,
             overwrite,
+            compile,
             cli.json,
         ),
         Command::Recipe { action } => match action {

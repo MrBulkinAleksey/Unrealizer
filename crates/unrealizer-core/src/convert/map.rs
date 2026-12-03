@@ -944,10 +944,12 @@ pub fn load_map(
         );
     }
     report.preserve(format!(
-        "{} BSP polygons, {} actors, {} placed meshes",
+        "{} BSP polygons, {} terrain(s), {} actors ({} placed meshes), {} light(s)",
         level.bsp.len(),
+        terrains.len(),
         level.actors.len(),
-        placed_meshes.len()
+        placed_meshes.len(),
+        level.lights.len(),
     ));
     report.defaulted("roughness 0.8");
     report.defaulted("metallic 0.0");
@@ -2226,6 +2228,7 @@ struct SlotTable {
     textures: Vec<Option<IrTexture>>,
     animations: Vec<Option<TextureAnimation>>,
     status: Vec<(String, bool)>,
+    poly_flags: Vec<u32>,
 }
 
 /// An animated texture: frames in play order (frame 0 is the slot's
@@ -2311,6 +2314,7 @@ impl SlotTable {
         self.materials.push(Some(material));
         self.textures.push(resolved);
         self.animations.push(animation);
+        self.poly_flags.push(flags);
         self.index.insert(key, slot);
         slot
     }
@@ -2577,6 +2581,12 @@ fn build_terrain(
     let location = prop("Location")
         .and_then(|p| p.as_vec3())
         .unwrap_or([0.0; 3]);
+    let rotation = prop("Rotation")
+        .and_then(|p| p.as_rotator())
+        .unwrap_or([0; 3]);
+    let inverted = prop("Inverted").is_some_and(|p| p.bool_value);
+    let axes = crate::ir::math::rotator_axes(rotation[0], rotation[1], rotation[2]);
+    let z_sign = if inverted { -1.0 } else { 1.0 };
 
     let (owner, index) = locate(None, prop("TerrainMap")?.as_object()?, map, search)?;
     let (hpkg, hdata) = package_in(owner.as_deref(), map, search)?;
@@ -2587,22 +2597,36 @@ fn build_terrain(
         return None;
     }
 
-    // Visibility bits, one per heightmap sample (row-major), 1 = drawn.
-    let visible: Option<Vec<u32>> = prop("QuadVisibilityBitmap").and_then(|p| {
+    let read_bitmap = |name: &str| -> Option<Vec<u32>> {
+        let p = prop(name)?;
         let mut r = PkgReader::new(&p.value, pkg);
         let n = usize::try_from(r.read_compact_index().ok()?).ok()?;
         (0..n).map(|_| r.read_u32().ok()).collect()
-    });
-    let quad_visible = |x: usize, y: usize| {
-        let bit = y * w + x;
-        visible
-            .as_ref()
-            .and_then(|v| v.get(bit / 32))
-            .is_none_or(|word| word & (1 << (bit % 32)) != 0)
     };
+    // Visibility & edge-turn bitmaps, one bit per heightmap sample (row-major).
+    let visible = read_bitmap("QuadVisibilityBitmap");
+    let edge_turn = read_bitmap("EdgeTurnBitmap");
+    let bit_at = |bmp: &Option<Vec<u32>>, x: usize, y: usize, default: bool| {
+        let bit = y * w + x;
+        bmp.as_ref()
+            .and_then(|v| v.get(bit / 32))
+            .map_or(default, |word| word & (1 << (bit % 32)) != 0)
+    };
+    let quad_visible = |x: usize, y: usize| bit_at(&visible, x, y, true);
+    let edge_turned = |x: usize, y: usize| bit_at(&edge_turn, x, y, false);
 
-    // Layers: (slot, uscale, vscale, alpha map as (width, height, rgba)).
-    let mut layers: Vec<(usize, f32, f32, Option<(usize, usize, Vec<u8>)>)> = Vec::new();
+    // Layers: (slot, uscale, vscale, upan, vpan, tex_rotation_deg, map_axis, alpha).
+    struct ParsedLayer {
+        slot: usize,
+        uscale: f32,
+        vscale: f32,
+        upan: f32,
+        vpan: f32,
+        rotation_deg: f32,
+        map_axis: u8,
+        alpha: Option<(usize, usize, Vec<u8>)>,
+    }
+    let mut layers: Vec<ParsedLayer> = Vec::new();
     let mut layer_props: Vec<_> = props.iter().filter(|p| p.name == "Layers").collect();
     layer_props.sort_by_key(|p| p.array_index);
     for lp in layer_props {
@@ -2611,6 +2635,9 @@ fn build_terrain(
             continue;
         };
         let field = |name: &str| fields.iter().find(|f| f.name == name);
+        if field("bHidden").is_some_and(|f| f.bool_value) {
+            continue;
+        }
         let Some(texture) = field("Texture")
             .and_then(|f| f.as_object())
             .filter(|o| !o.is_null())
@@ -2630,20 +2657,44 @@ fn build_terrain(
         let slot = slots.slot(None, texture, 0, map, search);
         let uscale = field("UScale").and_then(|f| f.as_f32()).unwrap_or(1.0);
         let vscale = field("VScale").and_then(|f| f.as_f32()).unwrap_or(1.0);
-        layers.push((slot, uscale, vscale, alpha));
+        let upan = field("UPan").and_then(|f| f.as_f32()).unwrap_or(0.0);
+        let vpan = field("VPan").and_then(|f| f.as_f32()).unwrap_or(0.0);
+        let rotation_deg = field("TextureRotation")
+            .and_then(|f| f.as_f32())
+            .unwrap_or(0.0);
+        let map_axis = field("TextureMapAxis").and_then(|f| f.as_u8()).unwrap_or(0);
+        layers.push(ParsedLayer {
+            slot,
+            uscale,
+            vscale,
+            upan,
+            vpan,
+            rotation_deg,
+            map_axis,
+            alpha,
+        });
     }
     if layers.is_empty() {
         return None;
     }
 
-    let pos = |x: usize, y: usize| -> [f32; 3] {
-        let s = heights[y * w + x] as f32;
+    let local_pos = |gx: f32, gy: f32, height: f32| -> [f32; 3] {
         [
-            location[0] + (x as f32 - (w / 2) as f32) * scale[0],
-            location[1] + (y as f32 - (h / 2) as f32) * scale[1],
-            location[2] + (s - 32768.0) * scale[2] / 256.0,
+            (gx - (w / 2) as f32) * scale[0],
+            (gy - (h / 2) as f32) * scale[1],
+            z_sign * (height - 32768.0) * scale[2] / 256.0,
         ]
     };
+    let pos = |x: usize, y: usize| -> [f32; 3] {
+        let local = local_pos(x as f32, y as f32, heights[y * w + x] as f32);
+        let rot = crate::ir::math::rotate_by_axes(&axes, local);
+        [
+            location[0] + rot[0],
+            location[1] + rot[1],
+            location[2] + rot[2],
+        ]
+    };
+    let up_world = crate::ir::math::rotate_by_axes(&axes, [0.0, 0.0, z_sign]);
     let normal = |x: usize, y: usize| -> [f32; 3] {
         let (x0, x1) = (x.saturating_sub(1), (x + 1).min(w - 1));
         let (y0, y1) = (y.saturating_sub(1), (y + 1).min(h - 1));
@@ -2655,7 +2706,7 @@ fn build_terrain(
             dx[2] * dy[0] - dx[0] * dy[2],
             dx[0] * dy[1] - dx[1] * dy[0],
         ];
-        if n[2] < 0.0 {
+        if dot(n, up_world) < 0.0 {
             [-n[0], -n[1], -n[2]]
         } else {
             n
@@ -2664,30 +2715,31 @@ fn build_terrain(
     let layer_textures: Vec<BakeLayer> = layers
         .iter()
         .enumerate()
-        .filter_map(|(idx, (slot, us, vs, alpha))| {
-            let tex = slots.textures[*slot].as_ref()?.base()?.clone();
+        .filter_map(|(idx, l)| {
+            let tex = slots.textures[l.slot].as_ref()?.base()?.clone();
             Some(BakeLayer {
                 is_base: idx == 0,
                 texture: tex,
-                uscale: *us,
-                vscale: *vs,
-                alpha: alpha.clone(),
+                uscale: l.uscale,
+                vscale: l.vscale,
+                upan: l.upan,
+                vpan: l.vpan,
+                rotation_deg: l.rotation_deg,
+                map_axis: l.map_axis,
+                alpha: l.alpha.clone(),
             })
         })
         .collect();
     if layer_textures.is_empty() {
         return None;
     }
+    let heights_f32: Vec<f32> = heights.iter().map(|&v| v as f32).collect();
     let baked = bake_terrain_layers(
         &format!("{}_Blended", export.object_name),
         &layer_textures,
         (w, h),
-        &|gx, gy| {
-            [
-                location[0] + (gx - (w / 2) as f32) * scale[0],
-                location[1] + (gy - (h / 2) as f32) * scale[1],
-            ]
-        },
+        // Sample in terrain-local space so rotated/offset TerrainInfo carries its layers.
+        &|gx, gy| local_pos(gx, gy, bilinear(&heights_f32, w, h, gx, gy)),
     )?;
     let slot = slots.baked(baked);
 
@@ -2717,14 +2769,20 @@ fn build_terrain(
                 corner(x, y + 1),
                 corner(x + 1, y + 1),
             );
-            // Front faces point up: in Unreal axes `(b - a) x (c - a)` must
-            // point against the normal (see `build_world`).
-            for tri in [[a, b, d], [a, d, c]] {
+            let tris = terrain_quad_triangles(edge_turned(x, y), a, b, c, d);
+            let face_n = mesh.vertices[a as usize].normal;
+            // Front faces point outward: in Unreal axes `(p1 - p0) x (p2 - p0)`
+            // points against the normal (see `build_world`).
+            for tri in tris {
                 let p = tri.map(|i| mesh.vertices[i as usize].position);
-                let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1]];
-                let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1]];
-                let cross_z = e1[0] * e2[1] - e1[1] * e2[0];
-                if cross_z < 0.0 {
+                let e1 = [p[1][0] - p[0][0], p[1][1] - p[0][1], p[1][2] - p[0][2]];
+                let e2 = [p[2][0] - p[0][0], p[2][1] - p[0][1], p[2][2] - p[0][2]];
+                let cross = [
+                    e1[1] * e2[2] - e1[2] * e2[1],
+                    e1[2] * e2[0] - e1[0] * e2[2],
+                    e1[0] * e2[1] - e1[1] * e2[0],
+                ];
+                if dot(cross, face_n) < 0.0 {
                     run.extend_from_slice(&tri);
                 } else {
                     run.extend_from_slice(&[tri[0], tri[2], tri[1]]);
@@ -2751,12 +2809,16 @@ struct BakeLayer {
     texture: crate::ir::IrTextureMip,
     uscale: f32,
     vscale: f32,
+    upan: f32,
+    vpan: f32,
+    rotation_deg: f32,
+    map_axis: u8,
     alpha: Option<(usize, usize, Vec<u8>)>,
 }
 
 /// Bake terrain layers into one texture spanning a `w` x `h` heightmap, the
 /// way UE2 draws them: layer 0 everywhere, then each later layer blended
-/// over by its alpha map. `world(gx, gy)` gives the world XY of heightmap
+/// over by its alpha map. `world(gx, gy)` gives the world XYZ of heightmap
 /// coordinate `(gx, gy)`; texel `(i, j)` maps to heightmap
 /// `(i / bw * (w - 1), j / bh * (h - 1))`, matching vertex UVs
 /// `(x / (w - 1), y / (h - 1))`. Alpha maps store the weight in alpha, or in
@@ -2765,7 +2827,7 @@ fn bake_terrain_layers(
     name: &str,
     layers: &[BakeLayer],
     (w, h): (usize, usize),
-    world: &dyn Fn(f32, f32) -> [f32; 2],
+    world: &dyn Fn(f32, f32) -> [f32; 3],
 ) -> Option<IrTexture> {
     if w < 2 || h < 2 {
         return None;
@@ -2797,7 +2859,7 @@ fn bake_terrain_layers(
         let gy = (j as f32 + 0.5) / bh as f32 * (h - 1) as f32;
         for i in 0..bw {
             let gx = (i as f32 + 0.5) / bw as f32 * (w - 1) as f32;
-            let [wx, wy] = world(gx, gy);
+            let [wx, wy, wz] = world(gx, gy);
             let mut color = [0.0f32; 3];
             for (k, layer) in layers.iter().enumerate() {
                 let t = &layer.texture;
@@ -2809,21 +2871,50 @@ fn bake_terrain_layers(
                     1.0
                 } else {
                     match &weights[k] {
-                        Some((aw, ah, wts)) => bilinear(
-                            wts,
-                            *aw,
-                            *ah,
-                            gx / w as f32 * *aw as f32,
-                            gy / h as f32 * *ah as f32,
-                        ),
+                        Some((aw, ah, wts)) => {
+                            let ax = if *aw <= 1 {
+                                0.0
+                            } else {
+                                gx / (w - 1) as f32 * (*aw - 1) as f32
+                            };
+                            let ay = if *ah <= 1 {
+                                0.0
+                            } else {
+                                gy / (h - 1) as f32 * (*ah - 1) as f32
+                            };
+                            bilinear(wts, *aw, *ah, ax, ay)
+                        }
                         None => continue,
                     }
                 };
                 if a <= 0.0 {
                     continue;
                 }
-                let u = wx / (layer.uscale * tw as f32);
-                let v = wy / (layer.vscale * th as f32);
+                let (px, py) = match layer.map_axis {
+                    1 => (wx, wz),
+                    2 => (wy, wz),
+                    _ => (wx, wy),
+                };
+                let us = if layer.uscale.abs() < 1e-6 {
+                    1.0
+                } else {
+                    layer.uscale
+                };
+                let vs = if layer.vscale.abs() < 1e-6 {
+                    1.0
+                } else {
+                    layer.vscale
+                };
+                let su = px / (us * tw as f32);
+                let sv = py / (vs * th as f32);
+                let (u_rot, v_rot) = if layer.rotation_deg.abs() > 1e-6 {
+                    let (s, c) = layer.rotation_deg.to_radians().sin_cos();
+                    (su * c - sv * s, su * s + sv * c)
+                } else {
+                    (su, sv)
+                };
+                let u = u_rot + layer.upan / tw as f32;
+                let v = v_rot + layer.vpan / th as f32;
                 let tx = ((u.rem_euclid(1.0) * tw as f32) as usize).min(tw - 1);
                 let ty = ((v.rem_euclid(1.0) * th as f32) as usize).min(th - 1);
                 let o = (ty * tw + tx) * 4;
@@ -2843,6 +2934,16 @@ fn bake_terrain_layers(
         .push_mip(crate::ir::IrTextureMip::new(bw as u32, bh as u32, pixels).ok()?)
         .ok()?;
     Some(texture)
+}
+
+/// Split one terrain quad `(a, b; c, d)` into two triangles along diagonal
+/// `b-c` (`edge_turned = true`) or `a-d` (`edge_turned = false`).
+fn terrain_quad_triangles(edge_turned: bool, a: u32, b: u32, c: u32, d: u32) -> [[u32; 3]; 2] {
+    if edge_turned {
+        [[a, b, c], [b, d, c]]
+    } else {
+        [[a, b, d], [a, d, c]]
+    }
 }
 
 /// Bilinear sample of a `w` x `h` grid at `(x, y)` (sample centres on
@@ -2880,6 +2981,19 @@ fn load_brush_model(
         return None;
     }
     mesh.name = actor.name.clone();
+    let skins = ActorSkins::of(actor);
+    if !skins.slots.is_empty() || skins.skin.is_some() {
+        for (i, sec) in mesh.sections.iter_mut().enumerate() {
+            let orig_flags = usize::try_from(sec.material_index)
+                .ok()
+                .and_then(|idx| slots.poly_flags.get(idx).copied())
+                .unwrap_or(0);
+            if let Some((skin_ctx, skin_ref)) = skins.texture_for(true, i, i as i32, 0) {
+                sec.material_index =
+                    slots.slot(skin_ctx, skin_ref, orig_flags, (pkg, data), search) as i32;
+            }
+        }
+    }
     for v in &mut mesh.vertices {
         for k in 0..3 {
             v.position[k] -= actor.pre_pivot[k];
@@ -2984,49 +3098,95 @@ fn class_defaults(
 /// Load the mesh an actor draws (UE1 `LodMesh`/`Mesh` or UE2 `StaticMesh`,
 /// a reference inside package `ctx`) as a static mesh (frame 0) with its
 /// sections moved onto shared slots.
-/// An actor's material overrides (references into the level package).
+/// An actor's material overrides, with each entry carrying the package context
+/// it indexes (`None` for the level's own package).
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
 struct ActorSkins {
     /// UE1 `Skin`.
-    skin: Option<i32>,
+    skin: Option<(Option<String>, i32)>,
     /// UE1 `MultiSkins[i]` / UE2 `Skins[i]`.
-    slots: Vec<(u32, i32)>,
+    slots: Vec<(u32, Option<String>, i32)>,
 }
 
 impl ActorSkins {
     fn of(actor: &IrActor) -> Self {
-        let mut slots: Vec<(u32, i32)> =
-            actor.skins.iter().map(|(i, o)| (*i, o.to_raw())).collect();
-        slots.sort();
+        let mut slots: Vec<(u32, Option<String>, i32)> = actor
+            .skins
+            .iter()
+            .map(|(i, o)| (*i, actor.skin_packages.get(i).cloned(), o.to_raw()))
+            .collect();
+        slots.sort_by_key(|(i, _, _)| *i);
         ActorSkins {
-            skin: actor.skin.map(ObjectRef::to_raw),
+            skin: actor.skin.map(|o| (actor.skin_package.clone(), o.to_raw())),
             slots,
         }
     }
 
     /// The override for mesh material `index` (texture slot `skin_index`,
-    /// default texture `texture`). UE2 static meshes: `Skins[index]`. UE1
-    /// meshes follow `UMesh::GetTexture`: `MultiSkins[skin_index]`, else the
-    /// mesh texture unless the slot is 0 or empty, else `Skin`.
+    /// default texture `texture`). UE2 meshes (`StaticMesh`/`SkeletalMesh`):
+    /// `Skins[index]`. UE1 meshes follow `UMesh::GetTexture`: `MultiSkins[skin_index]`,
+    /// else the mesh texture unless the slot is 0 or empty, else `Skin`.
     fn texture_for(
         &self,
-        static_mesh: bool,
+        slot_by_index: bool,
         index: usize,
         skin_index: i32,
         texture: i32,
-    ) -> Option<ObjectRef> {
-        let slot = if static_mesh {
+    ) -> Option<(Option<&str>, ObjectRef)> {
+        let slot = if slot_by_index {
             index as u32
         } else {
             u32::try_from(skin_index).ok()?
         };
-        if let Some((_, r)) = self.slots.iter().find(|(i, _)| *i == slot) {
-            return Some(ObjectRef::from_raw(*r));
+        if let Some((_, ctx, r)) = self.slots.iter().find(|(i, _, _)| *i == slot) {
+            return Some((ctx.as_deref(), ObjectRef::from_raw(*r)));
         }
-        if static_mesh || (slot != 0 && texture != 0) {
+        if slot_by_index || (slot != 0 && texture != 0) {
             return None;
         }
-        self.skin.map(ObjectRef::from_raw)
+        self.skin
+            .as_ref()
+            .map(|(ctx, r)| (ctx.as_deref(), ObjectRef::from_raw(*r)))
+    }
+}
+
+fn bake_legacy_mesh_placement(mesh: &mut IrSkeletalMesh) {
+    let Some(p) = mesh.legacy_placement.take() else {
+        return;
+    };
+    let axes = crate::ir::math::rotator_axes(p.rotation[0], p.rotation[1], p.rotation[2]);
+    let scale = p.scale.map(|s| if s.abs() < 1e-6 { 1.0 } else { s });
+    let inv_scale = scale.map(|s| 1.0 / s);
+    // Unreal SkelMeshInstance::MeshToWorld: Scale * RotOrigin * (pos - Origin).
+    for v in &mut mesh.vertices {
+        let shifted = [
+            v.position[0] - p.origin[0],
+            v.position[1] - p.origin[1],
+            v.position[2] - p.origin[2],
+        ];
+        let rotated = crate::ir::math::rotate_by_axes(&axes, shifted);
+        v.position = [
+            rotated[0] * scale[0],
+            rotated[1] * scale[1],
+            rotated[2] * scale[2],
+        ];
+        let n_rot = crate::ir::math::rotate_by_axes(&axes, v.normal);
+        let n_scaled = [
+            n_rot[0] * inv_scale[0],
+            n_rot[1] * inv_scale[1],
+            n_rot[2] * inv_scale[2],
+        ];
+        let len =
+            (n_scaled[0] * n_scaled[0] + n_scaled[1] * n_scaled[1] + n_scaled[2] * n_scaled[2])
+                .sqrt();
+        if len > 1e-6 {
+            v.normal = [n_scaled[0] / len, n_scaled[1] / len, n_scaled[2] / len];
+        }
+    }
+    if scale[0] * scale[1] * scale[2] < 0.0 {
+        for tri in mesh.indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
     }
 }
 
@@ -3045,6 +3205,11 @@ fn load_placed_mesh(
     let class = export_class_name(owner, export);
     let mut mesh = if class == "StaticMesh" {
         crate::assets::ue2::read_static_mesh_export(owner, export, owner_data).ok()?
+    } else if class == "SkeletalMesh" {
+        let mut m =
+            crate::assets::ue2::read_skeletal_mesh_export(owner, export, owner_data).ok()?;
+        bake_legacy_mesh_placement(&mut m);
+        m
     } else if ue1::VERTEX_MESH_CLASSES.contains(&class.as_str()) {
         ue1::read_vertex_mesh_export(owner, export, owner_data).ok()?
     } else {
@@ -3055,14 +3220,16 @@ fn load_placed_mesh(
     for v in &mut mesh.vertices {
         v.influences.clear();
     }
-    let static_mesh = class == "StaticMesh";
+    let slot_by_index = class == "StaticMesh" || class == "SkeletalMesh";
     let slot_map: Vec<usize> = mesh
         .materials
         .iter()
         .enumerate()
         .map(
-            |(i, m)| match skins.texture_for(static_mesh, i, m.skin_index, m.texture_ref) {
-                Some(skin) => slots.slot(None, skin, m.poly_flags, (pkg, data), search),
+            |(i, m)| match skins.texture_for(slot_by_index, i, m.skin_index, m.texture_ref) {
+                Some((skin_ctx, skin)) => {
+                    slots.slot(skin_ctx, skin, m.poly_flags, (pkg, data), search)
+                }
                 None => slots.slot(
                     mesh_pkg_name.as_deref(),
                     ObjectRef::from_raw(m.texture_ref),
@@ -3204,6 +3371,10 @@ mod tests {
                 texture: solid([200, 0, 0]),
                 uscale: 1.0,
                 vscale: 1.0,
+                upan: 0.0,
+                vpan: 0.0,
+                rotation_deg: 0.0,
+                map_axis: 0,
                 alpha: None,
             },
             BakeLayer {
@@ -3211,38 +3382,125 @@ mod tests {
                 texture: solid([0, 0, 100]),
                 uscale: 1.0,
                 vscale: 1.0,
+                upan: 0.0,
+                vpan: 0.0,
+                rotation_deg: 0.0,
+                map_axis: 0,
                 alpha: Some((3, 3, alpha)),
             },
         ];
-        let t = bake_terrain_layers("T_Blended", &layers, (3, 3), &|x, y| [x, y]).unwrap();
+        let t = bake_terrain_layers("T_Blended", &layers, (3, 3), &|x, y| [x, y, 0.0]).unwrap();
         let m = t.base().unwrap();
         assert_eq!((m.width, m.height), (16, 16));
         let px = |i: usize| &m.pixels[(8 * 16 + i) * 4..(8 * 16 + i) * 4 + 3];
-        // Alpha samples sit on vertices: texel 0 is at x = 0.0625, where
-        // the weight is 1 - 0.0625 * 127/255.
+        // Corner-aligned: texel 0 sits at x = 0.0625, texel 15 at x = 1.9375.
         assert_eq!(px(0), &[6, 0, 97], "left: mostly layer 1");
         assert_eq!(px(15), &[194, 0, 3], "right: mostly the base layer");
         let mid = px(8);
         assert!(
-            (90..=110).contains(&mid[0]) && (45..=55).contains(&mid[2]),
+            (100..=118).contains(&mid[0]) && (40..=50).contains(&mid[2]),
             "{mid:?}"
         );
     }
 
     #[test]
+    fn terrain_pan_and_rotation_sample_exact_texels() {
+        let mut checkerboard = Vec::new();
+        for y in 0..2u8 {
+            for x in 0..2u8 {
+                if (x + y) % 2 == 0 {
+                    checkerboard.extend_from_slice(&[255, 0, 0, 255]);
+                } else {
+                    checkerboard.extend_from_slice(&[0, 0, 255, 255]);
+                }
+            }
+        }
+        let tex = IrTextureMip::new(2, 2, checkerboard).unwrap();
+        let layers = [BakeLayer {
+            is_base: true,
+            texture: tex.clone(),
+            uscale: 1.0,
+            vscale: 1.0,
+            upan: 1.0, // shift U by +1 texel -> flips red/blue vs no pan
+            vpan: 0.0,
+            rotation_deg: 90.0,
+            map_axis: 0,
+            alpha: None,
+        }];
+        let shifted = bake_terrain_layers("T_Pan", &layers, (2, 2), &|x, y| [x, y, 0.0]).unwrap();
+        let unshifted = bake_terrain_layers(
+            "T_NoPan",
+            &[BakeLayer {
+                is_base: true,
+                texture: tex,
+                uscale: 1.0,
+                vscale: 1.0,
+                upan: 0.0,
+                vpan: 0.0,
+                rotation_deg: 90.0,
+                map_axis: 0,
+                alpha: None,
+            }],
+            (2, 2),
+            &|x, y| [x, y, 0.0],
+        )
+        .unwrap();
+        assert_ne!(
+            shifted.base().unwrap().pixels,
+            unshifted.base().unwrap().pixels
+        );
+        // Normal quad splits a-d; edge-turned splits b-c so every triangle edge is valid.
+        assert_eq!(
+            terrain_quad_triangles(false, 0, 1, 2, 3),
+            [[0, 1, 3], [0, 3, 2]]
+        );
+        assert_eq!(
+            terrain_quad_triangles(true, 0, 1, 2, 3),
+            [[0, 1, 2], [1, 3, 2]]
+        );
+    }
+
+    #[test]
+    fn bake_legacy_placement_applies_scale_after_rot_origin() {
+        let mut mesh = IrSkeletalMesh::new("Banner");
+        let mut v = IrVertex::new([3.0, 0.0, 0.0], [0.0, 0.0]);
+        v.normal = [1.0, 0.0, 0.0];
+        mesh.vertices.push(v);
+        mesh.legacy_placement = Some(crate::ir::mesh::LegacyMeshPlacement {
+            origin: [1.0, 0.0, 0.0],
+            rotation: [0, 16384, 0], // yaw +90 deg: +X -> +Y
+            scale: [2.0, 5.0, 1.0],
+        });
+        bake_legacy_mesh_placement(&mut mesh);
+        // (3 - 1, 0, 0) = (2, 0, 0) -> RotOrigin(+90 yaw) = (0, 2, 0) -> Scale(2,5,1) = (0, 10, 0).
+        let p = mesh.vertices[0].position;
+        assert!(p[0].abs() < 1e-4 && (p[1] - 10.0).abs() < 1e-3, "{p:?}");
+        let n = mesh.vertices[0].normal;
+        assert!(n[0].abs() < 1e-4 && (n[1] - 1.0).abs() < 1e-4, "{n:?}");
+    }
+
+    #[test]
     fn actor_skins_follow_the_engine_override_rules() {
         let skins = ActorSkins {
-            skin: Some(5),
-            slots: vec![(1, 7)],
+            skin: Some((None, 5)),
+            slots: vec![(1, Some("PackA".into()), 7)],
         };
-        let r = |o: Option<ObjectRef>| o.map(ObjectRef::to_raw);
+        let r = |o: Option<(Option<&str>, ObjectRef)>| {
+            o.map(|(c, obj)| (c.map(str::to_string), obj.to_raw()))
+        };
         // UE1: MultiSkins wins, Skin fills slot 0 and empty slots only.
-        assert_eq!(r(skins.texture_for(false, 0, 1, 9)), Some(7));
-        assert_eq!(r(skins.texture_for(false, 0, 0, 9)), Some(5));
-        assert_eq!(r(skins.texture_for(false, 0, 2, 0)), Some(5));
+        assert_eq!(
+            r(skins.texture_for(false, 0, 1, 9)),
+            Some((Some("PackA".into()), 7))
+        );
+        assert_eq!(r(skins.texture_for(false, 0, 0, 9)), Some((None, 5)));
+        assert_eq!(r(skins.texture_for(false, 0, 2, 0)), Some((None, 5)));
         assert_eq!(r(skins.texture_for(false, 0, 2, 9)), None);
-        // UE2 static mesh: Skins[i] by material index; Skin is not used.
-        assert_eq!(r(skins.texture_for(true, 1, 0, 9)), Some(7));
+        // UE2 static/skeletal mesh: Skins[i] by material index; Skin is not used.
+        assert_eq!(
+            r(skins.texture_for(true, 1, 0, 9)),
+            Some((Some("PackA".into()), 7))
+        );
         assert_eq!(r(skins.texture_for(true, 0, 0, 9)), None);
     }
 
@@ -3254,6 +3512,10 @@ mod tests {
                 texture: solid([0, 0, 0]),
                 uscale: 1.0,
                 vscale: 1.0,
+                upan: 0.0,
+                vpan: 0.0,
+                rotation_deg: 0.0,
+                map_axis: 0,
                 alpha: None,
             },
             BakeLayer {
@@ -3261,10 +3523,14 @@ mod tests {
                 texture: solid([0, 255, 0]),
                 uscale: 1.0,
                 vscale: 1.0,
+                upan: 0.0,
+                vpan: 0.0,
+                rotation_deg: 0.0,
+                map_axis: 0,
                 alpha: Some((1, 1, vec![255, 255, 255, 255])),
             },
         ];
-        let t = bake_terrain_layers("T", &layers, (2, 2), &|x, y| [x, y]).unwrap();
+        let t = bake_terrain_layers("T", &layers, (2, 2), &|x, y| [x, y, 0.0]).unwrap();
         assert_eq!(&t.base().unwrap().pixels[..4], &[0, 255, 0, 255]);
     }
 
@@ -3277,6 +3543,10 @@ mod tests {
                 texture: solid([0, 255, 0]),
                 uscale: 1.0,
                 vscale: 1.0,
+                upan: 0.0,
+                vpan: 0.0,
+                rotation_deg: 0.0,
+                map_axis: 0,
                 alpha: Some((0, 0, Vec::new())),
             },
             BakeLayer {
@@ -3284,10 +3554,14 @@ mod tests {
                 texture: empty,
                 uscale: 1.0,
                 vscale: 1.0,
+                upan: 0.0,
+                vpan: 0.0,
+                rotation_deg: 0.0,
+                map_axis: 0,
                 alpha: Some((1, 1, vec![255, 255, 255, 255])),
             },
         ];
-        let t = bake_terrain_layers("T_Safe", &layers, (2, 2), &|x, y| [x, y]).unwrap();
+        let t = bake_terrain_layers("T_Safe", &layers, (2, 2), &|x, y| [x, y, 0.0]).unwrap();
         // Neither layer is promoted to base and zero-size inputs do not panic.
         assert_eq!(&t.base().unwrap().pixels[..4], &[0, 0, 0, 255]);
     }

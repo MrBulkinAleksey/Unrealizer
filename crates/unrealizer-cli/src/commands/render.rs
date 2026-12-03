@@ -295,7 +295,8 @@ fn load_subject(input: &Path, asset: Option<&str>) -> anyhow::Result<unrealizer_
 pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
     let settings = settings(args)?;
     let mut scene = Scene::default();
-    let subject = load_subject(&args.input, args.asset.as_deref())?;
+    let subject = load_subject(&args.input, args.asset.as_deref())
+        .map_err(|e| super::explain_missing_asset(e, &args.input))?;
     eprintln!(
         "Loaded {} ({} triangles, {} animations)",
         subject.name,
