@@ -217,6 +217,8 @@ To run optional tests that read real game packages, set `UNREALIZER_TEST_ASSETS`
 
 ## urPackage links
 
+urPackage is maintained by [@jf1shh](https://github.com/jf1shh).
+
 More Unreal Engine character packs, trailers, and WIPs from **urPackage**:
 
 - **ModDB:** [moddb.com/members/urpackage](https://www.moddb.com/members/urpackage)
