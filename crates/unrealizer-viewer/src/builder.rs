@@ -106,7 +106,8 @@ pub(crate) fn recipe_toolbar_ui(
                 ui.horizontal(|ui| {
                     let cur = &presets[*preset_pick];
                     let games = cur.games.join(", ");
-                    let selected_label = if games.is_empty() {
+                    // Titles that already name their games skip the id list.
+                    let selected_label = if games.is_empty() || cur.title.contains('(') {
                         cur.title.clone()
                     } else {
                         format!("{} ({games})", cur.title)
@@ -116,7 +117,7 @@ pub(crate) fn recipe_toolbar_ui(
                         .width((ui.available_width() - 62.0).max(120.0))
                         .show_ui(ui, |ui| {
                             for (i, p) in presets.iter().enumerate() {
-                                let label = if p.games.is_empty() {
+                                let label = if p.games.is_empty() || p.title.contains('(') {
                                     p.title.clone()
                                 } else {
                                     format!("{} ({})", p.title, p.games.join(", "))
