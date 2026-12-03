@@ -8,13 +8,17 @@ use crate::package::{ExportEntry, ObjectRef, Package};
 
 use super::props;
 
-fn reader<'a>(pkg: &'a Package, data: &'a [u8], export: &ExportEntry) -> Option<PkgReader<'a>> {
+pub(super) fn reader<'a>(
+    pkg: &'a Package,
+    data: &'a [u8],
+    export: &ExportEntry,
+) -> Option<PkgReader<'a>> {
     let mut r = export_reader(pkg, export, data).ok()?;
     super::level::skip_state_frame_ue3(&mut r, export).ok()?;
     Some(r)
 }
 
-fn value<'a>(r: &mut PkgReader<'a>, tag: &props::PropTag) -> Option<PkgReader<'a>> {
+pub(super) fn value<'a>(r: &mut PkgReader<'a>, tag: &props::PropTag) -> Option<PkgReader<'a>> {
     let size = if tag.is_type("BoolProperty") {
         0
     } else {
@@ -23,7 +27,7 @@ fn value<'a>(r: &mut PkgReader<'a>, tag: &props::PropTag) -> Option<PkgReader<'a
     Some(PkgReader::new(r.read_bytes(size).ok()?, r.pkg()))
 }
 
-fn property<'a>(mut r: PkgReader<'a>, name: &str, ty: &str) -> Option<PkgReader<'a>> {
+pub(super) fn property<'a>(mut r: PkgReader<'a>, name: &str, ty: &str) -> Option<PkgReader<'a>> {
     let pkg = r.pkg();
     while let Some(tag) = props::read_tag(&mut r, pkg).ok()? {
         let field = value(&mut r, &tag)?;
@@ -34,7 +38,7 @@ fn property<'a>(mut r: PkgReader<'a>, name: &str, ty: &str) -> Option<PkgReader<
     None
 }
 
-fn positive_ref(r: &mut PkgReader<'_>) -> Option<u32> {
+pub(super) fn positive_ref(r: &mut PkgReader<'_>) -> Option<u32> {
     let id = u32::try_from(r.read_i32().ok()?).ok()?;
     (id != 0 && id as usize <= r.pkg().exports.len()).then_some(id)
 }
@@ -73,7 +77,7 @@ pub(crate) struct MaterialCurve {
 }
 
 #[derive(serde::Serialize)]
-struct ScalarKey {
+pub(crate) struct ScalarKey {
     time: f32,
     value: f32,
     arrive: f32,
@@ -81,7 +85,18 @@ struct ScalarKey {
     mode: &'static str,
 }
 
-fn scalar_keys(r: PkgReader<'_>) -> Option<Vec<ScalarKey>> {
+pub(super) fn interpolation(r: &mut PkgReader<'_>) -> Option<&'static str> {
+    match read_fname_text(r, r.pkg()).ok()?.as_str() {
+        "CIM_Linear" => Some("linear"),
+        "CIM_Constant" => Some("constant"),
+        "CIM_CurveAuto" | "CIM_CurveUser" | "CIM_CurveBreak" | "CIM_CurveAutoClamped" => {
+            Some("cubic")
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn scalar_keys(r: PkgReader<'_>) -> Option<Vec<ScalarKey>> {
     let mut r = property(r, "Points", "ArrayProperty")?;
     let pkg = r.pkg();
     let count = usize::try_from(r.read_i32().ok()?).ok()?;
@@ -109,15 +124,7 @@ fn scalar_keys(r: PkgReader<'_>) -> Option<Vec<ScalarKey>> {
                     key.leave = field.read_f32().ok()?
                 }
                 "InterpMode" if tag.is_type("ByteProperty") => {
-                    key.mode = match read_fname_text(&mut field, pkg).ok()?.as_str() {
-                        "CIM_Linear" => "linear",
-                        "CIM_Constant" => "constant",
-                        "CIM_CurveAuto"
-                        | "CIM_CurveUser"
-                        | "CIM_CurveBreak"
-                        | "CIM_CurveAutoClamped" => "cubic",
-                        _ => return None,
-                    };
+                    key.mode = interpolation(&mut field)?;
                 }
                 _ => {}
             }
@@ -137,7 +144,7 @@ fn scalar_keys(r: PkgReader<'_>) -> Option<Vec<ScalarKey>> {
     Some(keys)
 }
 
-fn outputs(mut r: PkgReader<'_>) -> Option<Vec<(u32, i32)>> {
+pub(super) fn outputs(mut r: PkgReader<'_>) -> Option<Vec<(u32, i32)>> {
     let pkg = r.pkg();
     let count = usize::try_from(r.read_i32().ok()?).ok()?;
     if count > r.remaining() / 8 {

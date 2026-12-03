@@ -254,6 +254,14 @@ lighting. Recognized Matinee scalar tracks keep their keys and play/reverse
 delays in a repeatable preview cycle. The generated material exposes the
 source scalar and a separate animation weight.
 
+Enable **Sequencer Scripting** to import supported PC UT3 Matinee motion
+and scalar material tracks as editable Level Sequences. The importer binds
+tracks to the placed mesh and material slot. Clips linked directly from
+level startup can autoplay. Pass `preview_delayed_matinee=True` to preview
+recognized delayed Play/Reverse pairs on a shared loop. Other clips can be
+opened and played in Sequencer. Kismet branching, attachments, and Matinee
+event dispatch require further conversion.
+
 Supported UT3 acid surfaces export their source normal maps and waterfall
 mask under `liquids/`. The Unreal importer applies two scrolling normal
 layers, animated color and refraction to the original surface placements.

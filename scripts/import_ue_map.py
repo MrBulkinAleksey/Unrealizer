@@ -413,7 +413,7 @@ def import_blocking_volumes(editor, actors, destination):
 
 def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
                directional_mesh_lighting=True, player_start_class=None, build_navigation=True,
-               world_scale=1.0):
+               world_scale=1.0, preview_delayed_matinee=False):
     """Import into the open level and restore the map's UE3 settings."""
     if not math.isfinite(world_scale) or world_scale <= 0.0:
         raise ValueError('world_scale must be a finite positive factor')
@@ -613,6 +613,16 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         height_layers, post_process_volumes = helper['import_atmosphere'](
             editor, world, destination, height_fog, map_actors, **options)
 
+    matinee_clips = matinee_autoplay = 0
+    if clips := sidecar.get('matinee'):
+        helper = runpy.run_path(str(gltf_path.with_name('import_ue_matinee.py')))
+        lift_exports = {actor['id'] for actor in map_actors if actor.get('lift_motion')}
+        placements = {export: component for node, component in by_node.items()
+                      if (export := gltf['nodes'][node].get('extras', {}).get('unrealizer_source_export'))
+                      is not None and export not in lift_exports}
+        matinee_clips, matinee_autoplay = helper['import_matinee'](
+            editor, destination, clips, placements, world_scale, preview_delayed_matinee)
+
     nav_bounds_created, nav_projected, nav_anchors = False, 0, 0
     if build_navigation:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
@@ -640,6 +650,8 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             'navigation_bounds_created': nav_bounds_created,
             'navigation_anchors': nav_anchors,
             'navigation_anchors_projected': nav_projected,
+            'matinee_clips': matinee_clips,
+            'matinee_autoplay': matinee_autoplay,
             'spotlight_ranges': len(spots_by_node),
             'baked_lightmaps': baked_count,
             'bsp_lightmap_sections': bsp_count,

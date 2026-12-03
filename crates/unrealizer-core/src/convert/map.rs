@@ -118,6 +118,7 @@ fn import_path(pkg: &Package, index: u32) -> Option<(String, String)> {
 
 /// A resolved map, ready for export.
 pub struct MapClosure {
+    pub matinee: Vec<crate::assets::ue3::matinee::Clip>,
     pub level: IrLevel,
     /// World geometry (the BSP), sections indexing the shared slot lists.
     pub world: IrSkeletalMesh,
@@ -1006,6 +1007,7 @@ pub fn load_map(
     report.defaulted("metallic 0.0");
 
     Ok(MapClosure {
+        matinee: Vec::new(),
         level,
         world,
         terrains,
@@ -1052,6 +1054,7 @@ pub fn load_linear_map(
     report.defaulted("metallic 0.0");
 
     Ok(MapClosure {
+        matinee: Vec::new(),
         level,
         world,
         terrains: Vec::new(),
@@ -2507,7 +2510,44 @@ fn load_ue3_map(
     }
     let texture_animations = vec![None; slots.materials.len()];
     let liquids = liquids::collect((pkg, data), search, &slots.materials, &level.map_actors);
+    let mut matinee = crate::assets::ue3::matinee::clips(
+        pkg,
+        data,
+        &level.map_actors,
+        actors
+            .iter()
+            .filter_map(|(actor, mesh)| (*mesh).and(actor.source_export))
+            .collect(),
+    );
+    for clip in &mut matinee {
+        clip.scalars.retain_mut(|scalar| {
+            let slot = slots.index.get(&(None, scalar.instance as i32));
+            let graph = slot.and_then(|slot| slots.surface_layers.get(slot));
+            if let (Some(slot), Some(MapSurfaceLayer::Emissive(graph))) = (slot, graph) {
+                if graph
+                    .parameters
+                    .iter()
+                    .any(|p| p.name == scalar.parameter && !p.vector)
+                {
+                    scalar.material_slot = *slot;
+                    return true;
+                }
+            }
+            clip.unsupported_tracks += 1;
+            clip.start_on_load = false;
+            clip.preview_delays = None;
+            false
+        });
+    }
+    matinee.retain(|clip| !clip.moves.is_empty() || !clip.scalars.is_empty());
+    if !matinee.is_empty() {
+        report.preserve(format!(
+            "{} Matinee clips with mesh or material tracks",
+            matinee.len()
+        ));
+    }
     Ok(MapClosure {
+        matinee,
         level,
         world,
         terrains,

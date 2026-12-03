@@ -278,6 +278,13 @@ pub fn run(
             output_dir.join("import_ue_map.py"),
             include_str!("../../../../scripts/import_ue_map.py"),
         )?;
+        if !closure.matinee.is_empty() {
+            manifest["matinee"] = serde_json::json!(&closure.matinee);
+            std::fs::write(
+                output_dir.join("import_ue_matinee.py"),
+                include_str!("../../../../scripts/import_ue_matinee.py"),
+            )?;
+        }
         if !closure.light_beams.is_empty() {
             let folder = output_dir.join("light_beams");
             std::fs::create_dir_all(&folder)?;
@@ -792,6 +799,7 @@ mod tests {
             light_beams: Default::default(),
             fog_sheets: Default::default(),
             surface_layers: Default::default(),
+            matinee: Default::default(),
             actors: vec![
                 (IrActor::new("Door", "StaticMeshActor"), Some(0)),
                 (IrActor::new("Light", "PointLight"), None),

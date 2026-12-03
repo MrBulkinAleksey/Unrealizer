@@ -11,6 +11,7 @@ pub mod level;
 pub(crate) mod lifts;
 pub(crate) mod lightmap;
 pub mod material;
+pub(crate) mod matinee;
 pub(crate) mod mesh;
 pub(crate) mod props;
 pub mod static_mesh;
