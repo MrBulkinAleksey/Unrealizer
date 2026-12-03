@@ -157,7 +157,9 @@ pub fn parse_static_mesh(
             None
         };
         let packed_normal = r.read_u32()?;
-        r.skip(color as u64)?;
+        if color != 0 {
+            mesh.vertex_colors.push(read_vertex_color(&mut r)?);
+        }
         let mut read_uv = || -> Result<[f32; 2]> {
             if full {
                 Ok([r.read_f32()?, r.read_f32()?])
@@ -177,8 +179,19 @@ pub fn parse_static_mesh(
     if version >= 615 {
         let _item = r.read_i32()?;
         if r.read_i32()? != 0 {
-            skip_bulk(&mut r)?; // color stream
+            let elem = r.read_i32()?;
+            let n = count(&mut r)?;
+            if elem == 4 && n == mesh.vertices.len() {
+                for _ in 0..n {
+                    mesh.vertex_colors.push(read_vertex_color(&mut r)?);
+                }
+            } else {
+                skip_bulk_items(&mut r, elem, n)?;
+            }
         }
+    }
+    if mesh.vertex_colors.iter().all(|color| *color == [255; 4]) {
+        mesh.vertex_colors.clear();
     }
     if version < 686 {
         let _item = r.read_i32()?;
@@ -394,10 +407,19 @@ fn count(r: &mut PkgReader<'_>) -> Result<usize> {
 fn skip_bulk(r: &mut PkgReader<'_>) -> Result<()> {
     let elem = r.read_i32()?;
     let n = count(r)?;
+    skip_bulk_items(r, elem, n)
+}
+
+fn skip_bulk_items(r: &mut PkgReader<'_>, elem: i32, n: usize) -> Result<()> {
     if !(0..=4096).contains(&elem) {
         return Err(bad(r, format!("implausible bulk element size {elem}")));
     }
     r.skip(elem as u64 * n as u64)
+}
+
+fn read_vertex_color(r: &mut PkgReader<'_>) -> Result<[u8; 4]> {
+    let [b, g, red, a] = r.read_u32()?.to_le_bytes();
+    Ok([red, g, b, a])
 }
 
 /// Skip an `FUntypedBulkData` (header + inline payload unless stored
@@ -497,7 +519,7 @@ mod tests {
             w.write_u32(u32::from_le_bytes([255, 128, 128, 128]));
             let sign = if i == 1 { 0 } else { 255 };
             w.write_u32(u32::from_le_bytes([128, 128, 255, sign]));
-            w.write_u32(0); // color
+            w.write_u32(0x80402010); // BGRA color
             w.write_f32(0.0);
             w.write_f32(0.0);
             w.write_f32(u);
@@ -573,6 +595,7 @@ mod tests {
         assert_eq!(parsed.mesh.indices, vec![0, 1, 2]);
         assert_eq!(parsed.mesh.sections.len(), 1);
         assert_eq!(parsed.mesh.additional_uvs, vec![lightmap_uvs]);
+        assert_eq!(parsed.mesh.vertex_colors, vec![[64, 32, 16, 128]; 3]);
         let signs: Vec<_> = parsed
             .mesh
             .vertices

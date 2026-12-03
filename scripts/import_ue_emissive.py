@@ -1,4 +1,4 @@
-"""Restore opaque unlit UE3 graphs without clamping their emissive output."""
+"""Restore unlit UE3 graphs without clamping their emissive output."""
 
 import math
 
@@ -11,11 +11,13 @@ def _numbers(values, count):
     return ', '.join(format(v, '.9g') for v in values)
 
 
-def _shader(expression, samples, parameters):
+def _shader(expression, samples, parameters, opacity=None, uses_vertex_color=False):
     """Emit only operations and numeric operands from the exported graph."""
     statements = []
 
     def emit(node):
+        if node == 'vertex_color' and uses_vertex_color:
+            return 'float4(SourceVertexRGB, SourceVertexAlpha)'
         kind, value = next(iter(node.items()))
         if kind == 'constant':
             return f'float4({_numbers(value, 4)})'
@@ -46,14 +48,21 @@ def _shader(expression, samples, parameters):
         raise ValueError(f'Unsupported emissive operation {kind}')
 
     result = emit(expression)
-    return '\n'.join([*statements, f'return ({result}).rgb;'])
+    color = f'({result}).rgb'
+    if opacity is not None:
+        color = f'float4({color}, ({emit(opacity)}).x)'
+    return '\n'.join([*statements, f'return {color};'])
 
 
 def import_emissive(folder, destination, layers, components, place, import_texture):
     profiles = {slot: layer for slot, layer in layers.items() if layer['kind'] == 'emissive'}
 
     def build(tools, folder, destination, slot, source):
-        code = _shader(source['expression'], len(source['samples']), len(source['parameters']))
+        opacity = source.get('opacity')
+        additive = opacity is not None
+        uses_vertex_color = source.get('uses_vertex_color', False)
+        code = _shader(source['expression'], len(source['samples']), len(source['parameters']),
+                       opacity, uses_vertex_color)
         name = f'M_UE3_Emissive_{slot}'
         path = f'{destination}/{name}'
         library = unreal.MaterialEditingLibrary
@@ -65,7 +74,8 @@ def import_emissive(folder, destination, layers, components, place, import_textu
         if material is None:
             raise RuntimeError(f'Could not create {path}')
         material.set_editor_property('shading_model', unreal.MaterialShadingModel.MSM_UNLIT)
-        material.set_editor_property('blend_mode', unreal.BlendMode.BLEND_OPAQUE)
+        material.set_editor_property('blend_mode', unreal.BlendMode.BLEND_ADDITIVE if additive
+                                     else unreal.BlendMode.BLEND_OPAQUE)
         material.set_editor_property('two_sided', source['two_sided'])
 
         def node(cls, x, y):
@@ -125,9 +135,14 @@ def import_emissive(folder, destination, layers, components, place, import_textu
             expr.set_editor_property('default_value', unreal.LinearColor(*value) if parameter['vector'] else value[0])
             inputs.append((f'Parameter{i}', expr, 'RGBA' if parameter['vector'] else ''))
 
+        if uses_vertex_color:
+            expr = node(unreal.MaterialExpressionVertexColor, -480, -150)
+            inputs.extend([('SourceVertexRGB', expr, ''), ('SourceVertexAlpha', expr, 'A')])
+
         program = node(unreal.MaterialExpressionCustom, -90, 0)
         program.set_editor_property('description', 'Source UE3 HDR emissive color')
-        program.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+        program.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT4
+                                     if additive else unreal.CustomMaterialOutputType.CMOT_FLOAT3)
         program.set_editor_property('code', code)
         pins = []
         for name, _, _ in inputs:
@@ -137,7 +152,17 @@ def import_emissive(folder, destination, layers, components, place, import_textu
         program.set_editor_property('inputs', pins)
         for name, expression, output in inputs:
             connect(expression, output, program, name)
-        if not library.connect_material_property(program, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR):
+        emissive = program
+        if additive:
+            emissive = node(unreal.MaterialExpressionComponentMask, 140, 0)
+            coverage = node(unreal.MaterialExpressionComponentMask, 140, 150)
+            emissive.set_editor_properties({'r': True, 'g': True, 'b': True, 'a': False})
+            coverage.set_editor_properties({'r': False, 'g': False, 'b': False, 'a': True})
+            connect(program, '', emissive, 'Input')
+            connect(program, '', coverage, 'Input')
+            if not library.connect_material_property(coverage, '', unreal.MaterialProperty.MP_OPACITY):
+                raise RuntimeError(f'Could not connect the additive coverage in {path}')
+        if not library.connect_material_property(emissive, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR):
             raise RuntimeError(f'Could not connect the emissive color in {path}')
         if '-nullrhi' not in unreal.SystemLibrary.get_command_line().lower().split():
             library.recompile_material(material)

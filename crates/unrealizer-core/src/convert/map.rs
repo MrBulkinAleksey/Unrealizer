@@ -206,6 +206,8 @@ pub enum MapSurfaceLayer {
 
 pub struct MapEmissiveGraph {
     pub expression: serde_json::Value,
+    pub opacity: Option<serde_json::Value>,
+    pub uses_vertex_color: bool,
     pub parameters: Vec<MapEmissiveParameter>,
     pub samples: Vec<MapEmissiveSample>,
     pub two_sided: bool,
@@ -1197,6 +1199,7 @@ impl Ue3SlotTable {
                 mat.note("source light shaft falloff supplied to the UE importer");
             }
             if let Some(graph) = emissive {
+                mat.uses_vertex_color = graph.uses_vertex_color;
                 self.surface_layers
                     .insert(slot, MapSurfaceLayer::Emissive(Box::new(graph)));
                 mat.note("source HDR emissive graph supplied to the UE importer");
@@ -1436,6 +1439,10 @@ fn read_emissive_graph(
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
 ) -> Option<MapEmissiveGraph> {
+    // Instance static permutations are not resolved by the material graph parser.
+    if program.uses_static_switch && !instances.is_empty() {
+        return None;
+    }
     let bound = bind_layer_samples(&mut program, owner, instances, map, search);
     let samples = program
         .samples
@@ -1463,6 +1470,13 @@ fn read_emissive_graph(
         .collect();
     Some(MapEmissiveGraph {
         expression,
+        opacity: program
+            .opacity
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()?,
+        uses_vertex_color: program.uses_vertex_color,
         parameters,
         samples,
         two_sided,

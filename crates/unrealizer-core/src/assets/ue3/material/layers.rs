@@ -12,10 +12,13 @@ pub(crate) struct Layers {
 
 pub(crate) struct Program {
     pub root: Expr,
+    pub opacity: Option<Expr>,
     pub samples: Vec<Sample>,
     params: Vec<Parameter>,
     pub mixes: usize,
     pub view_offset: bool,
+    pub uses_vertex_color: bool,
+    pub uses_static_switch: bool,
 }
 
 impl Program {
@@ -102,6 +105,7 @@ pub(crate) enum Expr {
     Constant([f32; 4]),
     Parameter(usize),
     Sample(usize),
+    VertexColor,
     Swizzle(Box<Expr>, [usize; 4]),
     Add(Box<Expr>, Box<Expr>),
     Subtract(Box<Expr>, Box<Expr>),
@@ -120,11 +124,38 @@ pub(super) fn read(pkg: &Package, data: &[u8], fields: &Tagged<'_>) -> Option<La
     Some(Layers { color, normal })
 }
 
-/// Keep the graph in HDR when an opaque unlit material combines samples.
-pub(super) fn read_emissive(pkg: &Package, data: &[u8], fields: &Tagged<'_>) -> Option<Program> {
-    let program =
-        Parser::read_with_coordinates(pkg, data, property(fields, "EmissiveColor")?, false, true)?;
-    (program.samples.len() >= 2).then_some(program)
+/// Keep authored emissive color and blend coverage in separate channels.
+pub(super) fn read_emissive(
+    pkg: &Package,
+    data: &[u8],
+    fields: &Tagged<'_>,
+    additive: bool,
+) -> Option<Program> {
+    let mut parser = Parser::new(pkg, data, true, additive);
+    let root = parser.input(property(fields, "EmissiveColor")?, false, 16)?;
+    if !additive && parser.samples.len() < 2 {
+        return None;
+    }
+    let opacity = if additive {
+        let opacity = property(fields, "Opacity")
+            .map(|payload| {
+                let fields = tagged(pkg, payload)?;
+                let connected = input_expression(pkg, payload).is_some()
+                    || ["UseConstant", "bUseConstant"]
+                        .iter()
+                        .any(|name| field_enabled(pkg, &fields, name));
+                if connected {
+                    parser.input(payload, false, 16)
+                } else {
+                    Some(Expr::Constant([1.0; 4]))
+                }
+            })
+            .unwrap_or(Some(Expr::Constant([1.0; 4])))?;
+        Some(opacity)
+    } else {
+        None
+    };
+    Some(parser.finish(root, opacity))
 }
 
 struct Parser<'a> {
@@ -136,21 +167,20 @@ struct Parser<'a> {
     mixes: usize,
     view_offset: bool,
     affine_coordinates: bool,
+    additive: bool,
+    uses_vertex_color: bool,
+    uses_static_switch: bool,
 }
 
 impl<'a> Parser<'a> {
     fn read(pkg: &'a Package, data: &'a [u8], input: &[u8], normal: bool) -> Option<Program> {
-        Self::read_with_coordinates(pkg, data, input, normal, false)
+        let mut parser = Self::new(pkg, data, false, false);
+        let root = parser.input(input, normal, 16)?;
+        Some(parser.finish(root, None))
     }
 
-    fn read_with_coordinates(
-        pkg: &'a Package,
-        data: &'a [u8],
-        input: &[u8],
-        normal: bool,
-        affine_coordinates: bool,
-    ) -> Option<Program> {
-        let mut parser = Self {
+    fn new(pkg: &'a Package, data: &'a [u8], affine_coordinates: bool, additive: bool) -> Self {
+        Self {
             pkg,
             data,
             samples: Vec::new(),
@@ -159,15 +189,23 @@ impl<'a> Parser<'a> {
             mixes: 0,
             view_offset: false,
             affine_coordinates,
-        };
-        let root = parser.input(input, normal, 16)?;
-        Some(Program {
+            additive,
+            uses_vertex_color: false,
+            uses_static_switch: false,
+        }
+    }
+
+    fn finish(self, root: Expr, opacity: Option<Expr>) -> Program {
+        Program {
             root,
-            samples: parser.samples,
-            params: parser.params,
-            mixes: parser.mixes,
-            view_offset: parser.view_offset,
-        })
+            opacity,
+            samples: self.samples,
+            params: self.params,
+            mixes: self.mixes,
+            view_offset: self.view_offset,
+            uses_vertex_color: self.uses_vertex_color,
+            uses_static_switch: self.uses_static_switch,
+        }
     }
 
     fn input(&mut self, payload: &[u8], normal: bool, depth: usize) -> Option<Expr> {
@@ -194,6 +232,7 @@ impl<'a> Parser<'a> {
                 .unwrap_or(0.0)
         };
         let pkg = self.pkg;
+        let additive = self.additive;
         let mut child = |name, normal| {
             self.input(property(&fields, name)?, normal, depth)
                 .map(Box::new)
@@ -233,6 +272,10 @@ impl<'a> Parser<'a> {
             "MaterialExpressionConstant3Vector" | "MaterialExpressionConstant4Vector" => {
                 Expr::Constant(["R", "G", "B", "A"].map(channel))
             }
+            "MaterialExpressionVertexColor" if additive => {
+                self.uses_vertex_color = true;
+                Expr::VertexColor
+            }
             "MaterialExpressionScalarParameter" | "MaterialExpressionVectorParameter" => {
                 let vector = class == "MaterialExpressionVectorParameter";
                 let mut value = [0.0; 4];
@@ -243,8 +286,12 @@ impl<'a> Parser<'a> {
                         [finite_float(self.pkg, payload)?; 4]
                     };
                 }
+                let name = parameter_name(self.pkg, &fields).filter(|name| name != "None");
+                let Some(name) = name else {
+                    return self.additive.then_some(Expr::Constant(value));
+                };
                 let parameter = Parameter {
-                    name: parameter_name(self.pkg, &fields)?,
+                    name,
                     value,
                     vector,
                 };
@@ -304,11 +351,21 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn affine_uv(&self, reference: i32, depth: usize) -> Option<([f32; 2], [f32; 2])> {
+    fn affine_uv(&mut self, reference: i32, depth: usize) -> Option<([f32; 2], [f32; 2])> {
         let depth = depth.checked_sub(1)?;
         let (class, fields) = expression(self.pkg, self.data, reference)?;
         if class == "MaterialExpressionTextureCoordinate" {
             return self.uv(reference).map(|(tiling, _)| (tiling, [0.0; 2]));
+        }
+        if self.additive && class == "MaterialExpressionStaticSwitchParameter" {
+            self.uses_static_switch = true;
+            let branch = if field_enabled(self.pkg, &fields, "DefaultValue") {
+                "A"
+            } else {
+                "B"
+            };
+            let input = property(&fields, branch)?;
+            return self.affine_uv(input_expression(self.pkg, input)?, depth);
         }
         let input = |name| {
             let input = property(&fields, name)?;
@@ -317,17 +374,20 @@ impl<'a> Parser<'a> {
             }
             input_expression(self.pkg, input)
         };
+        let (pkg, data) = (self.pkg, self.data);
         let constant = |reference| {
-            let (class, fields) = expression(self.pkg, self.data, reference)?;
+            let (class, fields) = expression(pkg, data, reference)?;
             let component =
-                |name| property(&fields, name).map_or(Some(0.0), |p| finite_float(self.pkg, p));
+                |name| property(&fields, name).map_or(Some(0.0), |p| finite_float(pkg, p));
             match class.as_str() {
                 "MaterialExpressionConstant" => Some([component("R")?; 2]),
                 "MaterialExpressionConstant2Vector" => Some([component("R")?, component("G")?]),
                 _ => None,
             }
         };
-        let transform = |uv, value, reversed| {
+        let a = input("A")?;
+        let b = input("B")?;
+        let mut transform = |uv, value, reversed| {
             let (mut scale, mut offset) = self.affine_uv(uv, depth)?;
             let value = constant(value)?;
             for i in 0..2 {
@@ -351,8 +411,6 @@ impl<'a> Parser<'a> {
                 .all(|v| v.is_finite())
                 .then_some((scale, offset))
         };
-        let a = input("A")?;
-        let b = input("B")?;
         transform(a, b, false).or_else(|| transform(b, a, true))
     }
 

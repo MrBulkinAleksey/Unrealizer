@@ -363,7 +363,10 @@ pub fn export_level_with_lights(
             ..Default::default()
         });
     }
-    let placed: Vec<u32> = placed_meshes.iter().map(|m| doc.add_mesh(m)).collect();
+    let placed: Vec<u32> = placed_meshes
+        .iter()
+        .map(|mesh| doc.add_mesh_with_materials(mesh, slot_materials))
+        .collect();
     for (actor, mesh) in actors {
         let mut extras = serde_json::json!({ "class": actor.class });
         if let Some(id) = actor.source_export {
@@ -940,6 +943,14 @@ impl Document {
     }
 
     fn add_mesh(&mut self, mesh: &IrSkeletalMesh) -> u32 {
+        self.add_mesh_with_materials(mesh, &[])
+    }
+
+    fn add_mesh_with_materials(
+        &mut self,
+        mesh: &IrSkeletalMesh,
+        slot_materials: &[Option<IrMaterial>],
+    ) -> u32 {
         // Vertex attributes (shared across all primitives).
         let mut positions = Vec::with_capacity(mesh.vertices.len() * 3);
         let mut normals = Vec::with_capacity(mesh.vertices.len() * 3);
@@ -1062,6 +1073,7 @@ impl Document {
 
         // One primitive per section, each with its own index accessor.
         let mut primitives = Vec::new();
+        let mut color_accessor = None;
         for section in &mesh.sections {
             let start = section.first_index as usize;
             let end = start + section.index_count as usize;
@@ -1076,6 +1088,24 @@ impl Document {
             }
             attributes.insert("TEXCOORD_0".to_string(), uv_accessor);
             attributes.extend(additional_uv_accessors.iter().cloned());
+            if !mesh.vertex_colors.is_empty()
+                && mesh.vertex_colors.len() == mesh.vertices.len()
+                && slot_materials
+                    .get(section.material_index as usize)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|material| material.uses_vertex_color)
+            {
+                let accessor = color_accessor.get_or_insert_with(|| {
+                    let colors: Vec<_> = mesh
+                        .vertex_colors
+                        .as_flattened()
+                        .iter()
+                        .map(|&value| f32::from(value) / 255.0)
+                        .collect();
+                    self.add_f32_vec_accessor(&colors, 4, "VEC4")
+                });
+                attributes.insert("COLOR_0".to_string(), *accessor);
+            }
             if let (Some(j), Some(w)) = (joints_accessor, weights_accessor) {
                 attributes.insert("JOINTS_0".to_string(), j);
                 attributes.insert("WEIGHTS_0".to_string(), w);
@@ -1475,6 +1505,21 @@ mod tests {
         closure.materials = vec![Some(IrMaterial::new("Mat0")), None];
         closure.textures = vec![Some(one_pixel_texture("Tex0")), None];
         closure
+    }
+
+    #[test]
+    fn placed_mesh_vertex_colors_are_bound_only_to_materials_using_them() {
+        let mut mesh = two_slot_character().mesh;
+        mesh.add_vertex(crate::ir::mesh::IrVertex::new([0.0; 3], [0.0; 2]));
+        mesh.vertex_colors = vec![[255, 0, 0, 128]; mesh.vertices.len()];
+        let mut flare = IrMaterial::new("Flare");
+        flare.uses_vertex_color = true;
+        let slots = [Some(flare), Some(IrMaterial::new("Wall"))];
+        let mut document = Document::new("map.bin");
+        document.add_mesh_with_materials(&mesh, &slots);
+        let primitives = &document.meshes[0].primitives;
+        assert!(primitives[0].attributes.contains_key("COLOR_0"));
+        assert!(!primitives[1].attributes.contains_key("COLOR_0"));
     }
 
     #[test]

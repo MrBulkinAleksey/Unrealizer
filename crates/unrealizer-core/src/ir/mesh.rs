@@ -123,6 +123,8 @@ pub struct IrSkeletalMesh {
     pub vertices: Vec<IrVertex>,
     /// Texture coordinate sets after UV0, in channel order with one UV per vertex.
     pub additional_uvs: Vec<Vec<[f32; 2]>>,
+    /// Optional linear RGBA vertex colors, in render vertex order.
+    pub vertex_colors: Vec<[u8; 4]>,
     pub indices: Vec<u32>,
     pub sections: Vec<IrMeshSection>,
     pub materials: Vec<IrMeshMaterial>,
@@ -146,6 +148,7 @@ impl IrSkeletalMesh {
             name: name.into(),
             vertices: Vec::new(),
             additional_uvs: Vec::new(),
+            vertex_colors: Vec::new(),
             indices: Vec::new(),
             sections: Vec::new(),
             materials: Vec::new(),

@@ -93,6 +93,10 @@ pub struct IrMaterial {
     #[serde(default)]
     pub unlit: bool,
 
+    /// This source graph evaluates the mesh's vertex color.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub uses_vertex_color: bool,
+
     /// Source asset name / object name this material was derived from.
     pub source_name: String,
 
@@ -124,6 +128,7 @@ impl IrMaterial {
             two_sided: false,
             alpha_cutoff: default_alpha_cutoff(),
             unlit: false,
+            uses_vertex_color: false,
             source_name: String::new(),
             fidelity_note: None,
         }

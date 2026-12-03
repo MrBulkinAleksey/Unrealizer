@@ -421,6 +421,7 @@ pub fn run(
                             .collect::<anyhow::Result<Vec<_>>>()?;
                         serde_json::json!({
                             "kind": "emissive", "expression": graph.expression,
+                            "opacity": graph.opacity, "uses_vertex_color": graph.uses_vertex_color,
                             "parameters": graph.parameters, "samples": samples,
                             "two_sided": graph.two_sided,
                         })

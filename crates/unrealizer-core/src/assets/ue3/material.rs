@@ -753,8 +753,9 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
             _ => {}
         }
     }
-    if surface.blend == BlendMode::Opaque && surface.unlit {
-        surface.emissive = layers::read_emissive(pkg, data, &tags);
+    if matches!(surface.blend, BlendMode::Opaque | BlendMode::Additive) && surface.unlit {
+        surface.emissive =
+            layers::read_emissive(pkg, data, &tags, surface.blend == BlendMode::Additive);
     }
     if surface.blend == BlendMode::Translucent && surface.unlit {
         surface.beam = beam::read(pkg, data, &tags);
