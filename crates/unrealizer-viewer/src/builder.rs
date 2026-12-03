@@ -4,6 +4,7 @@
 //! swap or nudge body regions live, preview in 3D, copy/save portable
 //! `.recipe.json` files, export glTF, and install into detected games.
 
+use anyhow::Context as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -380,7 +381,8 @@ impl CharacterBuilder {
     }
 
     fn load_source_entry(id: String, reference: SourceRef) -> anyhow::Result<Source> {
-        let closure = load_source(&id, &reference)?;
+        let closure = load_source(&id, &reference)
+            .with_context(|| format!("loading {}", reference.package.display()))?;
         let summary = summarize(&closure, &reference.bone_overrides);
         let label = file_stem_label(&closure.character.name, &reference.package);
         Ok(Source {
@@ -674,6 +676,15 @@ impl CharacterBuilder {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
                         self.load_and_build(p.json, Path::new("."), &mut events);
+                        // Save next to the old recipe, under the preset's name.
+                        let dir = Path::new(self.recipe_path.trim())
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_default();
+                        self.recipe_path = dir
+                            .join(format!("{}.recipe.json", self.name))
+                            .display()
+                            .to_string();
                     }
                 }
                 RecipeBarAction::LoadFile(path) => match std::fs::read_to_string(&path) {

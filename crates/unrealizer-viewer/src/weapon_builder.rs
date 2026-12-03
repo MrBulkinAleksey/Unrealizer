@@ -6,6 +6,7 @@
 //! fire-mode tweaks, preview in 3D, copy/save portable `.recipe.json`, and
 //! export the weapon folder.
 
+use anyhow::Context as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -284,7 +285,8 @@ impl WeaponBuilder {
     }
 
     fn load_source_entry(id: String, reference: WeaponSourceRef) -> anyhow::Result<Source> {
-        let weapon = load_weapon(&id, &reference)?;
+        let weapon = load_weapon(&id, &reference)
+            .with_context(|| format!("loading {}", reference.package.display()))?;
         let analysis = analyze(&weapon.closure, &reference);
         let label = file_stem_label(&weapon.closure.character.name, &reference.package);
         Ok(Source {
@@ -321,7 +323,8 @@ impl WeaponBuilder {
     }
 
     fn load_projectile_entry(id: String, reference: ProjectileRef) -> anyhow::Result<Projectile> {
-        let loaded = load_projectile(&id, &reference)?;
+        let loaded = load_projectile(&id, &reference)
+            .with_context(|| format!("loading {}", reference.package.display()))?;
         let label = reference
             .class
             .as_deref()
@@ -708,6 +711,15 @@ impl WeaponBuilder {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
                         self.load_and_build(p.json, Path::new("."), &mut events);
+                        // Save next to the old recipe, under the preset's name.
+                        let dir = Path::new(self.recipe_path.trim())
+                            .parent()
+                            .map(Path::to_path_buf)
+                            .unwrap_or_default();
+                        self.recipe_path = dir
+                            .join(format!("{}.recipe.json", self.name))
+                            .display()
+                            .to_string();
                     }
                 }
                 RecipeBarAction::LoadFile(path) => match std::fs::read_to_string(&path) {
