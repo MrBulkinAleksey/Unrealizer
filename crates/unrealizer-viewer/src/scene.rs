@@ -11,7 +11,7 @@ use std::sync::Arc;
 use glam::{Mat4, Vec3};
 
 use crate::anim::{Pose, Skin};
-use unrealizer_core::ir::material::{BlendMode, IrMaterial};
+use unrealizer_core::ir::material::{legacy_blend_mode, BlendMode, IrMaterial, PF_UNLIT};
 use unrealizer_core::ir::{IrSkeletalMesh, IrTexture};
 
 /// An RGBA8 image, row-major, top-to-bottom.
@@ -173,24 +173,17 @@ impl ViewMesh {
                     m.texture = Some(Arc::new(image));
                 }
                 // Legacy UE1/UE2 flags: UTexture (`masked`, `alpha_texture`) and poly_flags
-                // (`PF_Masked = 0x2`, `PF_Translucent = 0x4`, `PF_Modulated = 0x40`, `PF_Unlit = 0x400000`).
+                // (`PF_Masked = 0x2`, `PF_Translucent = 0x4`, `PF_Modulated = 0x40`,
+                // `PF_AlphaBlend = 0x20000`, `PF_Unlit = 0x400000`).
                 let poly_flags = mesh
                     .materials
                     .get(slot)
                     .map(|mat| mat.poly_flags)
                     .unwrap_or(0);
-                let blend_mode = if texture.is_some_and(|t| t.masked) || (poly_flags & 0x2) != 0 {
-                    BlendMode::Masked
-                } else if poly_flags & 0x40 != 0 {
-                    BlendMode::Modulate
-                } else if poly_flags & 0x4 != 0 || texture.is_some_and(|t| t.alpha_texture) {
-                    BlendMode::Translucent
-                } else {
-                    BlendMode::Opaque
-                };
+                let blend_mode = legacy_blend_mode(texture, poly_flags);
                 m.blend_mode = blend_mode;
                 m.masked = blend_mode == BlendMode::Masked;
-                m.unlit = poly_flags & 0x0040_0000 != 0;
+                m.unlit = poly_flags & PF_UNLIT != 0;
                 m
             })
             .collect();
@@ -593,5 +586,77 @@ mod tests {
         assert!((vm.alpha_cutoff - 0.25).abs() < 1e-6);
         assert!(vm.unlit);
         assert_eq!(vm.base_color, [0.5, 0.8, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn from_ir_classifies_alpha_texture_cutoff_vs_translucent() {
+        use unrealizer_core::ir::{IrMeshMaterial, IrTexture, IrTextureMip};
+
+        let make_tex = |pixels: &[[u8; 4]], alpha_texture: bool| {
+            let mut t = IrTexture::new("Skin");
+            t.alpha_texture = alpha_texture;
+            let flat: Vec<u8> = pixels.iter().flatten().copied().collect();
+            t.push_mip(IrTextureMip::new(pixels.len() as u32, 1, flat).unwrap())
+                .unwrap();
+            t
+        };
+
+        let mut mesh = triangle_mesh();
+        mesh.materials = vec![IrMeshMaterial::default(); 2];
+
+        let all_opaque = make_tex(&[[10, 20, 30, 255]; 4], true);
+        let view_opaque = ViewMesh::from_ir(
+            &mesh,
+            AssetKind::Character,
+            "test",
+            &[None, Some(all_opaque)],
+        );
+        assert_eq!(view_opaque.materials[1].blend_mode, BlendMode::Opaque);
+        assert!(!view_opaque.materials[1].masked);
+
+        let cutout = make_tex(&[[10, 20, 30, 255], [10, 20, 30, 255], [0, 0, 0, 0]], true);
+        let view_cutout =
+            ViewMesh::from_ir(&mesh, AssetKind::Character, "test", &[None, Some(cutout)]);
+        assert_eq!(view_cutout.materials[1].blend_mode, BlendMode::Masked);
+        assert!(view_cutout.materials[1].masked);
+
+        let ghost = make_tex(&[[0, 200, 100, 56], [0, 0, 0, 0]], true);
+        let view_ghost =
+            ViewMesh::from_ir(&mesh, AssetKind::Character, "test", &[None, Some(ghost)]);
+        assert_eq!(view_ghost.materials[1].blend_mode, BlendMode::Translucent);
+        assert!(!view_ghost.materials[1].masked);
+
+        // Viewer matches translate_legacy_to_pbr when PF_TRANSLUCENT / PF_ALPHA_BLEND clash with masked.
+        use unrealizer_core::ir::material::{
+            translate_legacy_to_pbr, PF_ALPHA_BLEND, PF_MASKED, PF_TRANSLUCENT,
+        };
+        let mut masked_tex = make_tex(&[[10, 20, 30, 255]; 4], false);
+        masked_tex.masked = true;
+        mesh.materials[1].poly_flags = PF_TRANSLUCENT;
+        let view_clash = ViewMesh::from_ir(
+            &mesh,
+            AssetKind::Character,
+            "test",
+            &[None, Some(masked_tex.clone())],
+        );
+        let core_clash = translate_legacy_to_pbr(
+            "Skin",
+            Some(masked_tex.clone()),
+            None,
+            None,
+            PF_TRANSLUCENT,
+            false,
+        );
+        assert_eq!(view_clash.materials[1].blend_mode, core_clash.blend_mode);
+        assert_eq!(view_clash.materials[1].blend_mode, BlendMode::Translucent);
+
+        mesh.materials[1].poly_flags = PF_ALPHA_BLEND | PF_MASKED;
+        let view_ab = ViewMesh::from_ir(
+            &mesh,
+            AssetKind::Character,
+            "test",
+            &[None, Some(masked_tex)],
+        );
+        assert_eq!(view_ab.materials[1].blend_mode, BlendMode::Translucent);
     }
 }

@@ -30,7 +30,10 @@ use crate::assets::common::{
 };
 use crate::assets::texture::read_texture_export;
 use crate::binary::BinaryReader;
-use crate::ir::material::{translate_legacy_to_pbr, BlendMode, IrMaterial, MaterialTextureRole};
+use crate::ir::material::{
+    blend_mode_from_poly_flags, translate_legacy_to_pbr, BlendMode, IrMaterial,
+    MaterialTextureRole, PF_TWO_SIDED, PF_UNLIT,
+};
 use crate::ir::{IrTexture, IrTextureMip};
 use crate::package::compact_index::read_compact_index;
 use crate::package::{ObjectRef, Package};
@@ -653,6 +656,16 @@ fn eval_combiner(
 
     let base = m1.as_ref().or(m2.as_ref())?;
     let mut res = start(obj, Some(base));
+    // UE2 `UCombiner::IsTranslucent()` is unconditionally false and Combiner
+    // carries no TwoSided flag: only an enclosing Shader/FinalBlend or the
+    // mesh section's own PolyFlags enables blending, masking, or two-sidedness.
+    // Clear child emissive/unlit state alongside `emissive_map` so a
+    // SelfIllumination-only child cannot leak a bare white glow.
+    set_blend(&mut res.material, blend_mode_from_poly_flags(cx.poly_flags));
+    res.material.two_sided = cx.poly_flags & PF_TWO_SIDED != 0;
+    res.material.alpha_cutoff = 0.5;
+    res.material.unlit = cx.poly_flags & PF_UNLIT != 0;
+    res.material.emissive_color = [0.0, 0.0, 0.0, 1.0];
     res.emissive = None;
     res.opacity_texture = None;
     res.material.emissive_map = None;
@@ -689,6 +702,11 @@ fn eval_combiner(
         (None, None) => (None, "no textures"),
     };
     res.diffuse = tex;
+    if let Some(t) = &mut res.diffuse {
+        t.masked = false;
+        t.alpha_texture = false;
+        t.two_sided = false;
+    }
     let saved_alpha_tint = res.material.base_color_tint[3];
     if let Some(t) = &res.diffuse {
         res.material
@@ -895,7 +913,10 @@ fn combine(
                 3 => c1[k] + c2[k],
                 4 => c1[k] - c2[k],
                 5 => c1[k] * (1.0 - mm) + c2[k] * mm,
-                6 => c1[k] + c2[k] * mm,
+                // CO_Add_With_Mask_Modulation: Material1 (typically a TexEnvMap) modulated
+                // by Mask, added onto Material2 (diffuse) — matches UE2's D3D stage setup
+                // with Arg1=Material2, Arg2=Material1 under D3DTOP_MODULATEALPHA_ADDCOLOR.
+                6 => c1[k] * mm + c2[k],
                 7 => mc.map(|v| v[k]).unwrap_or(c1[k]),
                 _ => c1[k],
             } * gain;
@@ -966,14 +987,32 @@ mod tests {
 
         /// 2x2 solid RGBA8 texture.
         fn texture(&mut self, name: &str, rgba: [u8; 4], masked: bool) -> i32 {
+            self.texture_quad(name, [rgba; 4], masked, false, false)
+        }
+
+        /// 2x2 RGBA8 texture with explicit pixels and surface flags.
+        fn texture_quad(
+            &mut self,
+            name: &str,
+            pixels: [[u8; 4]; 4],
+            masked: bool,
+            alpha_texture: bool,
+            two_sided: bool,
+        ) -> i32 {
             let mut b = Vec::new();
             b.extend([self.name("Format"), 0x01, TEXF_RGBA8]);
             if masked {
                 b.extend([self.name("bMasked"), 0x03 | 0x80]);
             }
+            if alpha_texture {
+                b.extend([self.name("bAlphaTexture"), 0x03 | 0x80]);
+            }
+            if two_sided {
+                b.extend([self.name("bTwoSided"), 0x03 | 0x80]);
+            }
             b.push(self.name("None"));
             b.push(ci(1)); // mip count
-            let bytes = rgba.repeat(4);
+            let bytes: Vec<u8> = pixels.iter().flatten().copied().collect();
             b.extend(0i32.to_le_bytes()); // lazy skip pos
             b.push(ci(bytes.len() as i32));
             b.extend(&bytes);
@@ -1574,5 +1613,159 @@ mod tests {
         let res = run(b, s, 0).unwrap();
         let dtex = res.diffuse.unwrap();
         assert_eq!(dtex.name, "Bark__LeafShader__opacity");
+    }
+
+    #[test]
+    fn plain_texture_b_alpha_texture_modes() {
+        // bAlphaTexture with all-255 alpha -> Opaque.
+        let mut b = Builder::default();
+        let t = b.texture_quad("OpaqueAlpha", [[10, 20, 30, 255]; 4], false, true, false);
+        let res = run(b, t, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Opaque);
+        assert!(!res.material.opacity_mask);
+
+        // bAlphaTexture with solid body + alpha=0 cutout -> Masked (preserves depth writes).
+        let mut b = Builder::default();
+        let t = b.texture_quad(
+            "CutoutAlpha",
+            [
+                [10, 20, 30, 255],
+                [10, 20, 30, 255],
+                [10, 20, 30, 128],
+                [10, 20, 30, 0],
+            ],
+            false,
+            true,
+            false,
+        );
+        let res = run(b, t, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Masked);
+        assert!(res.material.opacity_mask);
+
+        // bAlphaTexture with low/partial alpha -> Translucent.
+        let mut b = Builder::default();
+        let t = b.texture_quad(
+            "GhostAlpha",
+            [
+                [0, 200, 100, 56],
+                [0, 200, 100, 56],
+                [0, 0, 0, 0],
+                [0, 0, 0, 0],
+            ],
+            false,
+            true,
+            false,
+        );
+        let res = run(b, t, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Translucent);
+        assert!(!res.material.opacity_mask);
+    }
+
+    #[test]
+    fn combiner_is_opaque_and_add_with_mask_modulates_material1() {
+        let mut b = Builder::default();
+        let env = b.texture_quad("Env", [[100, 100, 200, 255]; 4], false, true, false);
+        let diff = b.texture_quad(
+            "Diff",
+            [
+                [200, 100, 50, 0],
+                [20, 40, 60, 128],
+                [20, 40, 60, 128],
+                [20, 40, 60, 128],
+            ],
+            false,
+            true,
+            true,
+        );
+        let p = [
+            b.obj("Material1", env),
+            b.obj("Material2", diff),
+            b.obj("Mask", diff),
+            b.byte("CombineOperation", 6), // CO_Add_With_Mask_Modulation
+        ];
+        let k = b.mat("Combiner", "SpecComb", &p);
+        let res = run(b, k, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Opaque);
+        assert!(!res.material.two_sided);
+        assert!(!res.material.opacity_mask);
+        let dtex = res.diffuse.as_ref().unwrap();
+        assert!(!dtex.alpha_texture);
+        assert!(!dtex.masked);
+        assert!(!dtex.two_sided);
+
+        let px = &dtex.base().unwrap().pixels;
+        assert_eq!(&px[0..4], &[200, 100, 50, 0]);
+        assert!((69..=71).contains(&px[4]), "px1 R={}", px[4]);
+        assert!((89..=91).contains(&px[5]), "px1 G={}", px[5]);
+        assert!((159..=161).contains(&px[6]), "px1 B={}", px[6]);
+        assert_eq!(px[7], 128);
+
+        // Missing Material1 fallback (e.g. unresolved external TexEnvMap) must still stay Opaque.
+        let mut b = Builder::default();
+        let head = b.texture_quad("Head", [[180, 120, 90, 0]; 4], false, true, true);
+        let p = [
+            b.obj("Material2", head),
+            b.obj("Mask", head),
+            b.byte("CombineOperation", 6),
+        ];
+        let k = b.mat("Combiner", "HeadComb", &p);
+        let res = run(b, k, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Opaque);
+        assert!(!res.material.two_sided);
+        let dtex = res.diffuse.as_ref().unwrap();
+        assert!(!dtex.alpha_texture);
+        assert!(!dtex.two_sided);
+
+        // Combiner honours mesh-section PolyFlags, clears self-illum glow from children,
+        // and still supplies its composited alpha to an enclosing FinalBlend(AlphaTest).
+        let mut b = Builder::default();
+        let glow = b.texture_quad("Glow", [[10, 20, 30, 255]; 4], false, true, false);
+        let sh_p = [b.obj("SelfIllumination", glow)];
+        let sh = b.mat("Shader", "SelfIllumChild", &sh_p);
+        let m2 = b.texture_quad(
+            "Base",
+            [
+                [50, 60, 70, 255],
+                [50, 60, 70, 0],
+                [50, 60, 70, 255],
+                [50, 60, 70, 0],
+            ],
+            false,
+            false,
+            false,
+        );
+        let k_p = [
+            b.obj("Material1", sh),
+            b.obj("Material2", m2),
+            b.obj("Mask", m2),
+            b.byte("CombineOperation", 6),
+        ];
+        let k = b.mat("Combiner", "Comb", &k_p);
+        let fb_p = [
+            b.obj("Material", k),
+            b.byte("FrameBufferBlending", 2),
+            b.flag("AlphaTest", true),
+        ];
+        let fb = b.mat("FinalBlend", "FB", &fb_p);
+        let mut r = b.finish();
+        let comb_res = resolve_ue2_material(
+            None,
+            (k - 1) as usize,
+            &mut r,
+            crate::ir::material::PF_TRANSLUCENT | PF_TWO_SIDED,
+        )
+        .unwrap();
+        assert_eq!(comb_res.material.blend_mode, BlendMode::Translucent);
+        assert!(comb_res.material.two_sided);
+        assert!(!comb_res.material.unlit);
+        assert_eq!(comb_res.material.emissive_color, [0.0, 0.0, 0.0, 1.0]);
+
+        let fb_res = resolve_ue2_material(None, (fb - 1) as usize, &mut r, 0).unwrap();
+        assert_eq!(fb_res.material.blend_mode, BlendMode::Masked);
+        assert!(fb_res.material.opacity_mask);
+        let fdiffuse = fb_res.diffuse.unwrap();
+        let fpx = &fdiffuse.base().unwrap().pixels;
+        assert_eq!(fpx[3], 255);
+        assert_eq!(fpx[7], 0);
     }
 }

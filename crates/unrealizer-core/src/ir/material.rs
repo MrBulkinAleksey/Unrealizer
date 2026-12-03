@@ -215,6 +215,66 @@ pub fn blend_mode_from_poly_flags(flags: u32) -> BlendMode {
     }
 }
 
+/// Classify a UE2 `UTexture` whose `bAlphaTexture` flag is true (and `bMasked` is false).
+///
+/// Bare UE2 `UTexture`s with `bAlphaTexture = true` always write depth (`ZWrite = true`)
+/// and alpha-test transparent holes (`AlphaTest = true`). Since glTF and the viewport have
+/// no combined depth-writing alpha-test + blend mode:
+/// - All texels effectively opaque (`min >= 250`) -> `BlendMode::Opaque`.
+/// - At least half of visible texels (`a >= 16`) are effectively opaque (`a >= 240`) ->
+///   `BlendMode::Masked` (preserves depth sorting on solid bodies with cutout hair/lace/fins).
+/// - Otherwise (genuinely semi-transparent ghosts/glass/decals, or missing mip pixels) ->
+///   `BlendMode::Translucent`.
+pub fn classify_alpha_texture(texture: &IrTexture) -> BlendMode {
+    let Some(mip) = texture.base() else {
+        return BlendMode::Translucent;
+    };
+    if mip.pixels.len() < 4 {
+        return BlendMode::Translucent;
+    }
+    let mut min_a = u8::MAX;
+    let mut visible = 0u64;
+    let mut opaque = 0u64;
+    for px in mip.pixels.chunks_exact(4) {
+        let a = px[3];
+        if a < min_a {
+            min_a = a;
+        }
+        if a >= 16 {
+            visible += 1;
+            if a >= 240 {
+                opaque += 1;
+            }
+        }
+    }
+    if min_a >= 250 {
+        BlendMode::Opaque
+    } else if visible > 0 && opaque * 2 >= visible {
+        BlendMode::Masked
+    } else {
+        BlendMode::Translucent
+    }
+}
+
+/// Resolve the canonical [`BlendMode`] for a legacy UE1/UE2 surface from its
+/// `PolyFlags` and base texture flags (`masked`, `alpha_texture`).
+pub fn legacy_blend_mode(base_texture: Option<&IrTexture>, flags: u32) -> BlendMode {
+    let mode = blend_mode_from_poly_flags(flags);
+    if mode != BlendMode::Opaque {
+        return mode;
+    }
+    let Some(tex) = base_texture else {
+        return BlendMode::Opaque;
+    };
+    if tex.masked {
+        BlendMode::Masked
+    } else if tex.alpha_texture {
+        classify_alpha_texture(tex)
+    } else {
+        BlendMode::Opaque
+    }
+}
+
 /// Best-effort translation from a legacy fixed-function/combiner material into
 /// PBR-ish canonical form. Returns defaults with a fidelity note when source
 /// data is missing; never fails on missing data.
@@ -229,10 +289,11 @@ pub fn translate_legacy_to_pbr(
     let mut material = IrMaterial::new(name);
     material.source_name = name.to_string();
 
-    let (tex_masked, tex_alpha, tex_two_sided) = base_texture
-        .as_ref()
-        .map(|t| (t.masked, t.alpha_texture, t.two_sided))
-        .unwrap_or_default();
+    material.blend_mode = legacy_blend_mode(base_texture.as_ref(), flags);
+    if material.blend_mode == BlendMode::Masked {
+        material.opacity_mask = true;
+    }
+    let tex_two_sided = base_texture.as_ref().is_some_and(|t| t.two_sided);
 
     if let Some(tex) = base_texture {
         material.attach_ir_texture(MaterialTextureRole::BaseColor, &tex);
@@ -250,17 +311,6 @@ pub fn translate_legacy_to_pbr(
         material.emissive_color = [1.0, 1.0, 1.0, 1.0];
     }
 
-    material.blend_mode = blend_mode_from_poly_flags(flags);
-    if material.blend_mode == BlendMode::Opaque {
-        if tex_masked {
-            material.blend_mode = BlendMode::Masked;
-        } else if tex_alpha {
-            material.blend_mode = BlendMode::Translucent;
-        }
-    }
-    if material.blend_mode == BlendMode::Masked {
-        material.opacity_mask = true;
-    }
     material.two_sided = two_sided || flags & PF_TWO_SIDED != 0 || tex_two_sided;
     material.unlit = flags & PF_UNLIT != 0;
     material.note("roughness defaulted to 0.8");
@@ -310,5 +360,102 @@ mod tests {
         let m = translate_legacy_to_pbr("LegacyMat", None, None, None, 0, false);
         assert_eq!(m.blend_mode, BlendMode::Opaque);
         assert!(m.fidelity_note.is_some());
+    }
+
+    fn make_rgba_tex(pixels: &[[u8; 4]], alpha_texture: bool) -> IrTexture {
+        use crate::ir::IrTextureMip;
+        let mut tex = IrTexture::new("T");
+        tex.alpha_texture = alpha_texture;
+        let flat: Vec<u8> = pixels.iter().flatten().copied().collect();
+        tex.push_mip(IrTextureMip::new(pixels.len() as u32, 1, flat).unwrap())
+            .unwrap();
+        tex
+    }
+
+    #[test]
+    fn classify_alpha_texture_handles_opaque_cutout_and_translucent() {
+        let all_opaque = make_rgba_tex(&[[10, 20, 30, 255]; 4], true);
+        assert_eq!(classify_alpha_texture(&all_opaque), BlendMode::Opaque);
+
+        let near_opaque = make_rgba_tex(&[[10, 20, 30, 250]; 4], true);
+        assert_eq!(classify_alpha_texture(&near_opaque), BlendMode::Opaque);
+
+        // Cutout hair/lace: solid opaque body + alpha=0 holes + minor soft fringe.
+        let cutout = make_rgba_tex(
+            &[
+                [10, 20, 30, 255],
+                [10, 20, 30, 255],
+                [10, 20, 30, 128],
+                [10, 20, 30, 0],
+            ],
+            true,
+        );
+        assert_eq!(classify_alpha_texture(&cutout), BlendMode::Masked);
+
+        // Ghost/glass: no opaque texels, only partial alpha.
+        let ghost = make_rgba_tex(&[[0, 200, 100, 56], [0, 0, 0, 0]], true);
+        assert_eq!(classify_alpha_texture(&ghost), BlendMode::Translucent);
+
+        // No mips falls back safely to Translucent.
+        let empty = IrTexture::new("Empty");
+        assert_eq!(classify_alpha_texture(&empty), BlendMode::Translucent);
+
+        // Exact classification boundaries: 249 vs 250 min-alpha, 15 vs 16 visible cutoff,
+        // 50% opaque split, and all-invisible (a <= 15).
+        let bound_249 = make_rgba_tex(&[[10, 20, 30, 249], [10, 20, 30, 255]], true);
+        assert_eq!(classify_alpha_texture(&bound_249), BlendMode::Masked);
+
+        let ignore_15 = make_rgba_tex(
+            &[[10, 20, 30, 240], [10, 20, 30, 128], [10, 20, 30, 15]],
+            true,
+        );
+        // a=15 is below the visible threshold (<16); 1 of 2 visible texels is >=240 -> 50% Masked.
+        assert_eq!(classify_alpha_texture(&ignore_15), BlendMode::Masked);
+
+        let visible_16 = make_rgba_tex(
+            &[
+                [10, 20, 30, 240],
+                [10, 20, 30, 128],
+                [10, 20, 30, 16],
+                [10, 20, 30, 0],
+            ],
+            true,
+        );
+        // 3 visible texels (240, 128, 16), only 1 opaque (1/3 < 50%) -> Translucent.
+        assert_eq!(classify_alpha_texture(&visible_16), BlendMode::Translucent);
+
+        let all_invisible = make_rgba_tex(&[[0, 0, 0, 15], [0, 0, 0, 0]], true);
+        assert_eq!(
+            classify_alpha_texture(&all_invisible),
+            BlendMode::Translucent
+        );
+    }
+
+    #[test]
+    fn translate_legacy_to_pbr_classifies_alpha_texture_without_guessing_opaque_textures() {
+        let opaque_alpha = make_rgba_tex(&[[10, 20, 30, 255]; 4], true);
+        let m_opaque = translate_legacy_to_pbr("O", Some(opaque_alpha), None, None, 0, false);
+        assert_eq!(m_opaque.blend_mode, BlendMode::Opaque);
+        assert!(!m_opaque.opacity_mask);
+
+        let cutout = make_rgba_tex(&[[10, 20, 30, 255], [10, 20, 30, 0]], true);
+        let m_cutout = translate_legacy_to_pbr("C", Some(cutout), None, None, 0, false);
+        assert_eq!(m_cutout.blend_mode, BlendMode::Masked);
+        assert!(m_cutout.opacity_mask);
+
+        let ghost = make_rgba_tex(&[[10, 20, 30, 56], [10, 20, 30, 0]], true);
+        let m_ghost = translate_legacy_to_pbr("G", Some(ghost), None, None, 0, false);
+        assert_eq!(m_ghost.blend_mode, BlendMode::Translucent);
+        assert!(!m_ghost.opacity_mask);
+
+        // Explicit PF_TRANSLUCENT overrides bAlphaTexture cutout classification.
+        let cutout2 = make_rgba_tex(&[[10, 20, 30, 255], [10, 20, 30, 0]], true);
+        let m_pf = translate_legacy_to_pbr("P", Some(cutout2), None, None, PF_TRANSLUCENT, false);
+        assert_eq!(m_pf.blend_mode, BlendMode::Translucent);
+
+        // Gloss-in-alpha without bAlphaTexture must stay Opaque.
+        let gloss = make_rgba_tex(&[[10, 20, 30, 0]; 4], false);
+        let m_gloss = translate_legacy_to_pbr("S", Some(gloss), None, None, 0, false);
+        assert_eq!(m_gloss.blend_mode, BlendMode::Opaque);
     }
 }
