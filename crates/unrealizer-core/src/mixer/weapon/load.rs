@@ -213,10 +213,59 @@ pub fn load_mesh(
             data,
             Some(&export.object_name),
         )?,
+        (EngineGeneration::Ue4 | EngineGeneration::Ue5, "SkeletalMesh") => {
+            crate::convert::character::load_ue45_closure(
+                CharacterSource::Ue45Package {
+                    path: display,
+                    package_name,
+                    object_name: Some(name.into()),
+                },
+                path,
+                Some(&export.object_name),
+            )?
+        }
+        (EngineGeneration::Ue4 | EngineGeneration::Ue5, "StaticMesh") => {
+            let lp = crate::archive::LoadedPackage::open(path)?;
+            let idx = lp
+                .package
+                .exports
+                .iter()
+                .position(|e| {
+                    e.object_name.eq_ignore_ascii_case(&export.object_name)
+                        && export_class_name(&lp.package, e) == "StaticMesh"
+                })
+                .ok_or_else(|| ParseError::MissingExport { name: name.into() })?;
+            let mut mesh = crate::assets::ue45::static_mesh::read_static_mesh(
+                &lp.package,
+                &lp.package.exports[idx],
+                &lp.data,
+                lp.bulk.as_deref(),
+            )?;
+            let mut ch = IrCharacter::new(mesh.name.clone());
+            ch.skeleton.add_bone(IrBone::new("root", -1));
+            for v in &mut mesh.vertices {
+                if v.influences.is_empty() {
+                    v.influences = vec![IrInfluence {
+                        bone: 0,
+                        weight: 1.0,
+                    }];
+                }
+            }
+            ch.mesh = mesh;
+            ch.sync_mesh_skeleton();
+            CharacterClosure::new(
+                CharacterSource::Ue45Package {
+                    path: display,
+                    package_name,
+                    object_name: Some(name.into()),
+                },
+                ch,
+            )
+        }
         (generation, class) => {
             return Err(ParseError::Unsupported(format!(
                 "{name} is a {generation} {class}; weapon meshes load from UE1 LodMesh/Mesh, \
-                 UE2 SkeletalMesh/StaticMesh and UE3 SkeletalMesh"
+                 UE2 SkeletalMesh/StaticMesh, UE3 SkeletalMesh, and UE4/UE5 SkeletalMesh/StaticMesh"
             )))
         }
     };
@@ -304,6 +353,25 @@ pub fn load_weapon(id: &str, r: &WeaponSourceRef) -> Result<LoadedWeapon> {
         (None, Some(d)) => {
             let object = view_mesh(&pkg, &data, &r.package, d, r.view, &mut search)?;
             load_object_mesh((&pkg, &data, &r.package), &object, &r.skins, &search)?
+        }
+        (None, None)
+            if matches!(
+                pkg.header.generation,
+                EngineGeneration::Ue4 | EngineGeneration::Ue5
+            ) =>
+        {
+            const MESH_CLASSES: [&str; 2] = ["SkeletalMesh", "StaticMesh"];
+            let export = pkg
+                .exports
+                .iter()
+                .find(|e| MESH_CLASSES.contains(&export_class_name(&pkg, e).as_str()))
+                .ok_or_else(|| {
+                    ParseError::Unsupported(format!(
+                        "weapon source `{id}` ({}) has no SkeletalMesh or StaticMesh export",
+                        r.package.display()
+                    ))
+                })?;
+            load_mesh(&pkg, &data, &r.package, &export.object_name, &r.skins)?
         }
         (None, None) => {
             return Err(ParseError::Unsupported(format!(
@@ -474,4 +542,44 @@ fn weapon_class_info(
         }
     }
     info
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_ue4_skeletal_mesh_as_weapon_source() {
+        let Some(uasset) = crate::test_support::test_asset(
+            env!("CARGO_MANIFEST_DIR"),
+            "ue4/cooked/CodeVein/SK_Inner_Female1.uasset",
+        ) else {
+            return;
+        };
+        struct VerGuard {
+            _lock: std::sync::MutexGuard<'static, ()>,
+            prev: Option<crate::package::ue_version::UeVersion>,
+        }
+        impl Drop for VerGuard {
+            fn drop(&mut self) {
+                crate::package::ue_version::set_default(self.prev);
+            }
+        }
+        let _guard = VerGuard {
+            _lock: crate::package::ue_version::test_lock(),
+            prev: crate::package::ue_version::default_version(),
+        };
+        crate::package::ue_version::set_default(Some(crate::package::ue_version::ue(4, 18)));
+        let loaded = load_weapon(
+            "cv",
+            &WeaponSourceRef {
+                package: uasset,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mesh = &loaded.closure.character.mesh;
+        assert!(!mesh.vertices.is_empty());
+        assert!(!mesh.indices.is_empty());
+    }
 }

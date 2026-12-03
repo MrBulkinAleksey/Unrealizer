@@ -1363,7 +1363,7 @@ impl ScriptEditor {
                                 title = b.path.as_ref().map(|p| file_name(p)).unwrap_or(title);
                             }
                             if b.dirty() {
-                                title.push_str(" ●");
+                                title.push_str(" •");
                             }
                             if b.read_only() {
                                 title = format!("🔒 {title}");
@@ -1539,6 +1539,9 @@ impl ScriptEditor {
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            // Open in the middle, clear of the menu bar.
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .default_width(420.0)
             .show(ctx, |ui| {
                 ui.label("What do you want to make?");
@@ -1609,6 +1612,9 @@ impl ScriptEditor {
         egui::Window::new("Register your package")
             .collapsible(false)
             .resizable(false)
+            // Open in the middle, clear of the menu bar.
+            .pivot(egui::Align2::CENTER_CENTER)
+            .default_pos(ctx.content_rect().center())
             .show(ctx, |ui| {
                 ui.label(format!(
                     "The compiler only builds packages listed in {}. Add this line to its [{}] section?",

@@ -238,7 +238,8 @@ fn run_in(a: &PrintArgs, json: bool, work: &Path) -> anyhow::Result<()> {
                 skins: a.skins.clone(),
             },
             work,
-        )?
+        )
+        .map_err(|e| super::explain_missing_asset(e, &a.input))?
     };
 
     if a.list_anims {

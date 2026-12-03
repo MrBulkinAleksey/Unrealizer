@@ -36,3 +36,37 @@ pub fn open_package(
     unrealizer_core::diagnose::open_package(path)
         .map_err(|problem| anyhow::anyhow!("can't open {}: {problem}", path.display()))
 }
+
+/// A command found none of the asset it works on, which usually means it is
+/// the wrong command for this file. Swap the parser's wording ("invalid data
+/// at offset 0: no SkeletalMesh export...") for what the package does hold
+/// and where to find the command that fits. Other errors pass through.
+pub fn explain_missing_asset(err: anyhow::Error, source: &std::path::Path) -> anyhow::Error {
+    use unrealizer_core::error::ParseError;
+    let missing = err.chain().find_map(|cause| match cause.downcast_ref() {
+        Some(ParseError::InvalidData { offset: 0, message }) if message.starts_with("no ") => {
+            Some(message.clone())
+        }
+        Some(e @ ParseError::MissingExport { .. }) => Some(e.to_string()),
+        _ => None,
+    });
+    let Some(missing) = missing else {
+        return err;
+    };
+    let file = source
+        .file_name()
+        .unwrap_or(source.as_os_str())
+        .to_string_lossy();
+    let holds = match open_package(source) {
+        Ok((pkg, _)) => format!(
+            " (it holds {})",
+            unrealizer_core::diagnose::PackageContents::of(&pkg).describe()
+        ),
+        Err(_) => String::new(),
+    };
+    anyhow::anyhow!(
+        "{file}: {missing}{holds}.\n  What to do: Run `unrealizer scan {}` to see what it \
+         holds and the command for each asset.",
+        source.display()
+    )
+}

@@ -9,10 +9,13 @@ use super::aes_key::AesKey;
 use super::iostore::{ChunkId, IoStore};
 use super::pak::PakFile;
 use crate::error::{ParseError, Result};
-use crate::package::zen::{is_zen_package, parse_zen, ScriptObjects};
+use crate::package::zen::{
+    is_zen_package, parse_zen, parse_zen_with_resolver, ScriptObjects, ZenImportResolver,
+};
 use crate::package::Package;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 enum Archive {
     Pak(PakFile),
@@ -76,6 +79,14 @@ pub struct GameFiles {
     /// Lower-cased path -> entry.
     entries: BTreeMap<String, VfsEntry>,
     pub script_objects: Option<ScriptObjects>,
+    /// PackageId -> Unreal mount path (e.g. `/Game/Meshes/SM_Box`).
+    package_paths_by_id: HashMap<u64, String>,
+    /// PackageId -> imported PackageIds (from IoStore `CONTAINER_HEADER`).
+    package_imports_by_id: HashMap<u64, Vec<u64>>,
+    /// PackageId -> `(archive_idx, ChunkId)` for fast on-demand Zen header reads.
+    io_chunks_by_pkg: HashMap<u64, (usize, ChunkId)>,
+    /// Cached `PackageId -> (PublicExportHash -> ExportName)` table.
+    zen_export_names_cache: Mutex<HashMap<u64, HashMap<u64, String>>>,
     /// Archives that could not be opened, with the reason.
     pub skipped: Vec<(PathBuf, String)>,
 }
@@ -127,6 +138,10 @@ impl GameFiles {
             archives: Vec::new(),
             entries: BTreeMap::new(),
             script_objects: None,
+            package_paths_by_id: HashMap::new(),
+            package_imports_by_id: HashMap::new(),
+            io_chunks_by_pkg: HashMap::new(),
+            zen_export_names_cache: Mutex::new(HashMap::new()),
             skipped: Vec::new(),
         };
         for f in files {
@@ -171,7 +186,23 @@ impl GameFiles {
         match &a {
             Archive::Pak(p) => p.entries.iter().for_each(|e| add(&e.name, e.size)),
             Archive::Io(s) => {
-                s.entries.iter().for_each(|e| add(&e.name, e.size));
+                for e in &s.entries {
+                    add(&e.name, e.size);
+                    if e.chunk.kind == ChunkId::EXPORT_BUNDLE_DATA {
+                        let mount_pkg = vfs_path_to_game_package(&e.name);
+                        self.package_paths_by_id.insert(e.chunk.id, mount_pkg);
+                        self.io_chunks_by_pkg.insert(e.chunk.id, (idx, e.chunk));
+                    }
+                }
+                if let Some(hdr) = s.container_header() {
+                    for (pid, deps) in hdr.imported_packages {
+                        if !deps.is_empty() {
+                            self.package_imports_by_id.insert(pid, deps);
+                        } else {
+                            self.package_imports_by_id.entry(pid).or_default();
+                        }
+                    }
+                }
                 let global = ChunkId {
                     id: 0,
                     index: 0,
@@ -288,7 +319,22 @@ impl GameFiles {
             .ok();
         let mut data = self.read(&entry.path)?;
         if is_zen_package(&data) {
-            let z = parse_zen(&data, self.script_objects.as_ref())?;
+            let pkg_id = match &self.archives[entry.archive].1 {
+                Archive::Io(s) => s.find(&entry.path).map(|e| e.chunk.id),
+                _ => None,
+            };
+            let imported_ids = pkg_id
+                .and_then(|id| self.package_imports_by_id.get(&id))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let resolve_export =
+                |target_pid: u64, pub_hash: u64| self.resolve_zen_export_name(target_pid, pub_hash);
+            let resolver = ZenImportResolver {
+                imported_package_ids: imported_ids,
+                package_paths: &self.package_paths_by_id,
+                resolve_export: &resolve_export,
+            };
+            let z = parse_zen_with_resolver(&data, self.script_objects.as_ref(), Some(&resolver))?;
             return Ok(LoadedPackage {
                 path: entry.path,
                 package: z.package,
@@ -310,6 +356,106 @@ impl GameFiles {
             legacy_offset_delta: 0,
             zen: false,
         })
+    }
+
+    fn resolve_zen_export_name(&self, pkg_id: u64, pub_hash: u64) -> Option<String> {
+        {
+            let cache = self
+                .zen_export_names_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(map) = cache.get(&pkg_id) {
+                return map.get(&pub_hash).cloned();
+            }
+        }
+        let mut map = HashMap::new();
+        if let Some(&(arch_idx, chunk)) = self.io_chunks_by_pkg.get(&pkg_id) {
+            if let Some((_, Archive::Io(store))) = self.archives.get(arch_idx) {
+                if let Ok(bytes) = store.read_chunk(&chunk) {
+                    if let Ok(z) = parse_zen(&bytes, self.script_objects.as_ref()) {
+                        for (hash, export) in
+                            z.public_export_hashes.into_iter().zip(&z.package.exports)
+                        {
+                            if hash != 0 {
+                                map.insert(hash, export.object_name.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let found = map.get(&pub_hash).cloned();
+        let mut cache = self
+            .zen_export_names_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.insert(pkg_id, map);
+        found
+    }
+
+    /// World Partition `__ExternalActors__` / `_Generated_` `.uasset` cell
+    /// paths for `map_path` (capped at 4096 files).
+    pub fn external_actor_packages(&self, map_path: &str) -> Vec<&str> {
+        const MAX_WP_PACKAGES: usize = 4096;
+        let Some(prefix) = crate::assets::ue45::level::external_actor_prefix_for_map(map_path)
+        else {
+            return Vec::new();
+        };
+        let norm = prefix.trim_start_matches('/').to_ascii_lowercase();
+        let mut prefixes = vec![norm.clone()];
+        let gen_prefix = map_path
+            .replace('\\', "/")
+            .trim_start_matches('/')
+            .to_ascii_lowercase();
+        if let Some(stem) = gen_prefix.strip_suffix(".umap") {
+            prefixes.push(format!("{stem}/_generated_/"));
+        }
+        let mut candidates = prefixes.clone();
+        for p in &prefixes {
+            candidates.extend(virtual_mount_candidates(p));
+        }
+        self.entries
+            .values()
+            .filter(|e| {
+                let low = e.path.to_ascii_lowercase();
+                low.ends_with(".uasset")
+                    && candidates
+                        .iter()
+                        .any(|c| low.starts_with(c.as_str()) || low.contains(&format!("/{c}")))
+            })
+            .take(MAX_WP_PACKAGES)
+            .map(|e| e.path.as_str())
+            .collect()
+    }
+}
+
+fn vfs_path_to_game_package(path: &str) -> String {
+    let clean = path.replace('\\', "/");
+    let stem = clean.rsplit_once('.').map_or(clean.as_str(), |(s, _)| s);
+    let low = stem.to_ascii_lowercase();
+    if let Some(pos) = low.find("/plugins/") {
+        if let Some(c_pos) = low[pos..].find("/content/") {
+            let plugin_part = &stem[pos + 9..pos + c_pos];
+            let plugin_name = plugin_part.rsplit('/').next().unwrap_or(plugin_part);
+            let rel = &stem[pos + c_pos + 9..];
+            return format!("/{plugin_name}/{rel}");
+        }
+    }
+    if let Some(pos) = low.find("/content/") {
+        let prefix = &low[..pos];
+        let rel = &stem[pos + 9..];
+        if prefix == "engine" || prefix.ends_with("/engine") {
+            return format!("/Engine/{rel}");
+        }
+        return format!("/Game/{rel}");
+    }
+    if low.starts_with("content/") {
+        return format!("/Game/{}", &stem[8..]);
+    }
+    if stem.starts_with('/') {
+        stem.to_string()
+    } else {
+        format!("/{stem}")
     }
 }
 
@@ -391,8 +537,27 @@ mod tests {
             archives: Vec::new(),
             entries,
             script_objects: None,
+            package_paths_by_id: HashMap::new(),
+            package_imports_by_id: HashMap::new(),
+            io_chunks_by_pkg: HashMap::new(),
+            zen_export_names_cache: Mutex::new(HashMap::new()),
             skipped: Vec::new(),
         }
+    }
+
+    #[test]
+    fn finds_world_partition_external_actors() {
+        let vfs = test_vfs(&[
+            "MyGame/Content/Maps/OpenWorld.umap",
+            "MyGame/Content/__ExternalActors__/Maps/OpenWorld/0/AB/12345.uasset",
+            "MyGame/Content/__ExternalActors__/Maps/OtherMap/0/00/99999.uasset",
+            "MyGame/Content/__ExternalActors__/Maps/OpenWorld/0/AB/12345.uexp",
+        ]);
+        let found = vfs.external_actor_packages("/Game/Maps/OpenWorld.umap");
+        assert_eq!(
+            found,
+            vec!["MyGame/Content/__ExternalActors__/Maps/OpenWorld/0/AB/12345.uasset"]
+        );
     }
 
     #[test]

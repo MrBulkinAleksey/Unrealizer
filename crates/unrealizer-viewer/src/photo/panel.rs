@@ -415,7 +415,21 @@ impl PhotoPanel {
         viewport: &mut Viewport,
         player: &AnimPlayer,
     ) -> Vec<PhotoEvent> {
-        let mut events = Vec::new();
+        self.settings_ui(ui, scene, viewport, player);
+        ui.add_space(6.0);
+        ui.separator();
+        self.actions_ui(ui, frame, scene, viewport, player)
+    }
+
+    /// The look, output, camera, pose, background, lighting and effects
+    /// controls: everything but the buttons that act on them.
+    pub fn settings_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        scene: &Scene,
+        viewport: &mut Viewport,
+        player: &AnimPlayer,
+    ) {
         let ctx = ui.ctx().clone();
         ui.label(
             RichText::new(
@@ -793,9 +807,21 @@ impl PhotoPanel {
                     s.overlays.remove(i);
                 }
             });
+    }
 
-        ui.add_space(6.0);
-        ui.separator();
+    /// Where to save, the Render button and the recipe row. Apart from
+    /// [`Self::settings_ui`] so a host can keep them on screen while the
+    /// settings scroll.
+    pub fn actions_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        frame: &eframe::Frame,
+        scene: &Scene,
+        viewport: &mut Viewport,
+        player: &AnimPlayer,
+    ) -> Vec<PhotoEvent> {
+        let mut events = Vec::new();
+        let ctx = ui.ctx().clone();
         ui.horizontal(|ui| {
             ui.label("Save to");
             ui.add(egui::TextEdit::singleline(&mut self.output).desired_width(f32::INFINITY));

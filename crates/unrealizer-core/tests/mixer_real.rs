@@ -95,10 +95,7 @@ fn head_swap_between_ut2004_characters() {
     let recipe = MixRecipe {
         name: "EgyptHeadMerc".into(),
         base: "merc".into(),
-        parts: vec![PartPick {
-            source: "egypt".into(),
-            regions: vec![BodyRegion::Head],
-        }],
+        parts: vec![PartPick::new("egypt", vec![BodyRegion::Head])],
         sources: BTreeMap::new(),
     };
     let sources = HashMap::from([
@@ -156,10 +153,7 @@ fn ut2004_body_rebinds_onto_ue5_skeleton() {
     let recipe = MixRecipe {
         name: "MercOnUe5".into(),
         base: "ue5".into(),
-        parts: vec![PartPick {
-            source: "merc".into(),
-            regions: BodyRegion::ALL.to_vec(),
-        }],
+        parts: vec![PartPick::new("merc", BodyRegion::ALL.to_vec())],
         sources: BTreeMap::new(),
     };
     let sources = HashMap::from([

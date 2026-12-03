@@ -22,7 +22,7 @@ const PSK_VERSION: u32 = 20100422;
 /// A wedge's position bits and (bone, weight bits) list: wedges with equal keys share a point.
 type PointKey = (Vec<u32>, Vec<(u32, u32)>);
 
-fn chunk(out: &mut Vec<u8>, id: &str, size: usize, count: usize) {
+pub(crate) fn chunk(out: &mut Vec<u8>, id: &str, size: usize, count: usize) {
     let mut name = [0u8; 20];
     name[..id.len()].copy_from_slice(id.as_bytes());
     out.extend_from_slice(&name);
@@ -31,7 +31,7 @@ fn chunk(out: &mut Vec<u8>, id: &str, size: usize, count: usize) {
     out.extend_from_slice(&(count as i32).to_le_bytes());
 }
 
-fn fixed_name(out: &mut Vec<u8>, name: &str) {
+pub(crate) fn fixed_name(out: &mut Vec<u8>, name: &str) {
     let mut buf = [0u8; 64];
     let bytes = name.as_bytes();
     let n = bytes.len().min(63);
@@ -39,7 +39,7 @@ fn fixed_name(out: &mut Vec<u8>, name: &str) {
     out.extend_from_slice(&buf);
 }
 
-fn f32s(out: &mut Vec<u8>, v: &[f32]) {
+pub(crate) fn f32s(out: &mut Vec<u8>, v: &[f32]) {
     for x in v {
         out.extend_from_slice(&x.to_le_bytes());
     }

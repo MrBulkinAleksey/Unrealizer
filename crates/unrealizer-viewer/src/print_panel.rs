@@ -349,7 +349,7 @@ impl PrintPanel {
     fn form(&mut self, ui: &mut egui::Ui, actions: &mut Vec<PrintAction>) {
         let ctx = ui.ctx().clone();
         let Some(source) = &self.source else {
-            ui.label("Open a character, weapon or mesh first, then choose File → 3D Print.");
+            ui.label("Open a character, weapon or mesh first, then choose File › 3D Print.");
             return;
         };
         let title = source.asset.clone().unwrap_or_else(|| {

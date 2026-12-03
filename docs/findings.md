@@ -612,3 +612,28 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **glTF 2.0 animation channels (`viewer/src/loaders.rs`, `viewer/src/anim.rs`)**:
   - `CUBICSPLINE` glTF samplers store 3 entries per keyframe (`[in_tangent, value, out_tangent]`); extracting index `1` of each 3-element chunk prevents tangents from corrupting joint poses, and `STEP` samplers hold key `a` without linear/slerp blending. `safe_quat` returns `Quat::IDENTITY` for non-finite or zero-length quaternions.
 
+## v0.3 Refinements: Viewer Mixing, Richer UT2004 Maps, Playable Installs & Newer UE5 (2026-12-03)
+
+- **Portable recipes & part nudging (`recipe_file.rs`, `mixer/`, `viewer/src/builder.rs`, `viewer/src/weapon_builder.rs`)**:
+  - `RecipeFile` rewrites paths under detected `GameInstall.root` entries into `<game>:<rel>` portable references (`relativize_paths`), rejecting `..` traversal or drive prefixes on `resolve_paths`.
+  - Character (`PartNudge`: `offset`, `rotation`, `scale`) and Weapon (`WeaponPartPick` + `Body` mount propagation) nudges apply live with a 150ms debounce while preserving the 3D viewer camera orbit.
+- **Richer UT2004 maps (`assets/level.rs`, `convert/map.rs`, `ir/math.rs`)**:
+  - Terrain layers honour `Rotation`, `Inverted`, `EdgeTurnBitmap`, `bHidden`, `UPan`/`VPan`/`TextureRotation`/`TextureMapAxis` in local terrain space, and corner-aligned `AlphaMap` (using `ue_light_hsv_to_rgb` for legacy UE1/UE2 `Light` HSV `Brightness/Hue/Saturation` extraction and `ELightEffect` `8/12/19/21`).
+  - `SkeletalMeshActor` and placed meshes apply `Scale * RotOrigin * (pos - Origin)`, and Mover brushes preserve external `Skins`/`MultiSkins` & `SlotTable::poly_flags`.
+- **UT2004 `.psa` export, playable installs & `ucc make` safety (`export/psa.rs`, `games/ut2004.rs`, `script/compile.rs`, `assets/ue2/mesh.rs`)**:
+  - ActorX `.psa` export writes `ANIMHEAD`, 120B `BONENAMES` (bone 0 `ParentIndex = 0`), 168B `ANIMINFO`, and 32B Y-mirrored `ANIMKEYS` (`last_time * rate` frame count lower bound). UT2004 import scripts require `#exec ANIM DIGEST ANIM=... USERAWINFO VERBOSE` alongside `#exec ANIM IMPORT`.
+  - When `#exec MESHMAP SETTEXTURE` is emitted for each slot, `ucc make` sets `FMeshMaterial.TextureIndex` sequentially (`0..N-1`); `patch_compiled_skeletal_mesh_material_indices` remains an idempotent safety net using `export.serial_offset + reader_pos` (export-relative positions must be offset by `serial_offset`) for cases where all indices compile as zero.
+  - Verified in isolated sandbox `wine UCC.exe make` builds (`NightMerc.u`, `RocketCAR.u`, `TwinCAR.u`). `compile::plan` / `compile_package` block reserved stock UT2004/UE2 package names and non-Unrealizer `.u` overwrites, and `compile::run` backs up any existing `.u` before invoking `ucc make`.
+- **Newer UE5 readers (`assets/ue45/texture.rs`, `archive/iostore.rs`, `package/zen.rs`, `archive/vfs.rs`, `assets/ue45/level.rs`, `assets/ue45/acl.rs`)**:
+  - UE5.4+ `FTexturePlatformData` bit `1 << 29` (`bHasCpuCopy`) reads `FSharedImage` (`SizeX/Y/Z` `i32`, `EPixelFormat` `u8`, `GammaSpace` `u8`, `i64` byte length) before `FirstMipToSerialize` and falls back to decoding `FSharedImage` if 0 inline GPU mips are present (tested with synthetic UE5.4 buffers; real UE5.4+ sample assets are not yet in `test-assets/`).
+  - IoStore `FIoContainerHeader` parses `PackageIds` + `FFilePackageStoreEntry.ImportedPackages` (skipping the 4-byte `PackageCount` present in `version < 2` and `ExportCount`/`ExportBundleCount` 8 bytes in `version < 3`) and pairs with Zen `ImportedPublicExportHashes` + `GraphData` (`5.0-5.2`) in `ZenImportResolver` to turn `IndexKind::Package` into `(Package -> Object)` imports; CLI/Viewer map loading also traverses `__ExternalActors__/` and `_Generated_` World Partition cells.
+  - Pure-Rust inline ACL decoder (`ue45::acl`, ACL v2.0 `version == 7` `k_bit_rate_num_bits_v0` & v2.1 `version == 8..=10` `k_bit_rate_num_bits`, `track_type8::qvvf`) decodes default, constant (`quatf_full`, `quatf_drop_w_full`), and big-endian bit-packed single/multi-segment variable-rate tracks (`num_segments > 1` range-reduced + `bit_rate == 0` u48 constant-in-segment; validated on synthetic binary fixtures).
+
+## Viewer UI pitfalls found in the feature-freeze click-through (2026-12-03)
+
+- **egui side panels grow to fit their content (`viewer/src/app.rs`, `builder.rs`)**:
+  - A row sized as `available_width() - N` followed by widgets wider than `N` overflows the panel, the panel grows to fit, `available_width()` grows with it, and the panel runs away across the window. Lay such rows out right-to-left (`allocate_ui_with_layout` with a one-row height) so fixed widgets are placed first and the field takes the rest, and scroll panel content both ways so nothing can resize the panel.
+  - A plain `ui.horizontal` never wraps, so a toolbar wider than its panel pushes its last buttons out of sight; use `horizontal_wrapped`.
+- **Bundled egui fonts lack some symbols**: `🎛` (U+1F39B), `●` (U+25CF) and `→` (U+2192) draw as empty boxes; `⚙`, `•` and `›` exist. `crates/unrealizer-viewer/tests/ui_glyphs.rs` checks every non-ASCII character in the viewer source with `Fonts::has_glyph`.
+- **Restoring a stashed `Scene` keeps its pose**: the animation player resets on any scene revision change, so a scene put back after a preview must have its pose cleared (`set_pose(0, None)`) or the asset is frozen mid-animation under a bar that reads "Bind pose".
+- **Rust ignores SIGPIPE**: `unrealizer list pkg | head` panicked with "failed printing to stdout". The CLI restores `SIG_DFL` at the top of `main` (Unix only).
