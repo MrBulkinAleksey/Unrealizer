@@ -284,8 +284,13 @@ scaled along with the map. If a radius is randomized, the importer uses the
 midpoint of its range. Continuous loops use native Ambient Sound actors.
 With the UnrealizerKismet plugin enabled, intermittent emitters keep their
 pause ranges, weighted clips, and per-clip volume and pitch. The ambient
-import summary reports unresolved sources. Reverb volumes and Kismet-controlled
-ambient switches remain separate work.
+import summary reports unresolved sources.
+
+UT3 reverb brushes become native Audio Volumes with the source shape, priority,
+wet level and transition time. The importer resolves named presets to their
+corresponding Unreal Engine reverb assets and restores an authored default
+reverb on the world. The summary counts volumes with missing brushes or
+presets. Kismet-controlled ambient switches remain separate work.
 
 Supported UT3 acid surfaces export their source normal maps and waterfall
 mask under `liquids/`. The Unreal importer applies two scrolling normal

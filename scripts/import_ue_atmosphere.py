@@ -244,44 +244,11 @@ def _grade(volume, source, destination, name, blendable_priority):
         volume.add_or_update_blendable(material, 1.0)
 
 
-def _brush_volume(world, source, destination, blendable_priority):
-    positions, triangles, indices = [], [], {}
-    for polygon in source['brush_faces']:
-        face = []
-        for point in polygon:
-            key = tuple(point)
-            if key not in indices:
-                indices[key] = len(positions)
-                positions.append(unreal.Vector(*point))
-            face.append(indices[key])
-        triangles.extend(unreal.IntVector(face[0], face[i], face[i + 1])
-                         for i in range(1, len(face) - 1)
-                         if len({face[0], face[i], face[i + 1]}) == 3)
-    if not triangles:
-        return None
-    # UE3 BSP polygons use the conventional cross-product winding.
-    # Geometry Script's DynamicMesh uses the reversed cross product. Check
-    # the signed volume after actor transforms, which can mirror the brush.
-    origin = positions[0]
-    relative = [point - origin for point in positions]
-    dot, cross = unreal.MathLibrary.dot_vector_vector, unreal.MathLibrary.cross_vector_vector
-    signed_volume = math.fsum(dot(relative[t.x], cross(relative[t.y], relative[t.z])) for t in triangles)
-    if signed_volume > 0.0:
-        triangles = [unreal.IntVector(t.x, t.z, t.y) for t in triangles]
-    buffers = unreal.GeometryScriptSimpleMeshBuffers()
-    buffers.vertices = positions
-    buffers.triangles = triangles
-    mesh = unreal.DynamicMesh()
-    mesh.append_buffers_to_mesh(buffers)
-    options = unreal.GeometryScriptCreateNewVolumeFromMeshOptions()
-    options.volume_type = unreal.PostProcessVolume
-    options.auto_simplify = False
+def _brush_volume(world, source, destination, blendable_priority, create_brush_volume):
     label = f'UT3 Post Process {source["id"]}'
-    volume, *_ = unreal.GeometryScript_NewAssetUtils.create_new_volume_from_mesh(
-        mesh, world, unreal.Transform(), label, options)
+    volume = create_brush_volume(world, source['brush_faces'], label, unreal.PostProcessVolume)
     if volume is None:
-        raise RuntimeError(f'Could not rebuild UE3 post-process brush {source["id"]}')
-    volume.set_actor_label(label)
+        return None
     volume.set_editor_property('unbound', False)
     _grade(volume, source['post_process'], destination, f'M_UE3_SceneCurve_{source["id"]}', blendable_priority)
     return volume
@@ -366,7 +333,7 @@ return result;
     return material
 
 
-def import_atmosphere(editor, world, destination, height_fog, actors, *, world_scale=1.0):
+def import_atmosphere(editor, world, destination, height_fog, actors, create_brush_volume, *, world_scale=1.0):
     volumes = 0
     destination += '/Atmosphere'
     brushes = [actor for actor in actors if actor.get('post_process') and actor.get('brush_faces')]
@@ -379,7 +346,7 @@ def import_atmosphere(editor, world, destination, height_fog, actors, *, world_s
         dof = _depth_of_field_material(destination)
     for brush in brushes:
         source = brush['post_process']
-        volume = _brush_volume(world, brush, destination, ranks[source['priority']])
+        volume = _brush_volume(world, brush, destination, ranks[source['priority']], create_brush_volume)
         if volume is None:
             continue
         volumes += 1

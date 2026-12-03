@@ -199,9 +199,50 @@ pub struct IrMapActor {
     pub brush: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub post_process: Option<IrPostProcess>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reverb: Option<IrReverbVolume>,
     /// Brush faces in world-space Unreal units, including the actor transform.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub brush_faces: Vec<Vec<[f32; 3]>>,
+}
+
+/// UE3 acoustic brush settings. The preset name is retained for native UE
+/// import and for consumers that use a different reverb implementation.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct IrReverbVolume {
+    pub priority: f32,
+    pub enabled: bool,
+    pub settings: IrReverbSettings,
+}
+
+impl Default for IrReverbVolume {
+    fn default() -> Self {
+        Self {
+            priority: 0.0,
+            enabled: true,
+            settings: IrReverbSettings::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct IrReverbSettings {
+    pub preset: String,
+    pub apply: bool,
+    pub volume: f32,
+    pub fade_time: f32,
+}
+
+impl Default for IrReverbSettings {
+    fn default() -> Self {
+        // UT3's ReverbVolume and WorldInfo defaults.
+        Self {
+            preset: "REVERB_Default".into(),
+            apply: true,
+            volume: 0.5,
+            fade_time: 2.0,
+        }
+    }
 }
 
 /// Authored UE3 post processing inside a brush volume.
@@ -294,6 +335,7 @@ pub struct IrLevel {
     pub lights: Vec<IrLight>,
     pub map_actors: Vec<IrMapActor>,
     pub height_fog: Vec<IrHeightFog>,
+    pub default_reverb: Option<IrReverbSettings>,
 }
 
 /// UE1/UE2 `EPolyFlags` that matter for export.

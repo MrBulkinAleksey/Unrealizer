@@ -140,6 +140,46 @@ def _transparent_meshes(gltf):
             if any(primitive.get('material') in blended for primitive in mesh['primitives'])}
 
 
+def _create_brush_volume(world, polygons, label, volume_type):
+    positions, triangles, indices = [], [], {}
+    for polygon in polygons:
+        face = []
+        for point in polygon:
+            key = tuple(point)
+            if key not in indices:
+                indices[key] = len(positions)
+                positions.append(unreal.Vector(*point))
+            face.append(indices[key])
+        triangles.extend(unreal.IntVector(face[0], face[i], face[i + 1])
+                         for i in range(1, len(face) - 1)
+                         if len({face[0], face[i], face[i + 1]}) == 3)
+    if not triangles:
+        return None
+    # UE3 BSP polygons use the conventional cross-product winding.
+    # Geometry Script's DynamicMesh uses the reversed cross product. Check
+    # the signed volume after actor transforms, which can mirror the brush.
+    origin = positions[0]
+    relative = [point - origin for point in positions]
+    dot, cross = unreal.MathLibrary.dot_vector_vector, unreal.MathLibrary.cross_vector_vector
+    signed_volume = math.fsum(dot(relative[t.x], cross(relative[t.y], relative[t.z])) for t in triangles)
+    if signed_volume > 0.0:
+        triangles = [unreal.IntVector(t.x, t.z, t.y) for t in triangles]
+    buffers = unreal.GeometryScriptSimpleMeshBuffers()
+    buffers.vertices = positions
+    buffers.triangles = triangles
+    mesh = unreal.DynamicMesh()
+    mesh.append_buffers_to_mesh(buffers)
+    options = unreal.GeometryScriptCreateNewVolumeFromMeshOptions()
+    options.volume_type = volume_type
+    options.auto_simplify = False
+    volume, *_ = unreal.GeometryScript_NewAssetUtils.create_new_volume_from_mesh(
+        mesh, world, unreal.Transform(), label, options)
+    if volume is None:
+        raise RuntimeError(f'Could not create UE3 brush volume {label}')
+    volume.set_actor_label(label)
+    return volume
+
+
 def _scale_world_settings(sidecar, scale):
     """Convert source distances, keeping time, angles, UVs and colors intact."""
     for actor in sidecar.get('map_actors', []):
@@ -681,7 +721,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
         options = {} if world_scale == 1.0 else {'world_scale': world_scale}
         height_layers, post_process_volumes = helper['import_atmosphere'](
-            editor, world, destination, height_fog, map_actors, **options)
+            editor, world, destination, height_fog, map_actors, _create_brush_volume, **options)
 
     matinee_clips = matinee_autoplay = kismet_nodes = 0
     if clips := sidecar.get('matinee'):
@@ -699,6 +739,14 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         helper = runpy.run_path(str(gltf_path.with_name('import_ue_ambient.py')))
         audio_counts = helper['import_ambient'](editor, gltf_path.parent, destination, ambient, world_scale)
 
+    reverb_counts = {}
+    reverbs = [actor for actor in map_actors if actor.get('reverb')]
+    default_reverb = sidecar.get('default_reverb')
+    if reverbs or default_reverb:
+        helper = runpy.run_path(str(gltf_path.with_name('import_ue_ambient.py')))
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+        reverb_counts = helper['import_reverb'](world, reverbs, default_reverb, _create_brush_volume)
+
     nav_bounds_created, nav_projected, nav_anchors = False, 0, 0
     if build_navigation:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
@@ -710,7 +758,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             raise RuntimeError(f'Could not save assets in {destination}')
         if not levels.save_current_level():
             raise RuntimeError('Could not save the level')
-    return {**audio_counts, **liquid_counts, 'light_beam_surfaces': beam_surfaces, 'fog_sheet_surfaces': fog_sheets, 'glass_layer_surfaces': glass_surfaces,
+    return {**audio_counts, **reverb_counts, **liquid_counts, 'light_beam_surfaces': beam_surfaces, 'fog_sheet_surfaces': fog_sheets, 'glass_layer_surfaces': glass_surfaces,
             'emissive_graph_surfaces': emissive_surfaces, 'height_fog_layers': height_layers, 'post_process_volumes': post_process_volumes, 'mesh_assets': len(assets), 'mesh_actors': len(by_node),
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),

@@ -285,6 +285,7 @@ fn is_map_actor_class(class: &str) -> bool {
             | "interpactor"
             | "blockingvolume"
             | "postprocessvolume"
+            | "reverbvolume"
             | "utslimevolume"
             | "pathnode"
             | "decalactor"
@@ -432,6 +433,48 @@ fn read_height_fog(
     Ok(valid.then_some(layer))
 }
 
+fn read_reverb(pkg: &Package, bytes: &[u8]) -> Result<crate::ir::level::IrReverbSettings> {
+    let mut settings = crate::ir::level::IrReverbSettings::default();
+    let mut r = PkgReader::new(bytes, pkg);
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        let end = payload_end(&r, &tag)?;
+        match (tag.name.as_str(), tag.type_name.as_str(), tag.size) {
+            ("ReverbType", "ByteProperty", 8) => {
+                settings.preset = crate::assets::common::read_fname_text(&mut r, pkg)?;
+            }
+            ("Volume", "FloatProperty", 4) => {
+                settings.volume = finite(r.read_f32()?).unwrap_or(settings.volume);
+            }
+            ("FadeTime", "FloatProperty", 4) => {
+                settings.fade_time = finite(r.read_f32()?).unwrap_or(settings.fade_time);
+            }
+            ("bApplyReverb", "BoolProperty", _) => settings.apply = props::read_bool_value(&tag)?,
+            _ => {}
+        }
+        r.seek(end)?;
+    }
+    Ok(settings)
+}
+
+fn world_reverb(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<Option<crate::ir::level::IrReverbSettings>> {
+    let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame_ue3(&mut r, export)?;
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        let end = payload_end(&r, &tag)?;
+        if tag.name == "DefaultReverbSettings"
+            && tag.struct_name.as_deref() == Some("ReverbSettings")
+        {
+            return read_reverb(pkg, r.read_bytes(tag.size as usize)?).map(Some);
+        }
+        r.seek(end)?;
+    }
+    Ok(None)
+}
+
 fn read_map_actor(
     pkg: &Package,
     export: &ExportEntry,
@@ -444,6 +487,9 @@ fn read_map_actor(
     let mut post_process = class
         .eq_ignore_ascii_case("PostProcessVolume")
         .then(crate::ir::level::IrPostProcess::default);
+    let mut reverb = class
+        .eq_ignore_ascii_case("ReverbVolume")
+        .then(crate::ir::level::IrReverbVolume::default);
     let mut actor = IrMapActor {
         id,
         name: export.object_name.clone(),
@@ -461,6 +507,7 @@ fn read_map_actor(
         particle_scale: None,
         brush: None,
         post_process: None,
+        reverb: None,
         brush_faces: Vec::new(),
     };
     let mut pivot = [0.0; 3];
@@ -474,9 +521,12 @@ fn read_map_actor(
             if is_blocking_collision_flag(&tag.name) {
                 collision_enabled &= props::read_bool_value(&tag)?;
             }
-            if let Some(settings) = post_process.as_mut() {
-                if tag.name == "bEnabled" {
+            if tag.name == "bEnabled" {
+                if let Some(settings) = post_process.as_mut() {
                     settings.enabled = Some(props::read_bool_value(&tag)?);
+                }
+                if let Some(volume) = reverb.as_mut() {
+                    volume.enabled = props::read_bool_value(&tag)?;
                 }
             }
             continue;
@@ -493,6 +543,18 @@ fn read_map_actor(
             {
                 if let Some(settings) = post_process.as_mut() {
                     read_post_process(pkg, r.read_bytes(size as usize)?, settings)?;
+                }
+            }
+            ("Priority", 4) if reverb.is_some() && tag.is_type("FloatProperty") => {
+                if let Some(volume) = reverb.as_mut() {
+                    volume.priority = finite(r.read_f32()?).unwrap_or_default();
+                }
+            }
+            ("Settings", size)
+                if reverb.is_some() && tag.struct_name.as_deref() == Some("ReverbSettings") =>
+            {
+                if let Some(volume) = reverb.as_mut() {
+                    volume.settings = read_reverb(pkg, r.read_bytes(size as usize)?)?;
                 }
             }
             ("Location", 12) => actor.location = read_vec3(&mut r)?,
@@ -586,7 +648,7 @@ fn read_map_actor(
         .brush
         .and_then(|id| pkg.exports.get((id - 1) as usize))
         .filter(|model| {
-            (collision_enabled || post_process.is_some())
+            (collision_enabled || post_process.is_some() || reverb.is_some())
                 && export_class_name(pkg, model) == "Model"
         });
     if let Some(model) = model {
@@ -626,6 +688,7 @@ fn read_map_actor(
         }
     }
     actor.post_process = post_process;
+    actor.reverb = reverb;
     Ok(actor)
 }
 
@@ -1610,9 +1673,22 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
     let mut candidate_light_actors: HashSet<usize> = HashSet::new();
     let mut map_actors = Vec::new();
     let mut height_fog = Vec::new();
+    let mut default_reverb = None;
+    let level_index = pkg
+        .exports
+        .iter()
+        .position(|e| export_class_name(pkg, e) == "Level");
 
     for (idx, export) in pkg.exports.iter().enumerate() {
         let class = export_class_name(pkg, export);
+        if class == "WorldInfo"
+            && matches!(export.outer, ObjectRef::Export(i) if Some(i as usize) == level_index)
+        {
+            match world_reverb(pkg, export, data) {
+                Ok(settings) => default_reverb = settings,
+                Err(error) => tracing::warn!(%error, "could not read UE3 world reverb settings"),
+            }
+        }
         if class == "HeightFogComponent" && export.flags & RF_COMPONENT_TEMPLATE_NAME == 0 {
             if let ObjectRef::Export(owner) = export.outer {
                 if let Some(actor) = pkg
@@ -1940,6 +2016,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         lights,
         map_actors,
         height_fog,
+        default_reverb,
     })
 }
 
@@ -2369,6 +2446,52 @@ mod tests {
             w.write_bytes(s.as_bytes());
             w.write_u8(0);
         }
+    }
+
+    #[test]
+    fn reverb_keeps_authored_preset_and_wet_level_with_default_fade() {
+        let names = [
+            "None",
+            "ReverbType",
+            "ByteProperty",
+            "ReverbPreset",
+            "REVERB_StoneCorridor",
+            "Volume",
+            "FloatProperty",
+            "bApplyReverb",
+            "BoolProperty",
+        ]
+        .into_iter()
+        .map(|name| NameTableEntry {
+            name: name.into(),
+            ..Default::default()
+        })
+        .collect();
+        let pkg = test_pkg(Endianness::Little, 684, names, vec![], vec![]);
+        let mut writer = BinaryWriter::with_endianness(Endianness::Little);
+        write_fname(&mut writer, 1);
+        write_fname(&mut writer, 2);
+        writer.write_i32(8);
+        writer.write_i32(0);
+        write_fname(&mut writer, 3);
+        write_fname(&mut writer, 4);
+        write_fname(&mut writer, 5);
+        write_fname(&mut writer, 6);
+        writer.write_i32(4);
+        writer.write_i32(0);
+        writer.write_f32(0.25);
+        write_fname(&mut writer, 7);
+        write_fname(&mut writer, 8);
+        writer.write_i32(0);
+        writer.write_i32(0);
+        writer.write_u8(0);
+        write_fname(&mut writer, 0);
+
+        let settings = read_reverb(&pkg, &writer.into_bytes()).unwrap();
+        assert_eq!(settings.preset, "REVERB_StoneCorridor");
+        assert_eq!(settings.volume, 0.25);
+        assert_eq!(settings.fade_time, 2.0);
+        assert!(!settings.apply);
     }
 
     #[test]

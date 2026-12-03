@@ -142,3 +142,58 @@ def import_ambient(editor, root, destination, ambient, world_scale):
 
     counts['ambient_waves'] = len(imported)
     return counts
+
+
+def _reverb_settings(source, effects):
+    preset = source['preset']
+    if preset not in effects:
+        name = preset.removeprefix('REVERB_')
+        if name == preset or not name.isidentifier():
+            raise ValueError(f'Invalid UE3 reverb preset {preset}')
+        effects[preset] = unreal.load_asset(f'/Engine/EngineSounds/ReverbSettings/{name}.{name}')
+    effect = effects[preset]
+    if effect is None and preset != 'REVERB_Default':
+        raise ValueError(f'Engine reverb preset unavailable for {preset}')
+    settings = unreal.ReverbSettings()
+    settings.set_editor_properties({
+        'apply_reverb': source['apply'],
+        'reverb_effect': effect,
+        'volume': source['volume'],
+        'fade_time': source['fade_time'],
+    })
+    return settings
+
+
+def import_reverb(world, sources, default, create_brush_volume):
+    # The legacy engine migration uses no effect asset for REVERB_Default.
+    effects = {'REVERB_Default': None}
+    counts = {'reverb_volumes': 0, 'unresolved_reverb_volumes': 0, 'default_reverb_applied': False}
+    for source in sources:
+        identifier = source['id']
+        volume = None
+        try:
+            reverb = source['reverb']
+            settings = _reverb_settings(reverb['settings'], effects)
+            volume = create_brush_volume(world, source.get('brush_faces', []),
+                                         f'UT3 Reverb {identifier}', unreal.AudioVolume)
+            if volume is None:
+                raise ValueError('The source has no usable brush')
+            volume.tags = [f'UnrealizerReverb_{identifier}']
+            volume.set_priority(reverb['priority'])
+            volume.set_reverb_settings(settings)
+            volume.set_enabled(reverb['enabled'])
+        except (ValueError, RuntimeError) as error:
+            if volume is not None:
+                volume.destroy_actor()
+            counts['unresolved_reverb_volumes'] += 1
+            unreal.log_warning(f'Could not restore UE3 reverb volume {identifier}. {error}')
+            continue
+        counts['reverb_volumes'] += 1
+    if default is not None:
+        try:
+            settings = _reverb_settings(default, effects)
+            world.get_world_settings().set_editor_property('default_reverb_settings', settings)
+            counts['default_reverb_applied'] = True
+        except ValueError as error:
+            unreal.log_warning(f'Could not restore UE3 world reverb. {error}')
+    return counts

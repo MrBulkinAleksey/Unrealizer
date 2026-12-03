@@ -304,6 +304,15 @@ pub fn run(
                 "waves": waves,
                 "unresolved": ambient.unresolved,
             });
+        }
+        let default_reverb = &closure.level.default_reverb;
+        if let Some(settings) = default_reverb {
+            manifest["default_reverb"] = serde_json::json!(settings);
+        }
+        if manifest.get("ambient").is_some()
+            || default_reverb.is_some()
+            || closure.level.map_actors.iter().any(|a| a.reverb.is_some())
+        {
             std::fs::write(
                 output_dir.join("import_ue_ambient.py"),
                 include_str!("../../../../scripts/import_ue_ambient.py"),
