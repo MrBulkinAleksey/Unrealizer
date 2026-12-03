@@ -281,6 +281,10 @@ pub fn run(
             output_dir.join("import_ue_map.py"),
             include_str!("../../../../scripts/import_ue_map.py"),
         )?;
+        std::fs::write(
+            output_dir.join("import_ue_gameplay.py"),
+            include_str!("../../../../scripts/import_ue_gameplay.py"),
+        )?;
         let ambient = &closure.ambient;
         if !ambient.emitters.is_empty()
             || !ambient.unresolved.is_empty()

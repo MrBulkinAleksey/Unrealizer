@@ -229,10 +229,19 @@ transforms, class names and links for pickups, teleporters and lift endpoints
 so a game project can map them to its own gameplay classes. Translucent and
 additive meshes use their fallback geometry when Nanite is enabled.
 
-After collision and lifts are in place, the importer builds navigation in the
+In the Unreal Tournament project the importer places supported pickups using
+the target game's native weapon factories and Blueprint classes. Local
+teleporter URLs are matched to destination tags before navigation is built.
+Exit-only teleporters become destination markers. The import summary counts
+resolved and unresolved placements. Pass `gameplay_classes` to
+`import_map` to map UE3 actor or weapon class names to different UE class
+paths in the destination project.
+
+After collision and gameplay actors are in place, the importer builds navigation in the
 open level. It uses existing navigation volumes or sizes a new one from the
-map's gameplay anchors. The report counts projected anchors. Pass
-`build_navigation=False` to skip this step.
+map's gameplay anchors. The report counts projected anchors. For stacked
+levels, `navigation_layers_per_tile` adjusts the dynamic Recast tile pool.
+Pass `build_navigation=False` to skip the build.
 
 If the destination game uses a different player scale, call
 `import_map(gltf_path, destination, world_scale=factor)` in a fresh level.

@@ -237,7 +237,7 @@ def _player_starts(editor, actors, start_class):
         yield actor
 
 
-def _build_navigation(editor, world, actors, world_scale):
+def _build_navigation(editor, world, actors, world_scale, layers_per_tile):
     volumes = unreal.GameplayStatics.get_all_actors_of_class(world, unreal.NavMeshBoundsVolume)
     walkable = {'pathnode', 'playerstart', 'utteamplayerstart', 'liftcenter',
                 'liftexit', 'utjumpliftexit', 'utteleporter', 'teleporter', 'utjumppad'}
@@ -262,6 +262,13 @@ def _build_navigation(editor, world, actors, world_scale):
         created = True
 
     unreal.SystemLibrary.execute_console_command(world, 'BUILDPATHS')
+    if layers_per_tile is not None:
+        # The first build registers the actual nav data for the current agent.
+        meshes = unreal.GameplayStatics.get_all_actors_of_class(world, unreal.RecastNavMesh)
+        for mesh in meshes:
+            if not mesh.get_editor_property('fixed_tile_pool_size'):
+                mesh.set_editor_property('average_layers_per_tile', layers_per_tile)
+        unreal.SystemLibrary.execute_console_command(world, 'BUILDPATHS')
     search_extent = unreal.Vector(80, 80, 150) * world_scale
     projected = sum(unreal.NavigationSystemV1.project_point_to_navigation(
         world, unreal.Vector(*point), None, None, search_extent) is not None
@@ -504,10 +511,14 @@ def import_blocking_volumes(editor, actors, destination):
 
 def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
                directional_mesh_lighting=True, player_start_class=None, build_navigation=True,
-               world_scale=1.0, preview_delayed_matinee=False):
+               world_scale=1.0, preview_delayed_matinee=False, gameplay_classes=None,
+               navigation_layers_per_tile=None):
     """Import into the open level and restore the map's UE3 settings."""
     if not math.isfinite(world_scale) or world_scale <= 0.0:
         raise ValueError('world_scale must be a finite positive factor')
+    if navigation_layers_per_tile is not None and (
+            not math.isfinite(navigation_layers_per_tile) or navigation_layers_per_tile < 1.0):
+        raise ValueError('navigation_layers_per_tile must be a finite value of at least 1')
     gltf_path = Path(gltf_path).resolve()
     gltf = json.loads(gltf_path.read_text(encoding='utf-8'))
     sidecar = json.loads(gltf_path.with_name('map.json').read_text(encoding='utf-8'))
@@ -747,10 +758,16 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
         reverb_counts = helper['import_reverb'](world, reverbs, default_reverb, _create_brush_volume)
 
+    gameplay_counts = {}
+    if hasattr(unreal, 'UTPickup') and map_actors:
+        helper = runpy.run_path(str(gltf_path.with_name('import_ue_gameplay.py')))
+        gameplay_counts = helper['import_gameplay'](editor, map_actors, gameplay_classes, world_scale)
+
     nav_bounds_created, nav_projected, nav_anchors = False, 0, 0
     if build_navigation:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
-        nav_bounds_created, nav_projected, nav_anchors = _build_navigation(editor, world, map_actors, world_scale)
+        nav_bounds_created, nav_projected, nav_anchors = _build_navigation(
+            editor, world, map_actors, world_scale, navigation_layers_per_tile)
 
     if save:
         levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
@@ -758,7 +775,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             raise RuntimeError(f'Could not save assets in {destination}')
         if not levels.save_current_level():
             raise RuntimeError('Could not save the level')
-    return {**audio_counts, **reverb_counts, **liquid_counts, 'light_beam_surfaces': beam_surfaces, 'fog_sheet_surfaces': fog_sheets, 'glass_layer_surfaces': glass_surfaces,
+    return {**audio_counts, **reverb_counts, **liquid_counts, **gameplay_counts, 'light_beam_surfaces': beam_surfaces, 'fog_sheet_surfaces': fog_sheets, 'glass_layer_surfaces': glass_surfaces,
             'emissive_graph_surfaces': emissive_surfaces, 'height_fog_layers': height_layers, 'post_process_volumes': post_process_volumes, 'mesh_assets': len(assets), 'mesh_actors': len(by_node),
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),

@@ -475,6 +475,28 @@ fn world_reverb(
     Ok(None)
 }
 
+fn teleport_trigger(
+    pkg: &Package,
+    component: &ExportEntry,
+    data: &[u8],
+    mut dimensions: [f32; 2],
+) -> Result<[f32; 2]> {
+    let mut r = export_reader(pkg, component, data)?;
+    skip_component_prefix_ue3(&mut r)?;
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        let end = payload_end(&r, &tag)?;
+        if tag.is_type("FloatProperty") && tag.size == 4 {
+            match tag.name.as_str() {
+                "CollisionRadius" => dimensions[0] = r.read_f32()?,
+                "CollisionHeight" => dimensions[1] = r.read_f32()?,
+                _ => {}
+            }
+        }
+        r.seek(end)?;
+    }
+    Ok(dimensions)
+}
+
 fn read_map_actor(
     pkg: &Package,
     export: &ExportEntry,
@@ -499,6 +521,10 @@ fn read_map_actor(
         tag: None,
         weapon: None,
         url: None,
+        teleport_changes_yaw: None,
+        teleport_trigger: None,
+        pickup_respawn_time: None,
+        pickup_delayed_spawn: None,
         lift: None,
         base: None,
         lift_motion: None,
@@ -510,6 +536,15 @@ fn read_map_actor(
         reverb: None,
         brush_faces: Vec::new(),
     };
+    let class = actor.class.to_ascii_lowercase();
+    // Cylinder defaults in PC UT3, from UTTeleporterBase and Engine.Teleporter.
+    actor.teleport_trigger = match class.as_str() {
+        "utteleporter" => Some([50.0, 30.0]),
+        "teleporter" => Some([40.0, 80.0]),
+        _ => None,
+    };
+    let teleporter = actor.teleport_trigger.is_some();
+    let pickup = class.contains("pickup") || class.starts_with("utammo_");
     let mut pivot = [0.0; 3];
     let mut scale = 1.0;
     let mut scale3d = [1.0; 3];
@@ -520,6 +555,12 @@ fn read_map_actor(
         if tag.is_type("BoolProperty") {
             if is_blocking_collision_flag(&tag.name) {
                 collision_enabled &= props::read_bool_value(&tag)?;
+            }
+            if teleporter && tag.name == "bChangesYaw" {
+                actor.teleport_changes_yaw = Some(props::read_bool_value(&tag)?);
+            }
+            if pickup && tag.name == "bDelayedSpawn" {
+                actor.pickup_delayed_spawn = Some(props::read_bool_value(&tag)?);
             }
             if tag.name == "bEnabled" {
                 if let Some(settings) = post_process.as_mut() {
@@ -564,6 +605,25 @@ fn read_map_actor(
             ("DrawScale3D", 12) => scale3d = read_vec3(&mut r)?,
             ("Tag", 8) if tag.is_type("NameProperty") => {
                 actor.tag = Some(props::read_fname_value(&mut r, pkg, &tag)?);
+            }
+            ("CylinderComponent", 4) if teleporter && tag.is_type("ObjectProperty") => {
+                if let ObjectRef::Export(index) = ObjectRef::from_raw(r.read_i32()?) {
+                    if let Some(component) = pkg.exports.get(index as usize).filter(|component| {
+                        component.outer == ObjectRef::Export(id - 1)
+                            && export_class_name(pkg, component) == "CylinderComponent"
+                    }) {
+                        if let Some(defaults) = actor.teleport_trigger {
+                            if let Ok(actual) = teleport_trigger(pkg, component, data, defaults) {
+                                if actual.iter().all(|value| value.is_finite() && *value > 0.0) {
+                                    actor.teleport_trigger = Some(actual);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ("RespawnTime", 4) if pickup && tag.is_type("FloatProperty") => {
+                actor.pickup_respawn_time = finite(r.read_f32()?).filter(|value| *value >= 0.0);
             }
             ("WeaponPickupClass", 4) if tag.is_type("ObjectProperty") => {
                 let reference = ObjectRef::from_raw(r.read_i32()?);

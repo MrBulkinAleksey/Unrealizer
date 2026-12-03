@@ -184,6 +184,15 @@ pub struct IrMapActor {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub teleport_changes_yaw: Option<bool>,
+    /// Source trigger cylinder radius and half height.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub teleport_trigger: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pickup_respawn_time: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pickup_delayed_spawn: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub lift: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub base: Option<u32>,
