@@ -4,7 +4,7 @@
   "meta": {
     "title": "Rocket CAR",
     "author": "Unrealizer examples",
-    "description": "Unreal Mission Pack CAR rifle with the rocket launcher's barrel and the grenade launcher's stock, no scope. Primary fires harder-hitting rockets, alt fires grenades. Needs UPak.u from Unreal Gold copied into the UT99 System folder.",
+    "description": "Unreal Mission Pack CAR rifle with the rocket launcher's barrel and the grenade launcher's stock, no scope. Primary fires harder-hitting rockets, alt fires grenades.",
     "games": [
       "ut99"
     ],

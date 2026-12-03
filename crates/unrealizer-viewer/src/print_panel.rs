@@ -151,10 +151,8 @@ impl PrintPanel {
             .clone()
             .or_else(|| path.file_stem().map(|s| s.to_string_lossy().into_owned()))
             .unwrap_or_else(|| "print".into());
-        // Next to the source would write into the game install.
-        self.output = crate::prefs::save_dir()
-            .join("prints")
-            .join(format!("{stem}-print.{}", self.format.extension()))
+        self.output = path
+            .with_file_name(format!("{stem}-print.{}", self.format.extension()))
             .display()
             .to_string();
         self.source = Some(source.clone());

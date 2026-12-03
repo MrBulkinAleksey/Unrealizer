@@ -10,20 +10,7 @@ use unrealizer_core::recipe_file::{RecipeFile, RecipeKind};
 pub fn check(files: &[PathBuf], json: bool) -> anyhow::Result<()> {
     let mut results = Vec::new();
     let mut failed = 0;
-    // A folder stands for every *.recipe.json inside it, as with `gallery`.
-    let mut expanded = Vec::new();
     for path in files {
-        if path.is_dir() {
-            let mut found = Vec::new();
-            find_recipes(path, &mut found)
-                .with_context(|| format!("failed to read {}", path.display()))?;
-            found.sort();
-            expanded.extend(found);
-        } else {
-            expanded.push(path.clone());
-        }
-    }
-    for path in &expanded {
         let problems = match std::fs::read_to_string(path) {
             Err(e) => vec![format!("cannot read: {e}")],
             Ok(text) => match RecipeFile::parse(&text) {

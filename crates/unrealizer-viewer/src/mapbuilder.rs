@@ -46,7 +46,7 @@ pub struct MapBuilder {
 
 impl Default for MapBuilder {
     fn default() -> Self {
-        let out = crate::prefs::save_dir().join("maps");
+        let out = std::env::current_dir().unwrap_or_default().join("maps");
         MapBuilder {
             project: MapProject::starter("DM-MyFirstMap", TargetGame::Ut2004),
             selected: None,
@@ -300,7 +300,7 @@ impl MapBuilder {
                     if ui
                         .button("✨ Starter map")
                         .on_hover_text(
-                            "Replace the current map with a carved room, platform, ramp, starts, lights and pickups",
+                            "A carved room with a platform, ramp, starts, lights and pickups",
                         )
                         .clicked()
                     {
@@ -309,11 +309,7 @@ impl MapBuilder {
                         self.selected = None;
                         self.dirty = true;
                     }
-                    if ui
-                        .button("🗋 Empty")
-                        .on_hover_text("Replace the current map with an empty one")
-                        .clicked()
-                    {
+                    if ui.button("🗋 Empty").clicked() {
                         self.project =
                             MapProject::new(self.project.name.clone(), self.project.game);
                         self.selected = None;
@@ -336,10 +332,7 @@ impl MapBuilder {
                                 self.selected = None;
                                 self.dirty = true;
                             }
-                            Err(e) => events.push(MapEvent::Error(format!(
-                                "Open {} failed: {e:#}",
-                                self.project_file.trim()
-                            ))),
+                            Err(e) => events.push(MapEvent::Error(format!("Open failed: {e:#}"))),
                         }
                     }
                     if ui.button("💾 Save").clicked() {

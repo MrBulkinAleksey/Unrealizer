@@ -7,18 +7,6 @@ use unrealizer_core::package::{EngineGeneration, Package};
 
 /// Export a character (skeletal mesh + skeleton + animation) to glTF 2.0.
 pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
-    // `-o <existing folder>` writes `<folder>/<input>.gltf`.
-    let in_dir;
-    let output = if output.is_dir() {
-        let stem = package_path
-            .file_stem()
-            .unwrap_or_default()
-            .to_string_lossy();
-        in_dir = output.join(format!("{}.gltf", stem));
-        in_dir.as_path()
-    } else {
-        output
-    };
     let (package, raw) = Package::open(package_path)
         .with_context(|| format!("failed to open {}", package_path.display()))?;
 

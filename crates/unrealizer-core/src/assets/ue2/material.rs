@@ -158,6 +158,12 @@ impl Obj {
             .is_some_and(|p| p.type_id == PROP_BOOL && p.bool_value)
     }
 
+    fn bool_or(&self, name: &str, default: bool) -> bool {
+        self.prop(name)
+            .filter(|p| p.type_id == PROP_BOOL)
+            .map_or(default, |p| p.bool_value)
+    }
+
     fn byte(&self, name: &str) -> Option<u8> {
         let p = self.prop(name)?;
         match p.type_id {
@@ -530,11 +536,16 @@ fn eval_final_blend(
     let mut res = start(obj, Some(&inner));
     let fb = obj.byte("FrameBufferBlending").unwrap_or(0);
     let alpha_test = obj.bool("AlphaTest");
+    let z_write = obj.bool_or("ZWrite", true);
     if let Some(cut) = obj.threshold("AlphaRef").filter(|c| *c > 0.0) {
         res.material.alpha_cutoff = cut;
     }
     match fb {
         1 | 5 => set_blend(&mut res.material, BlendMode::Modulate),
+        // glTF/viewer have no combined depth-writing alpha-test + blend mode; when
+        // alpha testing and depth writes are both active (e.g. hair/clothes cutouts),
+        // prefer Masked so depth sorting stays intact over soft edges.
+        2 | 3 if alpha_test && z_write => set_blend(&mut res.material, BlendMode::Masked),
         2 | 3 => set_blend(&mut res.material, BlendMode::Translucent),
         4 | 6 => set_blend(&mut res.material, BlendMode::Additive),
         7 => {
@@ -549,9 +560,10 @@ fn eval_final_blend(
         res.material.two_sided = true;
     }
     res.summary = format!(
-        "FinalBlend '{}' FrameBufferBlending={fb}{} -> {}",
+        "FinalBlend '{}' FrameBufferBlending={fb}{}{} -> {}",
         obj.name,
         if alpha_test { " AlphaTest" } else { "" },
+        if !z_write { " ZWrite=false" } else { "" },
         inner.summary
     );
     Some(res)
@@ -1252,6 +1264,80 @@ mod tests {
         assert_eq!(res.material.blend_mode, BlendMode::Masked);
         assert!(res.material.two_sided);
         assert_eq!(res.material.name, "F");
+    }
+
+    #[test]
+    fn final_blend_alpha_test_respects_z_write() {
+        // FB_AlphaBlend (2) + AlphaTest + default ZWrite (true) -> Masked.
+        let mut b = Builder::default();
+        let t = b.texture("T", [1, 2, 3, 255], false);
+        let p = [
+            b.obj("Material", t),
+            b.byte("FrameBufferBlending", 2),
+            b.flag("AlphaTest", true),
+            b.byte("AlphaRef", 64),
+        ];
+        let f = b.mat("FinalBlend", "F", &p);
+        let res = run(b, f, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Masked);
+        assert!(res.material.opacity_mask);
+        assert!((res.material.alpha_cutoff - 64.0 / 255.0).abs() < 1e-4);
+
+        // FB=3 + AlphaTest + omitted AlphaRef + omitted ZWrite -> Masked with 0.5 cutoff.
+        let mut b = Builder::default();
+        let t = b.texture("T", [1, 2, 3, 255], false);
+        let p = [
+            b.obj("Material", t),
+            b.byte("FrameBufferBlending", 3),
+            b.flag("AlphaTest", true),
+        ];
+        let f = b.mat("FinalBlend", "F", &p);
+        let res = run(b, f, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Masked);
+        assert!((res.material.alpha_cutoff - 0.5).abs() < 1e-4);
+
+        // Explicit ZWrite=false stays Translucent even with AlphaTest=true.
+        let mut b = Builder::default();
+        let t = b.texture("T", [1, 2, 3, 255], false);
+        let p = [
+            b.obj("Material", t),
+            b.byte("FrameBufferBlending", 2),
+            b.flag("AlphaTest", true),
+            b.flag("ZWrite", false),
+        ];
+        let f = b.mat("FinalBlend", "F", &p);
+        let res = run(b, f, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Translucent);
+        assert!(!res.material.opacity_mask);
+        assert!(res.summary.contains("ZWrite=false"));
+
+        // AlphaTest=false + default ZWrite=true stays Translucent.
+        let mut b = Builder::default();
+        let t = b.texture("T", [1, 2, 3, 255], false);
+        let p = [
+            b.obj("Material", t),
+            b.byte("FrameBufferBlending", 2),
+            b.flag("AlphaTest", false),
+            b.flag("ZWrite", true),
+        ];
+        let f = b.mat("FinalBlend", "F", &p);
+        let res = run(b, f, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Translucent);
+
+        // Explicit ZWrite=true + AlphaTest=true -> Masked.
+        let mut b = Builder::default();
+        let t = b.texture("T", [1, 2, 3, 255], false);
+        let p = [
+            b.obj("Material", t),
+            b.byte("FrameBufferBlending", 2),
+            b.flag("AlphaTest", true),
+            b.flag("ZWrite", true),
+            b.byte("AlphaRef", 128),
+        ];
+        let f = b.mat("FinalBlend", "F", &p);
+        let res = run(b, f, 0).unwrap();
+        assert_eq!(res.material.blend_mode, BlendMode::Masked);
+        assert!((res.material.alpha_cutoff - 128.0 / 255.0).abs() < 1e-4);
     }
 
     #[test]

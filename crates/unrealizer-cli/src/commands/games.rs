@@ -12,15 +12,8 @@ pub fn run(paths: &[PathBuf], json: bool) -> anyhow::Result<()> {
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(PathBuf::from)
         .unwrap_or_default();
-    for path in paths {
-        if !path.is_dir() {
-            eprintln!("{} does not exist or is not a folder.", path.display());
-        } else if unrealizer_core::games::identify(path).is_none() {
-            eprintln!(
-                "{} is not a UT99, UT2004 or UT3 install (no game program or config found).",
-                path.display()
-            );
-        }
+    for path in paths.iter().filter(|p| !p.is_dir()) {
+        eprintln!("{} does not exist or is not a folder.", path.display());
     }
     let installs = detect_installs(&default_steam_roots(&home), paths);
     let plans: Vec<_> = installs

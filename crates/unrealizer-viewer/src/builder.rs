@@ -4,7 +4,6 @@
 //! swap or nudge body regions live, preview in 3D, copy/save portable
 //! `.recipe.json` files, export glTF, and install into detected games.
 
-use anyhow::Context as _;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -106,8 +105,7 @@ pub(crate) fn recipe_toolbar_ui(
                 ui.horizontal(|ui| {
                     let cur = &presets[*preset_pick];
                     let games = cur.games.join(", ");
-                    // Titles that already name their games skip the id list.
-                    let selected_label = if games.is_empty() || cur.title.contains('(') {
+                    let selected_label = if games.is_empty() {
                         cur.title.clone()
                     } else {
                         format!("{} ({games})", cur.title)
@@ -117,7 +115,7 @@ pub(crate) fn recipe_toolbar_ui(
                         .width((ui.available_width() - 62.0).max(120.0))
                         .show_ui(ui, |ui| {
                             for (i, p) in presets.iter().enumerate() {
-                                let label = if p.games.is_empty() || p.title.contains('(') {
+                                let label = if p.games.is_empty() {
                                     p.title.clone()
                                 } else {
                                     format!("{} ({})", p.title, p.games.join(", "))
@@ -258,7 +256,7 @@ pub struct CharacterBuilder {
 
 impl Default for CharacterBuilder {
     fn default() -> Self {
-        let out = crate::prefs::save_dir().join("mixes");
+        let out = std::env::current_dir().unwrap_or_default().join("mixes");
         let recipe = out.join("MyCharacter.recipe.json");
         CharacterBuilder {
             name: "MyCharacter".into(),
@@ -382,8 +380,7 @@ impl CharacterBuilder {
     }
 
     fn load_source_entry(id: String, reference: SourceRef) -> anyhow::Result<Source> {
-        let closure = load_source(&id, &reference)
-            .with_context(|| format!("loading {}", reference.package.display()))?;
+        let closure = load_source(&id, &reference)?;
         let summary = summarize(&closure, &reference.bone_overrides);
         let label = file_stem_label(&closure.character.name, &reference.package);
         Ok(Source {
@@ -677,15 +674,6 @@ impl CharacterBuilder {
                 RecipeBarAction::LoadPreset(i) => {
                     if let Some(p) = presets.get(i) {
                         self.load_and_build(p.json, Path::new("."), &mut events);
-                        // Save next to the old recipe, under the preset's name.
-                        let dir = Path::new(self.recipe_path.trim())
-                            .parent()
-                            .map(Path::to_path_buf)
-                            .unwrap_or_default();
-                        self.recipe_path = dir
-                            .join(format!("{}.recipe.json", self.name))
-                            .display()
-                            .to_string();
                     }
                 }
                 RecipeBarAction::LoadFile(path) => match std::fs::read_to_string(&path) {

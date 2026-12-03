@@ -98,12 +98,6 @@ pub fn run(
             .map_err(|e| super::explain_missing_asset(e, package_path))?,
     };
     let to_wav = wav || has_ext(output, "wav");
-    // `-o <existing folder>` writes `<folder>/<sound>.<ext>`.
-    if output.is_dir() {
-        let ext = if to_wav { "wav" } else { s.format.extension() };
-        let dest = output.join(format!("{}.{ext}", safe_sound_stem(&s.name)));
-        return write_sound(&s, &dest, to_wav);
-    }
     write_sound(&s, output, to_wav)
 }
 
@@ -122,10 +116,6 @@ fn sniff_header(path: &Path, len: usize) -> Option<Vec<u8>> {
 }
 
 fn write_sound(s: &IrSound, dest: &Path, to_wav: bool) -> anyhow::Result<()> {
-    if let Some(dir) = dest.parent().filter(|d| !d.as_os_str().is_empty()) {
-        std::fs::create_dir_all(dir)
-            .with_context(|| format!("failed to create {}", dir.display()))?;
-    }
     let bytes = if s.format == AudioFormat::Wav {
         // Normalize Dreamcast AICA ADPCM WAVs to PCM even without --wav; other WAV tags pass through.
         if to_wav || audio::is_aica_wav(&s.data) {

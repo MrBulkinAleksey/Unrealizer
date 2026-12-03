@@ -14,15 +14,6 @@ fn animation_path(data_path: &Path) -> Option<PathBuf> {
 
 /// Export a UE1 vertex mesh (`*_d.3d` + `*_a.3d`) to glTF 2.0.
 pub fn run(data_path: &Path, output: &Path) -> anyhow::Result<()> {
-    // `-o <existing folder>` writes `<folder>/<input>.gltf`.
-    let in_dir;
-    let output = if output.is_dir() {
-        let stem = data_path.file_stem().unwrap_or_default().to_string_lossy();
-        in_dir = output.join(format!("{}.gltf", stem.trim_end_matches("_d")));
-        in_dir.as_path()
-    } else {
-        output
-    };
     let data = std::fs::read(data_path)
         .with_context(|| format!("failed to read {}", data_path.display()))?;
     let anim_path = animation_path(data_path).ok_or_else(|| {

@@ -42,6 +42,10 @@ const CHARACTER_SOURCES: &[(&str, &str)] = &[
 
 const WEAPON_SOURCES: &[(&str, &str)] = &[
     (
+        "rocket-car",
+        include_str!("../../../docs/recipes/examples/rocket-car.recipe.json"),
+    ),
+    (
         "eightball-minigun",
         include_str!("../../../docs/recipes/examples/eightball-minigun.recipe.json"),
     ),
@@ -60,11 +64,6 @@ const WEAPON_SOURCES: &[(&str, &str)] = &[
     (
         "tri-era-shock",
         include_str!("../../../docs/recipes/examples/tri-era-shock.recipe.json"),
-    ),
-    // Last: it needs UPak.u from Unreal Gold, which UT99 does not ship.
-    (
-        "rocket-car",
-        include_str!("../../../docs/recipes/examples/rocket-car.recipe.json"),
     ),
 ];
 
