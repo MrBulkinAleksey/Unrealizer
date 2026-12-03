@@ -1,6 +1,8 @@
 //! A portable subset of the UE3 Phong inputs used by the directional lightmap.
-use super::{export_bytes, input_expression, instance_parameter, object_value, props, tagged};
-use crate::assets::common::{export_class_name, PkgReader};
+use super::{
+    export_bytes, expression, finite_float, input_expression, instance_parameter, object_value,
+    parameter_name, property, tagged,
+};
 use crate::package::Package;
 
 #[derive(Clone)]
@@ -18,30 +20,6 @@ pub(crate) struct Specular {
 pub(crate) struct TextureInput {
     pub reference: i32,
     pub name: Option<String>,
-}
-
-fn finite_float(pkg: &Package, bytes: &[u8]) -> Option<f32> {
-    PkgReader::new(bytes, pkg)
-        .read_f32()
-        .ok()
-        .filter(|v| v.is_finite())
-}
-
-fn property<'a>(fields: &super::Tagged<'a>, name: &str) -> Option<&'a [u8]> {
-    fields
-        .iter()
-        .find_map(|(tag, p)| (tag.name == name).then_some(*p))
-}
-
-fn parameter_name(pkg: &Package, fields: &super::Tagged<'_>) -> Option<String> {
-    let (tag, payload) = fields.iter().find(|(tag, _)| tag.name == "ParameterName")?;
-    props::read_fname_value(&mut PkgReader::new(payload, pkg), pkg, tag).ok()
-}
-
-fn expression<'a>(pkg: &Package, data: &'a [u8], r: i32) -> Option<(String, super::Tagged<'a>)> {
-    let export = pkg.exports.get(usize::try_from(r).ok()?.checked_sub(1)?)?;
-    let fields = tagged(pkg, export_bytes(pkg, data, r)?.get(4..)?)?;
-    Some((export_class_name(pkg, export), fields))
 }
 
 fn scalar(pkg: &Package, data: &[u8], r: i32) -> Option<Scalar> {

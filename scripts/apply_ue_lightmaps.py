@@ -65,11 +65,12 @@ def _specular_input(tools, folder, destination, manifest, slot, cache):
     return (gain, power, asset)
 
 
-def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals, phong, grate_uv):
+def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals, phong, color_uv, normal_uv):
     materials = unreal.MaterialEditingLibrary
     name = f'M_Lightmap_{kind}_{channel}_{int(two_sided)}'
-    if grate_uv:
-        name += '_Grate'
+    if (color_uv, normal_uv) != ((1.0, 1.0), (1.0, 1.0)):
+        suffix = '_'.join(format(v, '.9g').replace('.', 'p') for v in (*color_uv, *normal_uv))
+        name += '_UV_' + suffix
     if phong:
         name += '_Phong'
     if receive_decals:
@@ -125,12 +126,17 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
         uv.set_editor_property('coordinate_index', index)
         return uv
 
-    surface_uv = None
-    if grate_uv:
-        surface_uv = texcoords(0, -1090, -320)
-        surface_uv.set_editor_property('u_tiling', 0.5)
-        surface_uv.set_editor_property('v_tiling', 0.5)
+    def transformed_uv(scale, x, y):
+        if scale == (1.0, 1.0):
+            return None
+        uv = texcoords(0, x, y)
+        uv.set_editor_property('u_tiling', scale[0])
+        uv.set_editor_property('v_tiling', scale[1])
+        return uv
 
+    diffuse_uv = transformed_uv(color_uv, -1090, -320)
+    sample_normal_uv = (diffuse_uv if color_uv == normal_uv
+                        else transformed_uv(normal_uv, -1090, -720))
     coordinates = texcoords(channel, -970, 250)
     lookup_uv = coordinates
     if kind in ('bsp', 'bsp_directional'):
@@ -186,8 +192,8 @@ float3 weights = projected * projected;
     if kind == 'bsp_directional':
         # Instance overrides supply the authored normal and the three coefficient atlases.
         normal = sample('BspSourceNormal', atlas, linear_color, -770, -720)
-        if surface_uv is not None:
-            connect(surface_uv, normal, 'Coordinates')
+        if sample_normal_uv is not None:
+            connect(sample_normal_uv, normal, 'Coordinates')
         coefficients = []
         for i in range(3):
             entry = sample(f'DirectionalAtlas{i}', atlas, linear_color, -770, -520 + i * 120)
@@ -214,8 +220,8 @@ float3 light2 = pow(Coefficient2, 2.2) * float3(UV6.y, UV7);
         default_normal = unreal.load_asset('/Engine/EngineMaterials/DefaultNormal.DefaultNormal')
         normal = sample('MeshSourceNormal', default_normal, unreal.MaterialSamplerType.SAMPLERTYPE_NORMAL,
                         -770, -720)
-        if surface_uv is not None:
-            connect(surface_uv, normal, 'Coordinates')
+        if sample_normal_uv is not None:
+            connect(sample_normal_uv, normal, 'Coordinates')
         direction_bias = mask(
             vector_param('DirectionalUVBias', _vector(0, 0, 0, 0), -1200, -180, 24),
             'rg', -960, -180)
@@ -239,8 +245,8 @@ float3 light1 = Light1;
 float3 light2 = Light2;
 """
     color = sample('DiffuseTexture', diffuse, unreal.MaterialSamplerType.SAMPLERTYPE_COLOR, -420, -180)
-    if surface_uv is not None:
-        connect(surface_uv, color, 'Coordinates')
+    if diffuse_uv is not None:
+        connect(diffuse_uv, color, 'Coordinates')
     tint = vector_param('DiffuseTint', _vector(1, 1, 1, 1), -420, 20)
     base = binary(unreal.MaterialExpressionMultiply, color, tint, 80, -110)
     if receive_decals:
@@ -337,10 +343,14 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
     if diffuse is None:
         raise RuntimeError(f'Could not resolve base color for {original.get_name()}')
     pbr = source.get('pbrMetallicRoughness', {})
-    uv = pbr.get('baseColorTexture', {}).get('extensions', {}).get('KHR_texture_transform', {})
+    def uv_scale(texture):
+        transform = texture.get('extensions', {}).get('KHR_texture_transform', {})
+        return tuple(transform.get('scale', [1.0, 1.0]))
+
     parent = _preview_material(tools, destination, *master_key, diffuse, atlas,
                                receive_decals=receive_decals, phong=specular is not None,
-                               grate_uv=uv.get('scale') == [0.5, 0.5])
+                               color_uv=uv_scale(pbr.get('baseColorTexture', {})),
+                               normal_uv=uv_scale(source.get('normalTexture', {})))
     path = f'{destination}/{name}'
     instance = (unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path)
                 else tools.create_asset(name, destination, unreal.MaterialInstanceConstant,

@@ -112,7 +112,7 @@ pub fn run(
     );
     let mut animations = Vec::new();
     let has_tex_anims = closure.texture_animations.iter().any(Option::is_some);
-    let gltf_text = if has_tex_anims || !closure.reprojected_grates.is_empty() {
+    let gltf_text = if has_tex_anims || !closure.layered_uvs.is_empty() {
         let mut gltf_json: serde_json::Value =
             serde_json::from_str(&doc.json).context("glTF document is not JSON")?;
         for (slot, anim) in closure.texture_animations.iter().enumerate() {
@@ -138,8 +138,23 @@ pub fn run(
                 "fps": anim.fps,
             }));
         }
-        if !closure.reprojected_grates.is_empty() {
-            const TRANSFORM: &str = "KHR_texture_transform";
+        const TRANSFORM: &str = "KHR_texture_transform";
+        let mut transformed = false;
+        for (&slot, uvs) in &closure.layered_uvs {
+            let material = &mut gltf_json["materials"][slot];
+            material["extras"]["unrealizer_layer_mixes"] = serde_json::json!(uvs.mixes);
+            if uvs.color != [1.0; 2] {
+                material["pbrMetallicRoughness"]["baseColorTexture"]["extensions"][TRANSFORM] =
+                    serde_json::json!({"scale": uvs.color});
+                transformed = true;
+            }
+            if let Some(scale) = uvs.normal.filter(|scale| *scale != [1.0; 2]) {
+                material["normalTexture"]["extensions"][TRANSFORM] =
+                    serde_json::json!({"scale": scale});
+                transformed = true;
+            }
+        }
+        if transformed {
             let used = &mut gltf_json["extensionsUsed"];
             if used.is_null() {
                 *used = serde_json::json!([]);
@@ -147,13 +162,6 @@ pub fn run(
             used.as_array_mut()
                 .context("invalid glTF extensions")?
                 .push(serde_json::json!(TRANSFORM));
-            for &slot in &closure.reprojected_grates {
-                let material = &mut gltf_json["materials"][slot];
-                let uv = serde_json::json!({ "scale": [0.5, 0.5] });
-                material["pbrMetallicRoughness"]["baseColorTexture"]["extensions"][TRANSFORM] =
-                    uv.clone();
-                material["normalTexture"]["extensions"][TRANSFORM] = uv;
-            }
         }
         serde_json::to_string(&gltf_json)?
     } else {
@@ -563,7 +571,7 @@ mod tests {
             ]),
             baked_lighting: None,
             baked_specular: Default::default(),
-            reprojected_grates: vec![],
+            layered_uvs: Default::default(),
             light_beams: Default::default(),
             actors: vec![
                 (IrActor::new("Door", "StaticMeshActor"), Some(0)),

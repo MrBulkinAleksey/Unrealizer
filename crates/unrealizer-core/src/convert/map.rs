@@ -130,7 +130,7 @@ pub struct MapClosure {
     pub placed_collision: Option<Vec<PlacedMeshCollision>>,
     pub baked_lighting: Option<MapBakedLighting>,
     pub baked_specular: HashMap<usize, BakedSpecular>,
-    pub reprojected_grates: Vec<usize>,
+    pub layered_uvs: HashMap<usize, LayeredUvs>,
     pub light_beams: HashMap<usize, MapLightBeam>,
     pub liquids: MapLiquids,
     /// Actors with the index of the placed mesh each one draws.
@@ -143,6 +143,19 @@ pub struct MapClosure {
     /// `(texture name, resolved)` per slot, for the manifest.
     pub texture_status: Vec<(String, bool)>,
     pub report: FidelityReport,
+}
+
+pub struct LayeredUvs {
+    pub color: [f32; 2],
+    pub normal: Option<[f32; 2]>,
+    pub mixes: usize,
+}
+
+struct LayeredMaterial {
+    color: IrTexture,
+    normal: Option<IrTexture>,
+    uvs: LayeredUvs,
+    view_offset: bool,
 }
 
 pub struct MapLightBeam {
@@ -918,7 +931,7 @@ pub fn load_map(
         placed_collision: None,
         baked_lighting: None,
         baked_specular: HashMap::new(),
-        reprojected_grates: Vec::new(),
+        layered_uvs: HashMap::new(),
         light_beams: HashMap::new(),
         liquids: MapLiquids::default(),
         actors,
@@ -962,7 +975,7 @@ pub fn load_linear_map(
         placed_collision: None,
         baked_lighting: None,
         baked_specular: HashMap::new(),
-        reprojected_grates: Vec::new(),
+        layered_uvs: HashMap::new(),
         light_beams: HashMap::new(),
         liquids: MapLiquids::default(),
         actors: Vec::new(),
@@ -983,7 +996,8 @@ struct Ue3SlotTable {
     textures: Vec<Option<IrTexture>>,
     normal_textures: Vec<Option<IrTexture>>,
     baked_specular: HashMap<usize, BakedSpecular>,
-    grate_normals: HashMap<usize, IrTexture>,
+    layered_normals: HashMap<usize, IrTexture>,
+    layered_uvs: HashMap<usize, LayeredUvs>,
     light_beams: HashMap<usize, MapLightBeam>,
     status: Vec<(String, bool)>,
 }
@@ -1052,8 +1066,8 @@ impl Ue3SlotTable {
             .unwrap_or_else(|| format!("{}_{slot}", sanitize_texture_name(&label)));
         let mut mat = translate_legacy_to_pbr(&name, resolved.clone(), None, None, 0, false);
         mat.source_name = fallback_name;
-        if let Some((owner, surface, mut specular)) =
-            ue3_material_surface(ctx, mat_ref, map, search)
+        if let Some((owner, surface, mut specular, layered)) =
+            ue3_material_surface(ctx, mat_ref, map, search, slot)
         {
             if let Some(specular) = specular.as_mut() {
                 if let Some(texture) = specular.texture.as_mut() {
@@ -1074,26 +1088,19 @@ impl Ue3SlotTable {
             if let Some(specular) = specular {
                 self.baked_specular.insert(slot, specular);
             }
-            let mut decode =
-                |r| decode_ue3_texture_ref(owner.as_deref(), ObjectRef::from_raw(r), map, search).1;
-            if let Some([mask, metal, pipes, metal_normal, pipes_normal]) = surface.grate {
-                let textures = (|| {
-                    Some([
-                        decode(mask)?,
-                        decode(metal)?,
-                        decode(pipes)?,
-                        decode(metal_normal)?,
-                        decode(pipes_normal)?,
-                    ])
-                })();
-                if let Some((preview, normal)) =
-                    textures.and_then(|t| surface_profiles::bake_grate(t, slot))
-                {
-                    resolved = Some(preview);
-                    self.grate_normals.insert(slot, normal);
-                    mat.note("baked two grate layers and the source mask; view-dependent pipe offset omitted");
+            if let Some(layered) = layered {
+                resolved = Some(layered.color);
+                if let Some(normal) = layered.normal {
+                    self.layered_normals.insert(slot, normal);
+                }
+                self.layered_uvs.insert(slot, layered.uvs);
+                mat.note("baked a layered material graph");
+                if layered.view_offset {
+                    mat.note("used the underlying UVs for view-dependent bump offsets");
                 }
             }
+            let mut decode =
+                |r| decode_ue3_texture_ref(owner.as_deref(), ObjectRef::from_raw(r), map, search).1;
             if let Some(beam) = &surface.beam {
                 if let (Some(color), Some(opacity), Some(distance), Some([a, b])) =
                     (beam.color, beam.opacity, beam.distance, beam.falloffs)
@@ -1123,7 +1130,7 @@ impl Ue3SlotTable {
         let normal = if mat.unlit {
             None
         } else {
-            self.grate_normals
+            self.layered_normals
                 .get(&slot)
                 .and_then(IrTexture::to_gltf_normal)
                 .or_else(|| {
@@ -1171,10 +1178,12 @@ fn ue3_material_surface(
     mut reference: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
+    slot: usize,
 ) -> Option<(
     Option<String>,
     crate::assets::ue3::material::Surface,
     Option<BakedSpecular>,
+    Option<LayeredMaterial>,
 )> {
     use crate::assets::ue3::material::{
         beam_overrides, surface_source, BeamParameters, SurfaceSource,
@@ -1197,6 +1206,56 @@ fn ue3_material_surface(
                     beam.inherit(defaults);
                     surface.beam = Some(beam);
                 }
+                let layered = surface.layers.take().and_then(|layers| {
+                    let mut bake = |mut program: crate::assets::ue3::material::layers::Program,
+                                    name,
+                                    normal| {
+                        let mut inputs: Vec<_> = program
+                            .samples
+                            .iter()
+                            .map(|sample| (owner.clone(), sample.reference))
+                            .collect();
+                        for (package, index) in instances.iter().rev() {
+                            if let Some((pkg, data)) = package_in(package.as_deref(), map, search) {
+                                program.apply_instance(pkg, data, *index, |i, r| {
+                                    inputs[i] = (package.clone(), r);
+                                });
+                            }
+                        }
+                        let textures = inputs
+                            .into_iter()
+                            .map(|(package, r)| {
+                                decode_ue3_texture_ref(
+                                    package.as_deref(),
+                                    ObjectRef::from_raw(r),
+                                    map,
+                                    search,
+                                )
+                                .1
+                            })
+                            .collect::<Option<Vec<_>>>()?;
+                        surface_profiles::bake_layers(&program, textures, name, normal)
+                    };
+                    let mixes = layers.color.mixes;
+                    let view_offset = layers.color.view_offset
+                        || layers.normal.as_ref().is_some_and(|p| p.view_offset);
+                    let (color, color_uv) =
+                        bake(layers.color, format!("ue3_layers_{slot}_D"), false)?;
+                    let (normal, normal_uv) = layers
+                        .normal
+                        .and_then(|p| bake(p, format!("ue3_layers_{slot}_N"), true))
+                        .map_or((None, None), |(normal, uv)| (Some(normal), Some(uv)));
+                    Some(LayeredMaterial {
+                        color,
+                        normal,
+                        view_offset,
+                        uvs: LayeredUvs {
+                            color: color_uv,
+                            normal: normal_uv,
+                            mixes,
+                        },
+                    })
+                });
                 let specular = surface.specular.take().and_then(|mut source| {
                     let mut sample = source
                         .texture
@@ -1231,7 +1290,7 @@ fn ue3_material_surface(
                         texture,
                     })
                 });
-                return Some((owner, surface, specular));
+                return Some((owner, surface, specular, layered));
             }
             SurfaceSource::Parent(parent) => {
                 instances.push((owner.clone(), index as i32 + 1));
@@ -1994,7 +2053,8 @@ fn load_ue3_map(
                         .entry(slot)
                         .or_insert_with(|| {
                             let source = *source_refs.get(&slot)?;
-                            let mut normal = if let Some(normal) = slots.grate_normals.get(&slot) {
+                            let mut normal = if let Some(normal) = slots.layered_normals.get(&slot)
+                            {
                                 normal.clone()
                             } else {
                                 ue3_texture(source, (pkg, data), search, Channel::Normal)
@@ -2036,7 +2096,7 @@ fn load_ue3_map(
         placed_collision: Some(placed_collision),
         baked_lighting,
         baked_specular: slots.baked_specular,
-        reprojected_grates: slots.grate_normals.into_keys().collect(),
+        layered_uvs: slots.layered_uvs,
         light_beams: slots.light_beams,
         liquids,
         actors,

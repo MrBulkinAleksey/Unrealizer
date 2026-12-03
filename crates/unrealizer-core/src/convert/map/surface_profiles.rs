@@ -1,82 +1,129 @@
+use crate::assets::ue3::material::layers::{Expr, Program};
 use crate::ir::{IrTexture, IrTextureMip};
 
 use super::{decode_srgb, encode_srgb};
 
-/// The Deck grate has an opaque pipe layer below an upper metal layer.
-/// The UE3 graph samples the pipes at half the UV scale of the grate mask.
-pub(super) fn bake_grate(
-    [mask, metal, pipes, metal_normal, pipes_normal]: [IrTexture; 5],
-    slot: usize,
-) -> Option<(IrTexture, IrTexture)> {
-    let metal_normal = metal_normal.to_unreal_normal()?;
-    let pipes_normal = pipes_normal.to_unreal_normal()?;
-    let sources = [&mask, &metal, &pipes, &metal_normal, &pipes_normal];
-    let [mask_mip, metal_mip, pipes_mip, upper, lower] = [
-        mask.base()?,
-        metal.base()?,
-        pipes.base()?,
-        metal_normal.base()?,
-        pipes_normal.base()?,
-    ];
-    let width = mask_mip.width.checked_mul(2)?.min(4096);
-    let height = mask_mip.height.checked_mul(2)?.min(4096);
-    if width == 0 || height == 0 || sources.iter().any(|t| t.width == 0 || t.height == 0) {
-        return None;
-    }
-    let mut diffuse = Vec::with_capacity((width * height * 4) as usize);
-    let mut normals = Vec::with_capacity(diffuse.capacity());
-    let linear = |value, srgb| {
-        if srgb {
-            decode_srgb(value)
+pub(super) fn bake_layers(
+    program: &Program,
+    textures: Vec<IrTexture>,
+    name: String,
+    normal: bool,
+) -> Option<(IrTexture, [f32; 2])> {
+    let periods = [period(program, 0)?, period(program, 1)?];
+    let mut size = [1; 2];
+    let mut samples = Vec::with_capacity(textures.len());
+    for (sample, texture) in program.samples.iter().zip(textures) {
+        let texture = if sample.normal {
+            texture.to_unreal_normal()?
         } else {
-            f32::from(value) / 255.0
-        }
-    };
-    for y in 0..height {
-        for x in 0..width {
-            // Baked texture covers two periods of the grate and one of the pipes.
-            let uv = [
-                (x as f32 + 0.5) / width as f32,
-                (y as f32 + 0.5) / height as f32,
-            ];
-            let top_uv = uv.map(|v| v * 2.0);
-            let alpha = linear(texel(mask_mip, top_uv)[0], mask.srgb);
-            let top = texel(metal_mip, top_uv);
-            let pipe = linear(texel(pipes_mip, uv)[0], pipes.srgb) * 0.1;
-            diffuse.extend(
-                top[..3]
-                    .iter()
-                    .map(|&v| encode_srgb(pipe * (1.0 - alpha) + linear(v, metal.srgb) * alpha)),
-            );
-            diffuse.push(255);
-            let top = texel(upper, top_uv);
-            let pipe = texel(lower, uv);
-            for (i, factor) in [1.0, 1.0, 0.5].into_iter().enumerate() {
-                let t = f32::from(top[i]) / 127.5 - 1.0;
-                let b = f32::from(pipe[i]) / 127.5 - 1.0;
-                let v = t * alpha + b * factor * (1.0 - alpha);
-                normals.push(((v * 0.5 + 0.5) * 255.0).round() as u8);
+            texture
+        };
+        let mip = texture.base()?;
+        for (axis, extent) in [mip.width, mip.height].into_iter().enumerate() {
+            if extent == 0 {
+                return None;
             }
-            normals.push(255);
+            let pixels = extent as f32 * periods[axis] * sample.tiling[axis];
+            size[axis] = size[axis].max(pixels.ceil().min(2048.0) as u32);
+        }
+        let srgb = texture.srgb;
+        samples.push((
+            texture.mips.into_iter().next()?,
+            sample.tiling,
+            sample.normal,
+            srgb,
+        ));
+    }
+    let constants: Vec<_> = program.constants().collect();
+    let mut values = vec![[0.0; 4]; samples.len()];
+    let mut pixels = Vec::with_capacity((size[0] * size[1] * 4) as usize);
+    for y in 0..size[1] {
+        for x in 0..size[0] {
+            let uv = [
+                (x as f32 + 0.5) * periods[0] / size[0] as f32,
+                (y as f32 + 0.5) * periods[1] / size[1] as f32,
+            ];
+            for ((mip, tiling, signed, srgb), value) in samples.iter().zip(&mut values) {
+                let [u, v] = [uv[0] * tiling[0], uv[1] * tiling[1]];
+                let x = (u.rem_euclid(1.0) * mip.width as f32) as usize;
+                let y = (v.rem_euclid(1.0) * mip.height as f32) as usize;
+                let offset = (y * mip.width as usize + x) * 4;
+                for (i, dst) in value.iter_mut().enumerate() {
+                    let channel = mip.pixels[offset + i];
+                    *dst = if i == 3 {
+                        f32::from(channel) / 255.0
+                    } else if *signed {
+                        f32::from(channel) / 127.5 - 1.0
+                    } else if *srgb {
+                        decode_srgb(channel)
+                    } else {
+                        f32::from(channel) / 255.0
+                    };
+                }
+            }
+            let color = eval(&program.root, &values, &constants);
+            pixels.extend(color[..3].iter().map(|&v| {
+                if normal {
+                    ((v.clamp(-1.0, 1.0) * 0.5 + 0.5) * 255.0).round() as u8
+                } else {
+                    encode_srgb(v)
+                }
+            }));
+            pixels.push(255);
         }
     }
-    let mut color = IrTexture::new(format!("ue3_grate_{slot}_D"));
-    color
-        .push_mip(IrTextureMip::new(width, height, diffuse).ok()?)
+    let mut texture = IrTexture::new(name);
+    texture.srgb = !normal;
+    texture
+        .push_mip(IrTextureMip::new(size[0], size[1], pixels).ok()?)
         .ok()?;
-    let mut normal = IrTexture::new(format!("ue3_grate_{slot}_N"));
-    normal.srgb = false;
-    normal
-        .push_mip(IrTextureMip::new(width, height, normals).ok()?)
-        .ok()?;
-    Some((color, normal))
+    Some((texture, periods.map(f32::recip)))
 }
 
-fn texel(mip: &IrTextureMip, [u, v]: [f32; 2]) -> &[u8] {
-    let x = (u.rem_euclid(1.0) * mip.width as f32) as usize;
-    let y = (v.rem_euclid(1.0) * mip.height as f32) as usize;
-    let i = (y * mip.width as usize + x) * 4;
-    &mip.pixels[i..i + 4]
+/// A single repeating tile must cover an integer number of repeats of each
+/// sample. Irrational or very long periods leave the portable fallback intact.
+fn period(program: &Program, axis: usize) -> Option<f32> {
+    (1..=16).map(|p| p as f32).find(|p| {
+        program.samples.iter().all(|sample| {
+            let repeats = p * sample.tiling[axis];
+            repeats.is_finite() && repeats >= 0.99999 && (repeats - repeats.round()).abs() < 1e-5
+        })
+    })
+}
+
+fn eval(expr: &Expr, samples: &[[f32; 4]], constants: &[[f32; 4]]) -> [f32; 4] {
+    let both = |a, b| (eval(a, samples, constants), eval(b, samples, constants));
+    match expr {
+        Expr::Constant(value) => *value,
+        Expr::Parameter(i) => constants[*i],
+        Expr::Sample(i) => samples[*i],
+        Expr::Swizzle(expr, channels) => {
+            let value = eval(expr, samples, constants);
+            channels.map(|i| value[i])
+        }
+        Expr::Add(a, b) => {
+            let (a, b) = both(a, b);
+            std::array::from_fn(|i| a[i] + b[i])
+        }
+        Expr::Subtract(a, b) => {
+            let (a, b) = both(a, b);
+            std::array::from_fn(|i| a[i] - b[i])
+        }
+        Expr::Multiply(a, b) => {
+            let (a, b) = both(a, b);
+            std::array::from_fn(|i| a[i] * b[i])
+        }
+        Expr::Mix(a, b, f) => {
+            let (a, b) = both(a, b);
+            let f = eval(f, samples, constants);
+            std::array::from_fn(|i| a[i] * (1.0 - f[i]) + b[i] * f[i])
+        }
+        Expr::Clamp(input, min, max) => {
+            let (lo, hi) = both(min, max);
+            let value = eval(input, samples, constants);
+            std::array::from_fn(|i| value[i].max(lo[i]).min(hi[i]))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -84,24 +131,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn grate_mask_repeats_twice_over_one_pipe_tile() {
-        let texture = |pixels: Vec<u8>| {
-            let mut t = IrTexture::new("source");
-            t.srgb = false;
-            t.push_mip(IrTextureMip::new(2, 1, pixels).unwrap())
-                .unwrap();
-            t
-        };
-        let mask = texture(vec![0, 0, 0, 255, 255, 255, 255, 255]);
-        let metal = texture(vec![255; 8]);
-        let pipes = texture(vec![0, 0, 0, 255, 255, 0, 0, 255]);
-        let normal = texture(vec![128, 128, 255, 255, 128, 128, 255, 255]);
-        let (grate, _) = bake_grate([mask, metal, pipes, normal.clone(), normal], 1).unwrap();
-        let pixels = &grate.base().unwrap().pixels;
+    fn nested_mix_combines_three_layers_using_an_independent_mask() {
+        let sample = |i| Box::new(Expr::Sample(i));
+        let mask = Box::new(Expr::Swizzle(sample(3), [0; 4]));
+        let first = Box::new(Expr::Mix(sample(0), sample(1), mask));
+        let nested = Expr::Mix(first, sample(2), Box::new(Expr::Parameter(0)));
+        let colors = [
+            [1.0, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0, 1.0],
+            [0.25, 0.75, 0.0, 1.0],
+        ];
         assert_eq!(
-            [pixels[0], pixels[4], pixels[8], pixels[12]],
-            [0, 255, encode_srgb(0.1), 255]
+            eval(&nested, &colors, &[[0.5; 4]]),
+            [0.375, 0.125, 0.5, 1.0]
         );
-        assert_eq!((grate.width, grate.height), (4, 2));
     }
 }

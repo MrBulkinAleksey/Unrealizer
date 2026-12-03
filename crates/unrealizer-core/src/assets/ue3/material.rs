@@ -14,6 +14,7 @@ use crate::ir::material::BlendMode;
 use crate::package::{ObjectRef, Package};
 
 use super::props::{self, PropTag};
+pub(crate) mod layers;
 mod specular;
 pub(crate) use specular::Specular;
 
@@ -580,7 +581,7 @@ pub(crate) struct Surface {
     pub alpha_cutoff: Option<f32>,
     pub opacity: Option<OpacityInput>,
     pub beam: Option<BeamParameters>,
-    pub grate: Option<[i32; 5]>,
+    pub layers: Option<layers::Layers>,
     pub glass_stain: Option<i32>,
     pub specular: Option<Specular>,
 }
@@ -610,6 +611,30 @@ pub(crate) enum SurfaceSource {
 pub(crate) enum OpacityInput {
     Constant(f32),
     Texture { reference: i32, channel: usize },
+}
+
+fn finite_float(pkg: &Package, bytes: &[u8]) -> Option<f32> {
+    PkgReader::new(bytes, pkg)
+        .read_f32()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
+fn property<'a>(fields: &Tagged<'a>, name: &str) -> Option<&'a [u8]> {
+    fields
+        .iter()
+        .find_map(|(tag, p)| (tag.name == name).then_some(*p))
+}
+
+fn parameter_name(pkg: &Package, fields: &Tagged<'_>) -> Option<String> {
+    let (tag, payload) = fields.iter().find(|(tag, _)| tag.name == "ParameterName")?;
+    props::read_fname_value(&mut PkgReader::new(payload, pkg), pkg, tag).ok()
+}
+
+fn expression<'a>(pkg: &Package, data: &'a [u8], r: i32) -> Option<(String, Tagged<'a>)> {
+    let export = pkg.exports.get(usize::try_from(r).ok()?.checked_sub(1)?)?;
+    let fields = tagged(pkg, export_bytes(pkg, data, r)?.get(4..)?)?;
+    Some((export_class_name(pkg, export), fields))
 }
 
 fn linear_color(pkg: &Package, bytes: &[u8]) -> Option<[f32; 4]> {
@@ -733,7 +758,6 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
     let name = export.object_name.to_ascii_lowercase();
     let is_beam = name == "m_un_volumetrics_lightbeam_cheap_02";
     let is_window = name.starts_with("m_hu_deck_sm_fwindow_glass");
-    let is_grate = name == "m_lt_floors_bsp_grate_pipes";
     let mut phong = true;
     let mut opacity = None;
     let mut opacity_mask = None;
@@ -791,17 +815,6 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
                 ])
             })();
         }
-        if is_grate {
-            surface.grate = (|| {
-                Some([
-                    texture_ref("T_LT_Floors_BSP_Grate_alpha")?,
-                    texture_ref("T_LT_Floors_BSP_Recycle05")?,
-                    texture_ref("T_LT_Bridge_SM_Bridge_engine_D")?,
-                    texture_ref("T_LT_Floors_BSP_Recycle05_N")?,
-                    texture_ref("T_LT_Bridge_SM_Bridge_engine_N")?,
-                ])
-            })();
-        }
     }
     let input = match surface.blend {
         BlendMode::Opaque => None,
@@ -809,6 +822,9 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
         _ => opacity,
     };
     surface.opacity = input.and_then(|payload| simple_opacity(pkg, data, payload));
+    if surface.blend == BlendMode::Opaque && !surface.unlit {
+        surface.layers = layers::read(pkg, data, &tags);
+    }
     if phong && surface.blend == BlendMode::Opaque {
         surface.specular = specular::read(pkg, data, &tags);
     }
@@ -1064,6 +1080,137 @@ mod tests {
         buf.extend_from_slice(&size.to_le_bytes());
         buf.extend_from_slice(&0i32.to_le_bytes()); // array_index
         buf.extend_from_slice(extra);
+    }
+
+    #[test]
+    fn reads_three_layers_and_an_inherited_texture_parameter() {
+        let names = [
+            "None",
+            "StructProperty",
+            "ObjectProperty",
+            "NameProperty",
+            "ArrayProperty",
+            "Input",
+            "DiffuseColor",
+            "Expression",
+            "A",
+            "B",
+            "Alpha",
+            "Texture",
+            "ParameterName",
+            "ParameterValue",
+            "TextureParameterValues",
+            "Detail",
+        ];
+        let id = |name| names.iter().position(|&n| n == name).unwrap() as i32;
+        let object = |buf: &mut Vec<u8>, name, reference: i32| {
+            push_tag(
+                buf,
+                id(name),
+                id("ObjectProperty"),
+                4,
+                &reference.to_le_bytes(),
+            );
+        };
+        let name_prop = |buf: &mut Vec<u8>, name, value| {
+            let mut payload = id(value).to_le_bytes().to_vec();
+            payload.extend(0_i32.to_le_bytes());
+            push_tag(buf, id(name), id("NameProperty"), 8, &payload);
+        };
+        let input = |buf: &mut Vec<u8>, name, expression| {
+            let mut payload = Vec::new();
+            object(&mut payload, "Expression", expression);
+            payload.extend([0; 8]);
+            let mut extra = id("Input").to_le_bytes().to_vec();
+            extra.extend(0_i32.to_le_bytes());
+            extra.extend(&payload);
+            push_tag(
+                buf,
+                id(name),
+                id("StructProperty"),
+                payload.len() as i32,
+                &extra,
+            );
+        };
+
+        let mut data = Vec::new();
+        let mut exports = Vec::new();
+        let mut export = |class, mut bytes: Vec<u8>| {
+            bytes.extend([0; 8]);
+            exports.push(ExportEntry {
+                object_name: format!("LayerFixture{}", exports.len() + 1),
+                class: ObjectRef::Import(class),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                flags: 0,
+                serial_size: bytes.len() as i64,
+                serial_offset: data.len() as i64,
+            });
+            data.extend(bytes);
+        };
+        let mut material = vec![0; 4];
+        input(&mut material, "DiffuseColor", 2);
+        export(0, material);
+        for (a, b) in [(3, 6), (4, 5)] {
+            let mut mix = vec![0; 4];
+            input(&mut mix, "A", a);
+            input(&mut mix, "B", b);
+            input(&mut mix, "Alpha", 7);
+            export(2, mix);
+        }
+        for r in 21..=24 {
+            let mut sample = vec![0; 4];
+            object(&mut sample, "Texture", r);
+            if r == 23 {
+                name_prop(&mut sample, "ParameterName", "Detail");
+            }
+            export(if r == 23 { 4 } else { 3 }, sample);
+        }
+        let mut instance = vec![0; 4];
+        let mut overrides = 1_i32.to_le_bytes().to_vec();
+        name_prop(&mut overrides, "ParameterName", "Detail");
+        object(&mut overrides, "ParameterValue", 25);
+        overrides.extend([0; 8]);
+        push_tag(
+            &mut instance,
+            id("TextureParameterValues"),
+            id("ArrayProperty"),
+            overrides.len() as i32,
+            &overrides,
+        );
+        export(1, instance);
+        let mut pkg = test_pkg(names.into_iter().map(str::to_string).collect(), exports);
+        pkg.imports.extend(
+            [
+                "LinearInterpolate",
+                "TextureSample",
+                "TextureSampleParameter2D",
+            ]
+            .map(|class| ImportEntry {
+                class_package: "Core".into(),
+                class_name: "Class".into(),
+                outer: ObjectRef::Null,
+                object_name: format!("MaterialExpression{class}"),
+            }),
+        );
+
+        let Some(SurfaceSource::Material(surface)) = surface_source(&pkg, &data, 1) else {
+            panic!("expected layered material");
+        };
+        let mut color = surface.layers.unwrap().color;
+        assert_eq!(color.mixes, 2);
+        let samples: Vec<_> = color
+            .samples
+            .iter()
+            .map(|sample| sample.reference)
+            .collect();
+        assert_eq!(samples, [21, 22, 24, 23, 24]);
+        let mut overridden = Vec::new();
+        color.apply_instance(&pkg, &data, 8, |slot, reference| {
+            overridden.push((slot, reference))
+        });
+        assert_eq!(overridden, [(3, 25)]);
     }
 
     #[test]
