@@ -17,14 +17,17 @@ use super::props;
 
 #[derive(Serialize)]
 pub struct Clip {
-    id: u32,
+    pub(crate) id: u32,
     title: String,
-    duration: f32,
-    play_rate: f32,
-    looping: bool,
+    pub(crate) duration: f32,
+    pub(crate) play_rate: f32,
+    pub(crate) looping: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) events: Vec<Event>,
     pub(crate) start_on_load: bool,
     pub(crate) preview_delays: Option<[f32; 2]>,
     pub(crate) moves: Vec<Motion>,
+    pub(crate) scales: Vec<Scale>,
     pub(crate) scalars: Vec<Scalar>,
     pub(crate) unsupported_tracks: usize,
 }
@@ -32,8 +35,17 @@ pub struct Clip {
 #[derive(Serialize)]
 pub(crate) struct Motion {
     actor: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    world: bool,
     position: Vec<VectorKey>,
     rotation: Vec<VectorKey>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct Scale {
+    pub(crate) actor: u32,
+    pub(crate) draw_scale: f32,
+    keys: Vec<VectorKey>,
 }
 
 #[derive(Serialize)]
@@ -46,6 +58,14 @@ pub(crate) struct Scalar {
 }
 
 #[derive(Serialize)]
+pub(crate) struct Event {
+    name: String,
+    time: f32,
+    forwards: bool,
+    backwards: bool,
+}
+
+#[derive(Clone, Serialize)]
 struct VectorKey {
     time: f32,
     value: [f32; 3],
@@ -108,7 +128,7 @@ fn vector_keys(mut r: PkgReader<'_>) -> Option<Vec<VectorKey>> {
     Some(keys)
 }
 
-fn fstring(mut r: PkgReader<'_>) -> Option<String> {
+pub(super) fn fstring(mut r: PkgReader<'_>) -> Option<String> {
     let len = r.remaining();
     read_fstring_fixed(&mut BinaryReader::new(r.read_bytes(len).ok()?)).ok()
 }
@@ -121,7 +141,7 @@ fn object_array(mut r: PkgReader<'_>) -> Option<Vec<u32>> {
     (0..count).map(|_| positive_ref(&mut r)).collect()
 }
 
-fn bindings(mut r: PkgReader<'_>) -> Option<HashMap<String, u32>> {
+fn bindings(mut r: PkgReader<'_>) -> Option<HashMap<String, Vec<u32>>> {
     let pkg = r.pkg();
     let count = usize::try_from(r.read_i32().ok()?).ok()?;
     if count > r.remaining() / 8 {
@@ -136,9 +156,7 @@ fn bindings(mut r: PkgReader<'_>) -> Option<HashMap<String, u32>> {
             if tag.name == "LinkDesc" && tag.is_type("StrProperty") {
                 name = fstring(field);
             } else if tag.name == "LinkedVariables" && tag.is_type("ArrayProperty") {
-                if let Some([id]) = object_array(field).as_deref() {
-                    target = Some(*id);
-                }
+                target = object_array(field).filter(|ids| !ids.is_empty());
             }
         }
         if let (Some(name), Some(target)) = (name, target) {
@@ -150,41 +168,43 @@ fn bindings(mut r: PkgReader<'_>) -> Option<HashMap<String, u32>> {
     Some(result)
 }
 
-struct Source<'a> {
-    pkg: &'a Package,
-    data: &'a [u8],
+pub(super) struct Source<'a> {
+    pub(super) pkg: &'a Package,
+    pub(super) data: &'a [u8],
 }
 
 impl<'a> Source<'a> {
-    fn field(&self, id: u32, name: &str, ty: &str) -> Option<PkgReader<'a>> {
+    pub(super) fn field(&self, id: u32, name: &str, ty: &str) -> Option<PkgReader<'a>> {
         property(reader(self.pkg, self.data, self.entry(id)?)?, name, ty)
     }
 
-    fn entry(&self, id: u32) -> Option<&'a ExportEntry> {
+    pub(super) fn entry(&self, id: u32) -> Option<&'a ExportEntry> {
         self.pkg.exports.get(id.checked_sub(1)? as usize)
     }
 
-    fn class(&self, id: u32, name: &str) -> bool {
+    pub(super) fn class(&self, id: u32, name: &str) -> bool {
         self.entry(id)
             .is_some_and(|entry| export_class_name(self.pkg, entry) == name)
     }
 
-    fn name(&self, id: u32, name: &str, ty: &str) -> Option<String> {
+    pub(super) fn name(&self, id: u32, name: &str, ty: &str) -> Option<String> {
         read_fname_text(&mut self.field(id, name, ty)?, self.pkg).ok()
     }
 
-    fn boolean(&self, id: u32, name: &str) -> bool {
-        reader(self.pkg, self.data, self.entry(id).unwrap())
-            .and_then(|mut r| {
-                while let Some(tag) = props::read_tag(&mut r, self.pkg).ok()? {
-                    if tag.name == name && tag.is_type("BoolProperty") {
-                        return props::read_bool_value(&tag).ok();
-                    }
-                    value(&mut r, &tag)?;
+    pub(super) fn flag(&self, id: u32, name: &str) -> Option<bool> {
+        reader(self.pkg, self.data, self.entry(id)?).and_then(|mut r| {
+            while let Some(tag) = props::read_tag(&mut r, self.pkg).ok()? {
+                if tag.name == name && tag.is_type("BoolProperty") {
+                    return props::read_bool_value(&tag).ok();
                 }
-                None
-            })
-            .unwrap_or(false)
+                value(&mut r, &tag)?;
+            }
+            None
+        })
+    }
+
+    fn boolean(&self, id: u32, name: &str) -> bool {
+        self.flag(id, name).unwrap_or_default()
     }
 
     fn target(&self, id: u32, name: &str) -> Option<u32> {
@@ -192,8 +212,12 @@ impl<'a> Source<'a> {
     }
 
     fn motion(&self, id: u32, actor: u32) -> Option<Motion> {
-        if self.name(id, "MoveFrame", "ByteProperty")?.as_str() != "IMF_RelativeToInitial"
-            || self.boolean(id, "bUseQuatInterpolation")
+        let world = match self.name(id, "MoveFrame", "ByteProperty").as_deref() {
+            None | Some("IMF_World") => true, // Value zero, omitted on cooked world-space tracks.
+            Some("IMF_RelativeToInitial") => false,
+            _ => return None,
+        };
+        if self.boolean(id, "bUseQuatInterpolation")
             || self
                 .field(id, "SubTracks", "ArrayProperty")
                 .is_some_and(|mut r| r.read_i32().ok() != Some(0))
@@ -206,6 +230,7 @@ impl<'a> Source<'a> {
         };
         Some(Motion {
             actor,
+            world,
             position: keys("PosTrack")?,
             rotation: keys("EulerTrack")?,
         })
@@ -223,16 +248,51 @@ impl<'a> Source<'a> {
         })
     }
 
+    fn events(&self, track: u32, duration: f32) -> Option<Vec<Event>> {
+        let mut r = self.field(track, "EventTrack", "ArrayProperty")?;
+        let count = usize::try_from(r.read_i32().ok()?).ok()?;
+        if count > r.remaining() / 8 {
+            return None;
+        }
+        let forwards = self.flag(track, "bFireEventsWhenForwards").unwrap_or(true);
+        let backwards = self.flag(track, "bFireEventsWhenBackwards").unwrap_or(true);
+        let mut events = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut time = 0.0;
+            let mut name = None;
+            while let Some(tag) = props::read_tag(&mut r, self.pkg).ok()? {
+                let mut field = value(&mut r, &tag)?;
+                if tag.name == "Time" && tag.is_type("FloatProperty") {
+                    time = field.read_f32().ok()?;
+                } else if tag.name == "EventName" && tag.is_type("NameProperty") {
+                    name = Some(read_fname_text(&mut field, self.pkg).ok()?);
+                }
+            }
+            if time.is_finite() && time >= 0.0 && time <= duration {
+                events.push(Event {
+                    name: name?,
+                    time,
+                    forwards,
+                    backwards,
+                });
+            }
+        }
+        Some(events)
+    }
+
     fn clip(&self, id: u32, mesh_actors: &HashSet<u32>) -> Option<Clip> {
         let vars = bindings(self.field(id, "VariableLinks", "ArrayProperty")?)?;
-        let data = *vars.get("Data")?;
+        let [data] = vars.get("Data")?.as_slice() else {
+            return None;
+        };
+        let data = *data;
         if !self.class(data, "InterpData") {
             return None;
         }
+        // Cooked UT3 packages omit the class default of five seconds.
         let duration = self
-            .field(data, "InterpLength", "FloatProperty")?
-            .read_f32()
-            .ok()?;
+            .field(data, "InterpLength", "FloatProperty")
+            .map_or(Some(5.0), |mut value| value.read_f32().ok())?;
         let play_rate = self
             .field(id, "PlayRate", "FloatProperty")
             .map_or(Some(1.0), |mut rate| rate.read_f32().ok())?;
@@ -248,18 +308,23 @@ impl<'a> Source<'a> {
             duration,
             play_rate,
             looping: self.boolean(id, "bLooping"),
+            events: Vec::new(),
             start_on_load: false,
             preview_delays: None,
             moves: Vec::new(),
+            scales: Vec::new(),
             scalars: Vec::new(),
             unsupported_tracks: 0,
         };
         for group in object_array(self.field(data, "InterpGroups", "ArrayProperty")?)? {
-            let target = self
+            let targets = self
                 .name(group, "GroupName", "NameProperty")
                 .and_then(|name| vars.get(&name))
+                .into_iter()
+                .flatten()
                 .filter(|&&id| self.class(id, "SeqVar_Object"))
-                .and_then(|&id| self.target(id, "ObjValue"));
+                .filter_map(|&id| self.target(id, "ObjValue"))
+                .collect::<Vec<_>>();
             let Some(tracks) = self
                 .field(group, "InterpTracks", "ArrayProperty")
                 .and_then(object_array)
@@ -271,24 +336,66 @@ impl<'a> Source<'a> {
                 if self.boolean(track, "bDisableTrack") {
                     continue;
                 }
-                if let Some(actor) = target.filter(|id| mesh_actors.contains(id)) {
-                    if self.class(track, "InterpTrackMove") {
-                        if let Some(motion) = self.motion(track, actor) {
-                            clip.moves.push(motion);
-                            continue;
-                        }
-                    }
-                }
-                if self.class(track, "InterpTrackFloatMaterialParam") {
-                    if let Some(scalar) = target.and_then(|id| self.scalar(track, id)) {
-                        clip.scalars.push(scalar);
+                if self.class(track, "InterpTrackEvent") {
+                    if let Some(events) = self.events(track, duration) {
+                        clip.events.extend(events);
                         continue;
                     }
+                }
+                let mesh_targets = targets
+                    .iter()
+                    .copied()
+                    .filter(|id| mesh_actors.contains(id));
+                let supported = match export_class_name(self.pkg, self.entry(track)?).as_str() {
+                    "InterpTrackMove" => {
+                        let decoded: Vec<_> = mesh_targets
+                            .filter_map(|actor| self.motion(track, actor))
+                            .collect();
+                        let count = decoded.len();
+                        clip.moves.extend(decoded);
+                        count
+                    }
+                    "InterpTrackFloatMaterialParam" => {
+                        let decoded: Vec<_> = targets
+                            .iter()
+                            .filter_map(|&actor| self.scalar(track, actor))
+                            .collect();
+                        let count = decoded.len();
+                        clip.scalars.extend(decoded);
+                        count
+                    }
+                    "InterpTrackVectorProp"
+                        if self.name(track, "PropertyName", "NameProperty").as_deref()
+                            == Some("DrawScale3D") =>
+                    {
+                        let vector = self
+                            .field(track, "VectorTrack", "StructProperty")
+                            .and_then(|field| property(field, "Points", "ArrayProperty"));
+                        if let Some(keys) = vector.and_then(vector_keys) {
+                            let decoded: Vec<_> = mesh_targets
+                                .map(|actor| Scale {
+                                    actor,
+                                    draw_scale: 1.0,
+                                    keys: keys.clone(),
+                                })
+                                .collect();
+                            let count = decoded.len();
+                            clip.scales.extend(decoded);
+                            count
+                        } else {
+                            0
+                        }
+                    }
+                    _ => 0,
+                };
+                if supported > 0 && supported == targets.len() {
+                    continue;
                 }
                 clip.unsupported_tracks += 1;
             }
         }
-        (!clip.moves.is_empty() || !clip.scalars.is_empty()).then_some(clip)
+        (!clip.moves.is_empty() || !clip.scales.is_empty() || !clip.scalars.is_empty())
+            .then_some(clip)
     }
 }
 

@@ -7,6 +7,7 @@
 
 mod anim;
 pub(crate) mod composite;
+pub(crate) mod kismet;
 pub mod level;
 pub(crate) mod lifts;
 pub(crate) mod lightmap;

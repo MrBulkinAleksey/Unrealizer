@@ -1,0 +1,17 @@
+{
+    "FileVersion": 3,
+    "Version": 1,
+    "VersionName": "1.0",
+    "FriendlyName": "Unrealizer Kismet",
+    "Description": "Plays supported startup-driven sequences imported from UE3 maps.",
+    "Category": "Gameplay",
+    "EnabledByDefault": true,
+    "CanContainContent": false,
+    "Modules": [
+        {
+            "Name": "UnrealizerKismet",
+            "Type": "Runtime",
+            "LoadingPhase": "Default"
+        }
+    ]
+}

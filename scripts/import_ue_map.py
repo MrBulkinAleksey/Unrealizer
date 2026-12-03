@@ -613,15 +613,16 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         height_layers, post_process_volumes = helper['import_atmosphere'](
             editor, world, destination, height_fog, map_actors, **options)
 
-    matinee_clips = matinee_autoplay = 0
+    matinee_clips = matinee_autoplay = kismet_nodes = 0
     if clips := sidecar.get('matinee'):
         helper = runpy.run_path(str(gltf_path.with_name('import_ue_matinee.py')))
         lift_exports = {actor['id'] for actor in map_actors if actor.get('lift_motion')}
         placements = {export: component for node, component in by_node.items()
                       if (export := gltf['nodes'][node].get('extras', {}).get('unrealizer_source_export'))
                       is not None and export not in lift_exports}
-        matinee_clips, matinee_autoplay = helper['import_matinee'](
-            editor, destination, clips, placements, world_scale, preview_delayed_matinee)
+        matinee_clips, matinee_autoplay, kismet_nodes = helper['import_matinee'](
+            editor, destination, clips, placements, world_scale, preview_delayed_matinee,
+            graph=sidecar.get('kismet'), actors=map_actors)
 
     nav_bounds_created, nav_projected, nav_anchors = False, 0, 0
     if build_navigation:
@@ -652,6 +653,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             'navigation_anchors_projected': nav_projected,
             'matinee_clips': matinee_clips,
             'matinee_autoplay': matinee_autoplay,
+            'kismet_nodes': kismet_nodes,
             'spotlight_ranges': len(spots_by_node),
             'baked_lightmaps': baked_count,
             'bsp_lightmap_sections': bsp_count,

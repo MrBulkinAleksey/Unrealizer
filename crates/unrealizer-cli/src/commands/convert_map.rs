@@ -278,6 +278,9 @@ pub fn run(
             output_dir.join("import_ue_map.py"),
             include_str!("../../../../scripts/import_ue_map.py"),
         )?;
+        if let Some(graph) = &closure.kismet {
+            manifest["kismet"] = serde_json::json!(graph);
+        }
         if !closure.matinee.is_empty() {
             manifest["matinee"] = serde_json::json!(&closure.matinee);
             std::fs::write(
@@ -800,6 +803,7 @@ mod tests {
             fog_sheets: Default::default(),
             surface_layers: Default::default(),
             matinee: Default::default(),
+            kismet: None,
             actors: vec![
                 (IrActor::new("Door", "StaticMeshActor"), Some(0)),
                 (IrActor::new("Light", "PointLight"), None),

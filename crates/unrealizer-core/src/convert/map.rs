@@ -119,6 +119,7 @@ fn import_path(pkg: &Package, index: u32) -> Option<(String, String)> {
 /// A resolved map, ready for export.
 pub struct MapClosure {
     pub matinee: Vec<crate::assets::ue3::matinee::Clip>,
+    pub kismet: Option<crate::assets::ue3::kismet::Graph>,
     pub level: IrLevel,
     /// World geometry (the BSP), sections indexing the shared slot lists.
     pub world: IrSkeletalMesh,
@@ -1008,6 +1009,7 @@ pub fn load_map(
 
     Ok(MapClosure {
         matinee: Vec::new(),
+        kismet: None,
         level,
         world,
         terrains,
@@ -1055,6 +1057,7 @@ pub fn load_linear_map(
 
     Ok(MapClosure {
         matinee: Vec::new(),
+        kismet: None,
         level,
         world,
         terrains: Vec::new(),
@@ -2519,7 +2522,14 @@ fn load_ue3_map(
             .filter_map(|(actor, mesh)| (*mesh).and(actor.source_export))
             .collect(),
     );
+    let draw_scales: HashMap<_, _> = actors
+        .iter()
+        .filter_map(|(actor, _)| Some((actor.source_export?, actor.draw_scale)))
+        .collect();
     for clip in &mut matinee {
+        for track in &mut clip.scales {
+            track.draw_scale = draw_scales[&track.actor];
+        }
         clip.scalars.retain_mut(|scalar| {
             let slot = slots.index.get(&(None, scalar.instance as i32));
             let graph = slot.and_then(|slot| slots.surface_layers.get(slot));
@@ -2539,15 +2549,19 @@ fn load_ue3_map(
             false
         });
     }
-    matinee.retain(|clip| !clip.moves.is_empty() || !clip.scalars.is_empty());
+    matinee.retain(|clip| {
+        !clip.moves.is_empty() || !clip.scales.is_empty() || !clip.scalars.is_empty()
+    });
     if !matinee.is_empty() {
         report.preserve(format!(
             "{} Matinee clips with mesh or material tracks",
             matinee.len()
         ));
     }
+    let kismet = crate::assets::ue3::kismet::graph(pkg, data, &matinee);
     Ok(MapClosure {
         matinee,
+        kismet,
         level,
         world,
         terrains,
