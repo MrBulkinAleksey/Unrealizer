@@ -446,6 +446,12 @@ impl ViewerApp {
         if app.prefs.check_updates_on_startup {
             app.start_update_check(&cc.egui_ctx, false);
         }
+        if let Some(p) = start.as_ref().filter(|p| !p.exists()) {
+            app.log(
+                LogLevel::Error,
+                format!("Can't open {}: no such file or folder", p.display()),
+            );
+        }
         if let Some(p) = start
             .as_ref()
             .filter(|p| crate::script_editor::is_script_path(p))
