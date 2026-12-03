@@ -19,6 +19,7 @@ pub(crate) mod layers;
 mod specular;
 mod surface_mask;
 pub(crate) use specular::Specular;
+pub(crate) use surface_mask::GlassDistortion;
 
 const MAX_DEPTH: usize = 8;
 

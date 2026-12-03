@@ -333,7 +333,7 @@ pub fn run(
             manifest["fog_sheets"] = serde_json::Value::Object(sheets);
         }
         if !closure.surface_layers.is_empty() {
-            use unrealizer_core::convert::map::MapSurfaceLayer;
+            use unrealizer_core::convert::map::{MapGlassDistortion, MapSurfaceLayer};
 
             let folder = output_dir.join("surface_layers");
             std::fs::create_dir_all(&folder)?;
@@ -351,17 +351,27 @@ pub fn run(
                         channel,
                         gain,
                         bias,
-                        normal,
+                        stain_gain,
+                        distortion,
                         damage,
                     } => {
-                        let normal = normal.as_ref().map(|t| write(t, "normal")).transpose()?;
+                        let (distortion, normal) = match distortion {
+                            MapGlassDistortion::DirtRamp(gain) => {
+                                (serde_json::json!({"kind": "dirt_ramp", "gain": gain}), None)
+                            }
+                            MapGlassDistortion::NormalChannel { texture, channel } => (
+                                serde_json::json!({"kind": "normal_channel", "channel": channel}),
+                                Some(write(&texture, "normal")?),
+                            ),
+                        };
                         let cracks = damage
                             .as_ref()
                             .map(|(t, _)| write(t, "damage"))
                             .transpose()?;
                         serde_json::json!({
                             "kind": "glass", "mask": write(&mask, "mask")?, "channel": channel,
-                            "gain": gain, "bias": bias, "normal": normal, "damage": cracks,
+                            "gain": gain, "bias": bias, "stain_gain": stain_gain,
+                            "distortion": distortion, "normal": normal, "damage": cracks,
                             "damage_gain": damage.map_or(0.0, |(_, strength)| strength),
                         })
                     }

@@ -10,8 +10,13 @@ def import_glass(folder, destination, layers, components, place, import_texture)
 
     def build(tools, folder, destination, slot, source):
         channel = source['channel']
+        gain = source['gain']
+        bias = source['bias']
+        stain_gain = source.get('stain_gain')
         if (type(channel) is not int or not 0 <= channel < 4
-                or not all(math.isfinite(x) for x in (source['gain'], source['bias'], source['damage_gain']))):
+                or not math.isfinite(bias) or not math.isfinite(source['damage_gain'])
+                or (gain is not None and not math.isfinite(gain))
+                or (stain_gain is not None and not math.isfinite(stain_gain))):
             raise ValueError(f'Invalid UE3 glass layer {slot}')
         name = f'M_UE3_Glass_{slot}'
         path = f'{destination}/{name}'
@@ -65,55 +70,56 @@ def import_glass(folder, destination, layers, components, place, import_texture)
                     raise RuntimeError(f'Could not connect glass input {name}')
             return result
 
+        def ramp(value):
+            return f'lerp(SourceMask[{channel}], {value:.9g}, SourceMask[{channel}])'
+
         mask = sample('mask', -850, -280)
-        dirty = custom(
-            'UE3 stained-glass ramp', [('SourceMask', mask, 'RGBA')],
-            f'float m = SourceMask[{channel}]; return saturate(lerp(m, {source["gain"]:.9g}, m));',
-            unreal.CustomMaterialOutputType.CMOT_FLOAT1, -580, -280,
-        )
-        damage = sample('damage', -850, 0) if source.get('damage') else None
-        camera = node(unreal.MaterialExpressionCameraVectorWS, -850, 260)
-        tangent = node(unreal.MaterialExpressionTransform, -640, 260)
-        tangent.set_editor_property('transform_source_type',
-                                    unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_WORLD)
-        tangent.set_editor_property('transform_type', unreal.MaterialVectorCoordTransform.TRANSFORM_TANGENT)
-        if not library.connect_material_expressions(camera, '', tangent, 'Input'):
-            raise RuntimeError('Could not connect the glass camera vector')
-        inputs = [('Dirt', dirty, ''), ('ViewTS', tangent, '')]
-        if damage is not None:
-            inputs.append(('Damage', damage, 'RGB'))
-        damage_term = f'+ 0.6 * {source["damage_gain"]:.9g} * Damage.r' if damage is not None else ''
+        mask_input = ('SourceMask', mask, 'RGBA')
+        curve = ramp(gain) if gain is not None else '0.0'
         opacity = custom(
-            'Dirt coverage and grazing angle', inputs,
-            f'''
-float grazing = 1.0 - abs(normalize(ViewTS).z);
-return min(0.94, saturate(0.015 + Dirt * (0.67 + 0.18 * grazing)
-    + {source["bias"]:.9g} * 0.25 {damage_term}));
-'''.strip(),
-            unreal.CustomMaterialOutputType.CMOT_FLOAT1, -300, -230,
+            'UE3 stained-glass opacity', [mask_input],
+            f'return saturate({curve} + {bias:.9g});',
+            unreal.CustomMaterialOutputType.CMOT_FLOAT1, -320, -240,
         )
-        damage_color = f'+ {source["damage_gain"]:.9g} * Damage' if damage is not None else ''
+        color_inputs = [mask_input]
+        stain = (f'SourceMask.rgb * {stain_gain:.9g}' if stain_gain is not None
+                 else 'lerp(float3(0.016, 0.019, 0.025), float3(0.065, 0.061, 0.055), '
+                      f'saturate({curve}))')
+        if source.get('damage'):
+            damage = sample('damage', -850, 0)
+            color_inputs.append(('Damage', damage, 'RGB'))
+            stain += f' + {source["damage_gain"]:.9g} * Damage'
         color = custom(
-            'Glass and dirt colors', inputs,
-            f'''
-return lerp(float3(0.016, 0.019, 0.025), float3(0.065, 0.061, 0.055), Dirt) {damage_color};
-'''.strip(),
-            unreal.CustomMaterialOutputType.CMOT_FLOAT3, -300, -10,
+            'UE3 emissive dirt and damage', color_inputs, f'return {stain};',
+            unreal.CustomMaterialOutputType.CMOT_FLOAT3, -320, -10,
+        )
+
+        distortion = source.get('distortion', {'kind': 'dirt_ramp', 'gain': gain})
+        if distortion['kind'] == 'dirt_ramp' and math.isfinite(distortion['gain']):
+            offset_inputs = [mask_input]
+            offset_value = ramp(distortion['gain'])
+        elif (distortion['kind'] == 'normal_channel' and type(distortion['channel']) is int
+              and 0 <= distortion['channel'] < 3):
+            normal = sample('normal', -850, 380)
+            offset_inputs = [('NormalMap', normal, 'RGB')]
+            offset_value = f'NormalMap[{distortion["channel"]}]'
+        else:
+            raise ValueError(f'Invalid UE3 glass distortion for {slot}')
+        material.set_editor_property('refraction_method', unreal.RefractionMode.RM_2D_OFFSET)
+        offset = custom(
+            'UE3 screen-space distortion', offset_inputs,
+            f"""
+float sourceOffset = clamp({offset_value}, -63.75, 63.75) / 255.0;
+// Undo the 2D refraction pass's resolution and horizontal FOV scaling.
+// Both UE3 and UE5 flip Y as they apply their signed offsets.
+float projectionScale = 0.00023 * ResolvedView.ViewSizeAndInvSize.x * abs(ResolvedView.ViewToClip[0][0]);
+return sourceOffset.xx / max(projectionScale, 0.001);
+""".strip(),
+            unreal.CustomMaterialOutputType.CMOT_FLOAT2, -320, 240,
         )
         outputs = [(opacity, unreal.MaterialProperty.MP_OPACITY),
-                   (color, unreal.MaterialProperty.MP_EMISSIVE_COLOR)]
-        if source.get('normal'):
-            normal = sample('normal', -850, 565)
-            material.set_editor_property('refraction_method', unreal.RefractionMode.RM_2D_OFFSET)
-            guard = node(unreal.MaterialExpressionDepthFade, -590, 565)
-            guard.set_editor_property('fade_distance_default', 8.0)
-            offset = custom(
-                'Dirt-scaled glass distortion',
-                [('Wave', normal, 'RGB'), ('Dirt', dirty, ''), ('DepthGuard', guard, '')],
-                'return Wave.xy * (0.0016 * Dirt * Dirt * DepthGuard);',
-                unreal.CustomMaterialOutputType.CMOT_FLOAT2, -300, 240,
-            )
-            outputs.append((offset, unreal.MaterialProperty.MP_REFRACTION))
+                   (color, unreal.MaterialProperty.MP_EMISSIVE_COLOR),
+                   (offset, unreal.MaterialProperty.MP_REFRACTION)]
         for output, target in outputs:
             if not library.connect_material_property(output, '', target):
                 raise RuntimeError(f'Could not connect glass output {target}')

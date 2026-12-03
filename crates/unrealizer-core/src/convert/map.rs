@@ -12,7 +12,7 @@ use crate::assets::common::export_class_name;
 use crate::assets::ue2::material::{
     is_ue2_material_class, resolve_ue2_material, ResolvedUe2Material, Ue2PackageResolver,
 };
-use crate::assets::ue3::material::{channel_source, Channel, ChannelSource};
+use crate::assets::ue3::material::{channel_source, Channel, ChannelSource, GlassDistortion};
 use crate::assets::{level, ue1};
 use crate::error::{ParseError, Result};
 use crate::ir::fidelity::FidelityReport;
@@ -181,9 +181,10 @@ pub enum MapSurfaceLayer {
     Glass {
         mask: IrTexture,
         channel: usize,
-        gain: f32,
+        gain: Option<f32>,
         bias: f32,
-        normal: Option<IrTexture>,
+        stain_gain: Option<f32>,
+        distortion: MapGlassDistortion,
         damage: Option<(IrTexture, f32)>,
     },
     Reflection {
@@ -192,6 +193,11 @@ pub enum MapSurfaceLayer {
         texture: IrTexture,
         strength: f32,
     },
+}
+
+pub enum MapGlassDistortion {
+    DirtRamp(f32),
+    NormalChannel { texture: IrTexture, channel: usize },
 }
 
 /// Phong inputs used by UE3 baked specular. They are separate from glTF PBR.
@@ -1159,26 +1165,35 @@ impl Ue3SlotTable {
                 }
             }
             if let Some(glass) = &surface.glass_layer {
-                if let Some(mask) = decode(glass.mask.reference) {
-                    let normal = glass
-                        .normal
-                        .and_then(&mut decode)
-                        .and_then(|texture| texture.to_unreal_normal());
+                let profile = (|| {
+                    let mask = decode(glass.mask.reference)?;
+                    let distortion = match glass.distortion {
+                        GlassDistortion::DirtRamp(gain) => MapGlassDistortion::DirtRamp(gain),
+                        GlassDistortion::NormalChannel(sample) => {
+                            MapGlassDistortion::NormalChannel {
+                                texture: decode(sample.reference)?.to_unreal_normal()?,
+                                channel: sample.channel,
+                            }
+                        }
+                    };
                     let damage = glass.damage.and_then(|(reference, strength)| {
                         decode(reference).map(|texture| (texture, strength))
                     });
-                    self.surface_layers.insert(
-                        slot,
-                        MapSurfaceLayer::Glass {
-                            mask,
-                            channel: glass.mask.channel,
-                            gain: glass.gain,
-                            bias: glass.bias,
-                            normal,
-                            damage,
-                        },
+                    Some(MapSurfaceLayer::Glass {
+                        mask,
+                        channel: glass.mask.channel,
+                        gain: glass.gain,
+                        bias: glass.bias,
+                        stain_gain: glass.stain_gain,
+                        distortion,
+                        damage,
+                    })
+                })();
+                if let Some(profile) = profile {
+                    self.surface_layers.insert(slot, profile);
+                    mat.note(
+                        "source dirt colors, opacity and distortion supplied to the UE importer",
                     );
-                    mat.note("source dirt ramp and distortion supplied to the UE importer");
                 }
             }
             if let Some(layer) = &surface.reflection_layer {
