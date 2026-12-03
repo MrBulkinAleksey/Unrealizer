@@ -9,7 +9,7 @@ come across as they are in the glTF.
 bl_info = {
     "name": "Unrealizer Importer",
     "author": "Unrealizer contributors",
-    "version": (0, 2, 1),
+    "version": (0, 2, 2),
     "blender": (4, 2, 0),
     "location": "File > Import > Unreal Package (Unrealizer)",
     "description": "Import UT99, UT2004, Unreal II, UT3, UE4 and UE5 characters, weapons, meshes and maps",

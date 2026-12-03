@@ -336,10 +336,15 @@ fn target_height(target: &PosedRig) -> f32 {
     }
 }
 
-/// Load a source character from disk. UE2 packages load the full closure
-/// (skins resolved); UE1 and UE3 packages load geometry and skeleton only.
+/// Load a source character from disk with materials and textures resolved
+/// from the package and nearby game directories.
 pub fn load_source(id: &str, source: &SourceRef) -> Result<CharacterClosure> {
-    use crate::assets::{ue1, ue3};
+    use crate::assets::ue1;
+    use crate::convert::character::{
+        load_ue2_closure, load_ue3_closure, load_ue45_closure, resolve_ue2_slots_from_search,
+        resolve_ue3_slots_from_search,
+    };
+    use crate::convert::map::default_search_dirs;
     use crate::package::{EngineGeneration, Package};
 
     let (pkg, data) = Package::open(&source.package)?;
@@ -352,7 +357,7 @@ pub fn load_source(id: &str, source: &SourceRef) -> Result<CharacterClosure> {
         .to_string();
     let object_name = source.asset.clone();
 
-    match pkg.header.generation {
+    let mut closure = match pkg.header.generation {
         EngineGeneration::Ue2 => {
             let skin_data: Vec<Vec<u8>> = source
                 .skins
@@ -368,7 +373,7 @@ pub fn load_source(id: &str, source: &SourceRef) -> Result<CharacterClosure> {
                 .zip(&skin_data)
                 .map(|(p, d)| (p, d.as_slice()))
                 .collect();
-            crate::convert::character::load_ue2_closure(
+            let mut closure = load_ue2_closure(
                 CharacterSource::Ue2Package {
                     path,
                     package_name,
@@ -378,42 +383,49 @@ pub fn load_source(id: &str, source: &SourceRef) -> Result<CharacterClosure> {
                 &data,
                 source.asset.as_deref(),
                 &skins,
-            )
+            )?;
+            let dirs = default_search_dirs(&source.package, &[]);
+            resolve_ue2_slots_from_search(&mut closure, &pkg, &data, &dirs);
+            closure
         }
         EngineGeneration::Ue1 => {
             let ch = ue1::read_character(&pkg, &data)?;
-            Ok(CharacterClosure::new(
+            CharacterClosure::new(
                 CharacterSource::Ue1Package {
                     path,
                     package_name,
                     object_name,
                 },
                 ch,
-            ))
+            )
         }
         EngineGeneration::Ue3 => {
-            let ch = ue3::read_character(&pkg, &data)?;
-            Ok(CharacterClosure::new(
+            let mut closure = load_ue3_closure(
                 CharacterSource::Ue3Package {
                     path,
                     package_name,
                     object_name,
                 },
-                ch,
-            ))
-        }
-        EngineGeneration::Ue4 | EngineGeneration::Ue5 => {
-            crate::convert::character::load_ue45_closure(
-                CharacterSource::Ue45Package {
-                    path,
-                    package_name,
-                    object_name,
-                },
-                &source.package,
+                &pkg,
+                &data,
                 source.asset.as_deref(),
-            )
+            )?;
+            let dirs = default_search_dirs(&source.package, &[]);
+            resolve_ue3_slots_from_search(&mut closure, &pkg, &data, &dirs);
+            closure
         }
-    }
+        EngineGeneration::Ue4 | EngineGeneration::Ue5 => load_ue45_closure(
+            CharacterSource::Ue45Package {
+                path,
+                package_name,
+                object_name,
+            },
+            &source.package,
+            source.asset.as_deref(),
+        )?,
+    };
+    closure.character.mesh.ensure_smooth_normals();
+    Ok(closure)
 }
 
 #[cfg(test)]
@@ -581,5 +593,28 @@ mod tests {
         ));
         assert!(!closure.character.mesh.vertices.is_empty());
         assert!(!closure.character.skeleton.bones.is_empty());
+    }
+
+    #[test]
+    fn loads_ue3_closure_with_asset_and_materials() {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../test-assets/CH_Krall_Cine.upk");
+        if !path.exists() {
+            return;
+        }
+        let src = SourceRef {
+            package: path,
+            skins: Vec::new(),
+            asset: Some("SK_CH_Krall_Cine_Male01".into()),
+            bone_overrides: HashMap::new(),
+        };
+        let closure = load_source("krall", &src).unwrap();
+        assert!(matches!(closure.source, CharacterSource::Ue3Package { .. }));
+        assert_eq!(closure.character.name, "SK_CH_Krall_Cine_Male01");
+        assert!(!closure.character.mesh.vertices.is_empty());
+        assert_eq!(
+            closure.materials.len(),
+            closure.character.mesh.materials.len()
+        );
     }
 }

@@ -163,4 +163,159 @@ impl IrSkeletalMesh {
         self.vertices.push(v);
         index
     }
+
+    /// Replace placeholder `[0, 0, 1]` / `[0, 0, 0]` vertex normals (left by
+    /// UE1/UE2/UC2 readers) with smooth area-weighted vertex normals. Meshes
+    /// that already carry real normals are left untouched.
+    pub fn ensure_smooth_normals(&mut self) {
+        if !has_placeholder_normals(self) {
+            return;
+        }
+        for (idx, normal) in smooth_vertex_normals(self).into_iter().enumerate() {
+            self.vertices[idx].normal = normal;
+        }
+    }
+}
+
+/// True when the mesh has geometry and every vertex carries only a placeholder
+/// `[0, 0, 1]` or `[0, 0, 0]` normal.
+pub fn has_placeholder_normals(mesh: &IrSkeletalMesh) -> bool {
+    !mesh.vertices.is_empty()
+        && mesh.indices.len() >= 3
+        && mesh
+            .vertices
+            .iter()
+            .all(|v| v.normal == [0.0, 0.0, 1.0] || v.normal == [0.0, 0.0, 0.0])
+}
+
+fn weld_key(p: [f32; 3]) -> Option<[i64; 3]> {
+    (p[0].is_finite() && p[1].is_finite() && p[2].is_finite()).then(|| {
+        [
+            (p[0] * 1000.0).round() as i64,
+            (p[1] * 1000.0).round() as i64,
+            (p[2] * 1000.0).round() as i64,
+        ]
+    })
+}
+
+/// Compute smooth area-weighted outward vertex normals in Unreal left-handed
+/// space, welding across UV seams that share a position.
+pub fn smooth_vertex_normals(mesh: &IrSkeletalMesh) -> Vec<[f32; 3]> {
+    let mut welded: std::collections::HashMap<[i64; 3], [f32; 3]> =
+        std::collections::HashMap::with_capacity(mesh.vertices.len());
+    let mut fallback = vec![[0.0f32; 3]; mesh.vertices.len()];
+    for tri in mesh.indices.chunks_exact(3) {
+        let [a, b, c] = [tri[0] as usize, tri[1] as usize, tri[2] as usize];
+        if a.max(b).max(c) >= mesh.vertices.len() {
+            continue;
+        }
+        let pa = mesh.vertices[a].position;
+        let pb = mesh.vertices[b].position;
+        let pc = mesh.vertices[c].position;
+        let ab = [pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]];
+        let ac = [pc[0] - pa[0], pc[1] - pa[1], pc[2] - pa[2]];
+        // Unreal left-handed front faces wind clockwise in screen space (`ac x ab` points outward).
+        let n = [
+            ac[1] * ab[2] - ac[2] * ab[1],
+            ac[2] * ab[0] - ac[0] * ab[2],
+            ac[0] * ab[1] - ac[1] * ab[0],
+        ];
+        for idx in [a, b, c] {
+            if let Some(key) = weld_key(mesh.vertices[idx].position) {
+                let entry = welded.entry(key).or_insert([0.0; 3]);
+                entry[0] += n[0];
+                entry[1] += n[1];
+                entry[2] += n[2];
+            } else {
+                fallback[idx][0] += n[0];
+                fallback[idx][1] += n[1];
+                fallback[idx][2] += n[2];
+            }
+        }
+    }
+    mesh.vertices
+        .iter()
+        .enumerate()
+        .map(|(i, v)| {
+            let n = weld_key(v.position)
+                .and_then(|k| welded.get(&k).copied())
+                .unwrap_or(fallback[i]);
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            if len > 1e-8 && len.is_finite() {
+                [n[0] / len, n[1] / len, n[2] / len]
+            } else {
+                [0.0, 0.0, 1.0]
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ensure_smooth_normals_replaces_placeholders_only() {
+        let mut mesh = IrSkeletalMesh::new("tri");
+        // Unreal CW triangle (0,0,0)->(0,0,1)->(1,0,0) has ac x ab = (0, -1, 0).
+        mesh.add_vertex(IrVertex::new([0.0, 0.0, 0.0], [0.0, 0.0]));
+        mesh.add_vertex(IrVertex::new([0.0, 0.0, 1.0], [0.0, 0.0]));
+        mesh.add_vertex(IrVertex::new([1.0, 0.0, 0.0], [0.0, 0.0]));
+        mesh.indices = vec![0, 1, 2];
+        mesh.ensure_smooth_normals();
+        for v in &mesh.vertices {
+            assert!((v.normal[1] - (-1.0)).abs() < 1e-5, "{:?}", v.normal);
+        }
+
+        // Custom real normals stay untouched.
+        mesh.vertices[0].normal = [1.0, 0.0, 0.0];
+        mesh.ensure_smooth_normals();
+        assert_eq!(mesh.vertices[0].normal, [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn closed_tetrahedron_normals_point_outward_and_weld_seams() {
+        // Right-handed glTF vertices transformed back to Unreal ([x, z, y] is its own inverse):
+        // glTF CCW faces map to indices with outward (pb'-pa') x (pc'-pa').
+        let mut mesh = IrSkeletalMesh::new("tet");
+        let pts = [
+            [0.0f32, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        // Four Unreal CW outward faces (in glTF [x,z,y], each becomes CCW outward):
+        // v0=(0,0,0), v1=(1,0,0), v2=(0,1,0), v3=(0,0,1)
+        // face -Z (0,0,1): wait - in glTF y'=z, z'=y -> v0=(0,0,0), v1=(1,0,0), v2=(0,0,1), v3=(0,1,0)
+        // Check: in glTF, +Y=up: outward bottom (-Y) = (0,1,2) in [x,z,y]?
+        // (1,0,0)x(0,0,1) = (0,-1,0) -> outward -Y in glTF! In Unreal that's [0,1,2] -> n=(0,0,-1) outward!
+        for (i, &p) in pts.iter().enumerate() {
+            mesh.add_vertex(IrVertex::new(p, [i as f32 * 0.1, 0.0]));
+        }
+        // Duplicate seam vertex at pts[3] with different UV.
+        mesh.add_vertex(IrVertex::new(pts[3], [0.9, 0.9]));
+        mesh.indices = vec![
+            0, 1, 2, // base face (normal -Z)
+            0, 2, 3, // side face (normal -X)
+            0, 3, 1, // side face (normal -Y)
+            1, 3, 2, // slanted face (normal +1,+1,+1)
+        ];
+        // Adjust face winding above? Let's verify face (0,1,2):
+        // pa=(0,0,0), pb=(1,0,0), pc=(0,1,0): ab=(1,0,0), ac=(0,1,0), ac x ab = (0,0,-1) OUTWARD!
+        // face (0,2,3): pa=(0,0,0), pb=(0,1,0), pc=(0,0,1): ab=(0,1,0), ac=(0,0,1), ac x ab = (-1,0,0) OUTWARD!
+        // face (0,3,1): pa=(0,0,0), pb=(0,0,1), pc=(1,0,0): ab=(0,0,1), ac=(1,0,0), ac x ab = (0,-1,0) OUTWARD!
+        // face (1,3,2): pa=(1,0,0), pb=(0,0,1), pc=(0,1,0): ab=(-1,0,1), ac=(-1,1,0), ac x ab = (+1,+1,+1) OUTWARD!
+        mesh.ensure_smooth_normals();
+        let centroid = [0.25f32, 0.25, 0.25];
+        for (i, v) in mesh.vertices.iter().enumerate() {
+            let to_v = [
+                v.position[0] - centroid[0],
+                v.position[1] - centroid[1],
+                v.position[2] - centroid[2],
+            ];
+            let d = v.normal[0] * to_v[0] + v.normal[1] * to_v[1] + v.normal[2] * to_v[2];
+            assert!(d > 0.0, "vertex {i} normal {:?} points inward", v.normal);
+        }
+        assert_eq!(mesh.vertices[3].normal, mesh.vertices[4].normal);
+    }
 }

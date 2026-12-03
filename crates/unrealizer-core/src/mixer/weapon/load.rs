@@ -139,7 +139,7 @@ pub fn load_mesh(
     let skin_pkgs = read_all(skins)?;
     let skin_refs: Vec<(&Package, &[u8])> =
         skin_pkgs.iter().map(|(p, d)| (p, d.as_slice())).collect();
-    match (pkg.header.generation, class.as_str()) {
+    let mut closure = match (pkg.header.generation, class.as_str()) {
         (EngineGeneration::Ue1, "LodMesh" | "Mesh") => load_ue1_vertex_closure(
             CharacterSource::Ue1Package {
                 path: display,
@@ -151,7 +151,7 @@ pub fn load_mesh(
             Some(&export.object_name),
             &skin_refs,
             &dirs,
-        ),
+        )?,
         (EngineGeneration::Ue2, "SkeletalMesh") => {
             let mut c = load_ue2_closure(
                 CharacterSource::Ue2Package {
@@ -165,7 +165,7 @@ pub fn load_mesh(
                 &skin_refs,
             )?;
             resolve_ue2_slots_from_search(&mut c, pkg, data, &dirs);
-            Ok(c)
+            c
         }
         (EngineGeneration::Ue2, "StaticMesh") => {
             let mut search = PackageSearch::new(dirs);
@@ -201,7 +201,7 @@ pub fn load_mesh(
             c.textures = s.textures;
             c.materials.resize(c.character.mesh.materials.len(), None);
             c.textures.resize(c.character.mesh.materials.len(), None);
-            Ok(c)
+            c
         }
         (EngineGeneration::Ue3, "SkeletalMesh") => load_ue3_closure(
             CharacterSource::Ue3Package {
@@ -212,12 +212,16 @@ pub fn load_mesh(
             pkg,
             data,
             Some(&export.object_name),
-        ),
-        (generation, class) => Err(ParseError::Unsupported(format!(
-            "{name} is a {generation} {class}; weapon meshes load from UE1 LodMesh/Mesh, \
-             UE2 SkeletalMesh/StaticMesh and UE3 SkeletalMesh"
-        ))),
-    }
+        )?,
+        (generation, class) => {
+            return Err(ParseError::Unsupported(format!(
+                "{name} is a {generation} {class}; weapon meshes load from UE1 LodMesh/Mesh, \
+                 UE2 SkeletalMesh/StaticMesh and UE3 SkeletalMesh"
+            )))
+        }
+    };
+    closure.character.mesh.ensure_smooth_normals();
+    Ok(closure)
 }
 
 /// Load `object` (seen from the package at `from`): same package when it

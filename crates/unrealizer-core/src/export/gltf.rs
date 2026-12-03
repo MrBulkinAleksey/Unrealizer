@@ -950,14 +950,18 @@ impl Document {
         let mut pos_min = [f32::INFINITY; 3];
         let mut pos_max = [f32::NEG_INFINITY; 3];
 
-        for v in &mesh.vertices {
+        let fallback_normals = crate::ir::mesh::has_placeholder_normals(mesh)
+            .then(|| crate::ir::mesh::smooth_vertex_normals(mesh));
+
+        for (vi, v) in mesh.vertices.iter().enumerate() {
             let p = transform_position(v.position);
             for k in 0..3 {
                 positions.push(p[k]);
                 pos_min[k] = pos_min[k].min(p[k]);
                 pos_max[k] = pos_max[k].max(p[k]);
             }
-            let n = [v.normal[0], v.normal[2], v.normal[1]];
+            let raw_n = fallback_normals.as_ref().map_or(v.normal, |calc| calc[vi]);
+            let n = [raw_n[0], raw_n[2], raw_n[1]];
             normals.extend_from_slice(&unit_normal(n));
             // Some shipped meshes carry NaN UVs; glTF forbids non-finite floats.
             uvs.extend(v.uv.map(|c| if c.is_finite() { c } else { 0.0 }));

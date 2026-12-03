@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt::init();
+    unrealizer_viewer::diagnostics::init_logging();
+    unrealizer_viewer::diagnostics::install_panic_hook();
     // Optional argument: a folder to browse or a file to open.
     let start = std::env::args_os().nth(1).map(PathBuf::from);
 

@@ -149,6 +149,14 @@ viewport.ui(ui, frame, &scene);
 class browser, highlighting, go-to-definition, mod templates and compiling with
 the game's `ucc`. See [../unrealscript.md](../unrealscript.md).
 
+## Help, logs & updates
+
+Under **Help** in the viewer menu bar:
+
+- **Report a Bug...** opens a dialog with your app version, OS/GPU summary, recent redacted log lines, and an optional binary header snapshot of the open package (`<local path>` and usernames are scrubbed automatically). It copies the markdown report or opens a pre-filled GitHub issue.
+- **Check for Updates...** runs a background check against GitHub releases (`urpackage/Unrealizer`) when enabled in Help or Settings, and lets you snooze or open the release page.
+- **Session logs** rotate automatically across the last 5 runs in the OS state directory (`viewer-*.log`), plus a `last-crash.txt` file if a panic occurs.
+
 ## Tests
 
 `cargo test -p unrealizer-viewer` covers scene bounds and normals, legacy

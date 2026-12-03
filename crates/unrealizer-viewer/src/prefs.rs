@@ -24,6 +24,13 @@ pub struct ViewerPrefs {
     pub view_mode: ViewMode,
     pub show_grid: bool,
     pub show_bones: bool,
+    /// Ask GitHub once at startup whether a newer release exists.
+    #[serde(default = "default_true")]
+    pub check_updates_on_startup: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for ViewerPrefs {
@@ -37,6 +44,7 @@ impl Default for ViewerPrefs {
             view_mode: ViewMode::Lit,
             show_grid: true,
             show_bones: false,
+            check_updates_on_startup: true,
         }
     }
 }
@@ -178,15 +186,23 @@ mod tests {
             view_mode: ViewMode::Clay,
             show_grid: false,
             show_bones: true,
+            check_updates_on_startup: false,
         };
         let json = serde_json::to_string(&prefs).unwrap();
         let parsed: ViewerPrefs = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, prefs);
+        assert!(!parsed.check_updates_on_startup);
 
         let partial: ViewerPrefs = serde_json::from_str(r#"{"theme":"WarmPaper"}"#).unwrap();
         assert_eq!(partial.theme, ThemeKind::WarmPaper);
         assert_eq!(partial.backdrop, BackdropPreset::StudioGrey);
         assert_eq!(partial.lighting, LightingPreset::StudioBright);
+        // Old prefs files without the field keep update checks on.
+        assert!(partial.check_updates_on_startup);
+        assert!(ViewerPrefs::default().check_updates_on_startup);
+        let off: ViewerPrefs =
+            serde_json::from_str(r#"{"check_updates_on_startup":false}"#).unwrap();
+        assert!(!off.check_updates_on_startup);
     }
 
     #[test]

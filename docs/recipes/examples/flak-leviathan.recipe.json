@@ -1,0 +1,32 @@
+{
+  "unrealizer_recipe": 1,
+  "kind": "weapon",
+  "meta": {
+    "title": "Flak Leviathan (UT99 + UT2004 + UT3)",
+    "author": "Unrealizer showcases",
+    "description": "UT3 Flak Cannon frame paired with a UT2004 Flak Cannon barrel and a UT99 Eightball launcher stock.",
+    "games": ["ut99", "ut2004", "ut3"],
+    "tags": ["cross-engine", "flak", "ut99", "ut2004", "ut3"],
+    "license": "CC0-1.0",
+    "preview": "../../showcases/weapons/flak-leviathan.png"
+  },
+  "recipe": {
+    "name": "FlakLeviathan",
+    "base": "ut3_flak",
+    "parts": [
+      { "source": "ut2k4_flak", "parts": ["barrel"] },
+      { "source": "ut99_eight", "parts": ["stock"] }
+    ],
+    "fire_modes": [
+      { "mode": "alt", "projectile": "flak_slug" }
+    ],
+    "sources": {
+      "ut3_flak":   { "package": "ut3:UTGame/CookedPC/Weapons/WP_FlakCannon.upk", "asset": "SK_WP_FlakCannon_3P_Mid", "split": { "stock_end": 0.25, "barrel_start": 0.65 } },
+      "ut2k4_flak": { "package": "ut2004:Animations/Weapons.ukx", "asset": "Flak_3rd" },
+      "ut99_eight": { "package": "ut99:System/BotPack.u", "class": "UT_Eightball", "view": "pickup" }
+    },
+    "projectiles": {
+      "flak_slug": { "package": "ut99:System/BotPack.u", "class": "flakslug" }
+    }
+  }
+}
