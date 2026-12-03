@@ -74,6 +74,149 @@ return pow(saturate(lerp(corrected, gray, saturate({desaturation}))), 1.0 / 2.2)
     return material
 
 
+# Defaults serialized in the UT3 PostProcessVolume class. Units are Unreal
+# units for focus, a screen-space kernel for blur, and linear color for tint.
+_DOF_DEFAULTS = {
+    'distance': 0.0, 'inner_radius': 2000.0, 'falloff_exponent': 4.0,
+    'blur_kernel_size': 16.0, 'max_near_blur': 1.0, 'max_far_blur': 1.0,
+    'position': [0.0, 0.0, 0.0], 'blur_color': [1.0, 1.0, 1.0, 1.0],
+}
+
+_DOF_PARAMETERS = {
+    'distance': 'FocusDistance', 'inner_radius': 'FocusInnerRadius',
+    'falloff_exponent': 'FalloffExponent', 'blur_kernel_size': 'BlurKernelSize',
+    'max_near_blur': 'MaxNearBlur', 'max_far_blur': 'MaxFarBlur',
+    'position': 'FocusPosition', 'blur_color': 'BlurColor',
+}
+
+
+def _depth_of_field_material(destination):
+    library = unreal.MaterialEditingLibrary
+    material = _post_process_material(destination, 'M_UE3_DepthOfField',
+                                      unreal.BlendableLocation.BL_SCENE_COLOR_BEFORE_BLOOM)
+    # One shared parent lets UE resolve nested volume overrides once per view.
+    material.set_editor_property('is_blendable', True)
+    material.set_editor_property('blendable_priority', 1)
+
+    def expr(cls, x, y):
+        return library.create_material_expression(material, cls, x, y)
+
+    inputs = []
+    for pin, texture_id in [('Scene', unreal.SceneTextureId.PPI_POST_PROCESS_INPUT0),
+                            ('Depth', unreal.SceneTextureId.PPI_SCENE_DEPTH)]:
+        scene = expr(unreal.MaterialExpressionSceneTexture, -620, -280 + 125 * len(inputs))
+        scene.set_editor_property('scene_texture_id', texture_id)
+        inputs.append((pin, scene, 'Color'))
+
+    def scalar(name, value, row):
+        param = expr(unreal.MaterialExpressionScalarParameter, -620, row)
+        param.set_editor_property('parameter_name', name)
+        param.set_editor_property('default_value', value)
+        return param
+
+    for key, name in _DOF_PARAMETERS.items():
+        value = _DOF_DEFAULTS[key]
+        row = 120 * len(inputs) - 280
+        if isinstance(value, list):
+            param = expr(unreal.MaterialExpressionVectorParameter, -620, row)
+            param.set_editor_property('parameter_name', name)
+            param.set_editor_property('default_value', unreal.LinearColor(*(value + [1.0])[:4]))
+            inputs.append((name, param, 'RGB'))
+        else:
+            inputs.append((name, scalar(name, value, row), ''))
+    inputs.append(('Enabled', scalar('Enabled', 0.0, 940), ''))
+    inputs.append(('UseFocusPosition', scalar('UseFocusPosition', 0.0, 1060), ''))
+    inputs.append(('CameraWS', expr(unreal.MaterialExpressionCameraPositionWS, -620, 1180), ''))
+
+    blur = expr(unreal.MaterialExpressionCustom, -250, -90)
+    blur.set_editor_property('description', 'UE3 depth-based blur')
+    blur.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+    blur.set_editor_property('code', """
+if (Enabled < 0.5 || BlurKernelSize <= 0.0)
+    return Scene.rgb;
+
+float focus = UseFocusPosition >= 0.5
+    ? dot(FocusPosition - CameraWS, ResolvedView.ViewForward) : FocusDistance;
+float inverseRadius = rcp(max(FocusInnerRadius, 1e-3));
+float exponent = max(FalloffExponent, 1e-3);
+float delta = Depth.r - focus;
+float limit = delta < 0.0 ? MaxNearBlur : MaxFarBlur;
+float amount = min(saturate(limit), pow(saturate(abs(delta) * inverseRadius), exponent));
+if (amount < 1e-4)
+    return Scene.rgb;
+
+// Gather a compact Gaussian at two radii. Weight samples by their own
+// defocus, so foreground details do not leak into distant glass or sky.
+static const float2 taps[12] = {
+    float2(0.45,0), float2(-0.45,0), float2(0,0.45), float2(0,-0.45),
+    float2(0.67,0.67), float2(-0.67,0.67), float2(0.67,-0.67), float2(-0.67,-0.67),
+    float2(1,0), float2(-1,0), float2(0,1), float2(0,-1)
+};
+float2 center = GetViewportUV(Parameters);
+float2 radius = BlurKernelSize * GetSceneTextureViewSize(PPI_PostProcessInput0).zw;
+float3 color = Scene.rgb * amount;
+float total = amount;
+[unroll] for (int i = 0; i < 12; ++i)
+{
+    float2 uv = saturate(center + radius * taps[i]);
+    float2 depthUV = ClampSceneTextureUV(ViewportUVToSceneTextureUV(uv, PPI_SceneDepth), PPI_SceneDepth);
+    float d = SceneTextureLookup(depthUV, PPI_SceneDepth, false).r - focus;
+    float sampleAmount = min(saturate(d < 0.0 ? MaxNearBlur : MaxFarBlur),
+                             pow(saturate(abs(d) * inverseRadius), exponent));
+    float weight = sampleAmount * exp2(-3.0 * dot(taps[i], taps[i]));
+    float2 sceneUV = ClampSceneTextureUV(ViewportUVToSceneTextureUV(uv, PPI_PostProcessInput0),
+                                         PPI_PostProcessInput0);
+    color += weight * SceneTextureLookup(sceneUV, PPI_PostProcessInput0, true).rgb;
+    total += weight;
+}
+return lerp(Scene.rgb, BlurColor * color / total, amount);
+""".strip())
+    pins = []
+    for name, _, _ in inputs:
+        pin = unreal.CustomInput()
+        pin.set_editor_property('input_name', name)
+        pins.append(pin)
+    blur.set_editor_property('inputs', pins)
+    for pin, expression, output in inputs:
+        if not library.connect_material_expressions(expression, output, blur, pin):
+            raise RuntimeError(f'Could not connect UE3 depth of field input {pin}')
+    if not library.connect_material_property(blur, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR):
+        raise RuntimeError('Could not connect UE3 depth of field output')
+    if '-nullrhi' not in unreal.SystemLibrary.get_command_line().lower().split():
+        library.recompile_material(material)
+    return material
+
+
+def _apply_depth_of_field(volume, source, destination, name, parent):
+    tools = unreal.AssetToolsHelpers.get_asset_tools()
+    library = unreal.MaterialEditingLibrary
+    path = f'{destination}/{name}'
+    instance = (unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path)
+                else tools.create_asset(name, destination, unreal.MaterialInstanceConstant,
+                                        unreal.MaterialInstanceConstantFactoryNew()))
+    if instance is None:
+        raise RuntimeError(f'Could not create {path}')
+    library.set_material_instance_parent(instance, parent)
+    for key, parameter in _DOF_PARAMETERS.items():
+        value = source.get(key)
+        value = _DOF_DEFAULTS[key] if value is None else value
+        if isinstance(value, list):
+            ok = library.set_material_instance_vector_parameter_value(
+                instance, parameter, unreal.LinearColor(*(value + [1.0])[:4]))
+        else:
+            ok = library.set_material_instance_scalar_parameter_value(instance, parameter, value)
+        if not ok:
+            raise RuntimeError(f'Could not set {parameter} on {path}')
+    if not all((
+        library.set_material_instance_scalar_parameter_value(instance, 'Enabled', float(source.get('enabled') is True)),
+        library.set_material_instance_scalar_parameter_value(
+            instance, 'UseFocusPosition', float(source.get('focus') == 'position')),
+    )):
+        raise RuntimeError(f'Could not set depth of field switches on {path}')
+    library.update_material_instance(instance)
+    volume.add_or_update_blendable(instance, 1.0)
+
+
 def _grade(volume, source, destination, name, blendable_priority):
     settings = volume.get_editor_property('settings')
 
@@ -226,8 +369,19 @@ def import_atmosphere(editor, world, destination, height_fog, actors):
     priorities = sorted({actor['post_process']['priority'] for actor in brushes}, reverse=True)
     # Replacement tonemapping takes the first material in ascending blendable order.
     ranks = {priority: rank for rank, priority in enumerate(priorities)}
+    dof = None
+    if any((brush['post_process'].get('depth_of_field') or {}).get('enabled') is True
+           for brush in brushes if brush['post_process'].get('enabled') is not False):
+        dof = _depth_of_field_material(destination)
     for brush in brushes:
-        volumes += _brush_volume(world, brush, destination, ranks[brush['post_process']['priority']]) is not None
+        source = brush['post_process']
+        volume = _brush_volume(world, brush, destination, ranks[source['priority']])
+        if volume is None:
+            continue
+        volumes += 1
+        if dof is not None:
+            _apply_depth_of_field(volume, source.get('depth_of_field') or {}, destination,
+                                  f'MI_UE3_DepthOfField_{brush["id"]}', dof)
     if height_fog:
         actor = editor.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector())
         if actor is None:

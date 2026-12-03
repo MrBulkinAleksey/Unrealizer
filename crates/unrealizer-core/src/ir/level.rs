@@ -182,7 +182,7 @@ pub struct IrMapActor {
     pub brush_faces: Vec<Vec<[f32; 3]>>,
 }
 
-/// Authored UE3 color grading and bloom inside a brush volume.
+/// Authored UE3 post processing inside a brush volume.
 #[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
 pub struct IrPostProcess {
     pub priority: f32,
@@ -192,11 +192,35 @@ pub struct IrPostProcess {
     pub bloom_enabled: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scene_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub depth_of_field: Option<IrDepthOfField>,
     pub bloom: Option<f32>,
     pub desaturation: Option<f32>,
     pub highlights: Option<[f32; 3]>,
     pub midtones: Option<[f32; 3]>,
     pub shadows: Option<[f32; 3]>,
+}
+
+/// Overrides present in the volume. Missing fields inherit UE3 defaults.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
+pub struct IrDepthOfField {
+    pub enabled: Option<bool>,
+    pub focus: Option<IrDepthOfFieldFocus>,
+    pub distance: Option<f32>,
+    pub position: Option<[f32; 3]>,
+    pub inner_radius: Option<f32>,
+    pub falloff_exponent: Option<f32>,
+    pub blur_kernel_size: Option<f32>,
+    pub max_near_blur: Option<f32>,
+    pub max_far_blur: Option<f32>,
+    pub blur_color: Option<[f32; 4]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IrDepthOfFieldFocus {
+    Distance,
+    Position,
 }
 
 /// A UE3 height fog plane and the optical parameters of the layer below it.

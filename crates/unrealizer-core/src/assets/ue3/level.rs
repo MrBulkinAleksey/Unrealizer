@@ -299,6 +299,8 @@ fn read_post_process(
     bytes: &[u8],
     settings: &mut crate::ir::level::IrPostProcess,
 ) -> Result<()> {
+    use crate::ir::level::{IrDepthOfField, IrDepthOfFieldFocus};
+
     let mut r = PkgReader::new(bytes, pkg);
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         if tag.is_type("BoolProperty") {
@@ -306,6 +308,12 @@ fn read_post_process(
                 "bEnableBloom" => settings.bloom_enabled = Some(props::read_bool_value(&tag)?),
                 "bEnableSceneEffect" => {
                     settings.scene_enabled = Some(props::read_bool_value(&tag)?)
+                }
+                "bEnableDOF" => {
+                    let dof = settings
+                        .depth_of_field
+                        .get_or_insert_with(IrDepthOfField::default);
+                    dof.enabled = Some(props::read_bool_value(&tag)?);
                 }
                 _ => {}
             }
@@ -321,6 +329,37 @@ fn read_post_process(
             ("Scene_HighLights", 12) => settings.highlights = vec(&mut r)?,
             ("Scene_MidTones", 12) => settings.midtones = vec(&mut r)?,
             ("Scene_Shadows", 12) => settings.shadows = vec(&mut r)?,
+            (name, size) if name.starts_with("DOF_") => {
+                let dof = settings
+                    .depth_of_field
+                    .get_or_insert_with(IrDepthOfField::default);
+                match (name, size) {
+                    ("DOF_FocusType", _) if tag.is_type("ByteProperty") => {
+                        dof.focus = match props::read_enum_value(&mut r, pkg, &tag)?.as_str() {
+                            "FOCUS_Distance" | "0" => Some(IrDepthOfFieldFocus::Distance),
+                            "FOCUS_Position" | "1" => Some(IrDepthOfFieldFocus::Position),
+                            _ => None,
+                        };
+                    }
+                    ("DOF_FocusDistance", 4) => dof.distance = finite(r.read_f32()?),
+                    ("DOF_FocusPosition", 12) => dof.position = vec(&mut r)?,
+                    ("DOF_FocusInnerRadius", 4) => dof.inner_radius = finite(r.read_f32()?),
+                    ("DOF_FalloffExponent", 4) => dof.falloff_exponent = finite(r.read_f32()?),
+                    ("DOF_BlurKernelSize", 4) => dof.blur_kernel_size = finite(r.read_f32()?),
+                    ("DOF_MaxNearBlurAmount", 4) => dof.max_near_blur = finite(r.read_f32()?),
+                    ("DOF_MaxFarBlurAmount", 4) => dof.max_far_blur = finite(r.read_f32()?),
+                    ("DOF_ModulateBlurColor", 4) => {
+                        let color = r.read_u32()?;
+                        let [r, g, b] = fcolor_dw_to_linear_rgb(color);
+                        dof.blur_color = Some([r, g, b, (color >> 24) as f32 / 255.0]);
+                    }
+                    ("DOF_ModulateBlurColor", 16) => {
+                        let color = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+                        dof.blur_color = color.iter().all(|v| v.is_finite()).then_some(color);
+                    }
+                    _ => {}
+                }
+            }
             _ => {}
         }
         r.seek(end)?;
@@ -2335,6 +2374,73 @@ mod tests {
             assert_eq!(settings.scene_enabled, Some(true));
             assert_eq!(settings.bloom, Some(0.25));
             assert_eq!(settings.enabled, None);
+        }
+    }
+
+    #[test]
+    fn reads_ue3_depth_of_field_focus_and_blur_limits() {
+        use crate::ir::level::{IrDepthOfFieldFocus, IrPostProcess};
+
+        for (endianness, version) in [(Endianness::Big, 514), (Endianness::Little, 684)] {
+            let names = [
+                "None",
+                "bEnableDOF",
+                "BoolProperty",
+                "DOF_FocusType",
+                "ByteProperty",
+                "EDOFType",
+                "FOCUS_Position",
+                "DOF_FocusPosition",
+                "StructProperty",
+                "Vector",
+                "DOF_MaxFarBlurAmount",
+                "FloatProperty",
+            ]
+            .into_iter()
+            .map(|name| NameTableEntry {
+                name: name.into(),
+                ..Default::default()
+            })
+            .collect();
+            let pkg = test_pkg(endianness, version, names, vec![], vec![]);
+            let mut writer = BinaryWriter::with_endianness(endianness);
+            fn tag(w: &mut BinaryWriter, name: i32, ty: i32, size: i32) {
+                write_fname(w, name);
+                write_fname(w, ty);
+                w.write_i32(size);
+                w.write_i32(0);
+            }
+
+            tag(&mut writer, 1, 2, 0);
+            if version < 673 {
+                writer.write_i32(1);
+            } else {
+                writer.write_u8(1);
+            }
+            if version < 633 {
+                tag(&mut writer, 3, 4, 1);
+                writer.write_u8(1);
+            } else {
+                tag(&mut writer, 3, 4, 8);
+                write_fname(&mut writer, 5);
+                write_fname(&mut writer, 6);
+            }
+            tag(&mut writer, 7, 8, 12);
+            write_fname(&mut writer, 9);
+            for axis in [125.0, -80.0, 400.0] {
+                writer.write_f32(axis);
+            }
+            tag(&mut writer, 10, 11, 4);
+            writer.write_f32(0.35);
+            write_fname(&mut writer, 0);
+            let mut settings = IrPostProcess::default();
+            read_post_process(&pkg, &writer.into_bytes(), &mut settings).unwrap();
+            let dof = settings.depth_of_field.unwrap();
+            assert_eq!(dof.enabled, Some(true));
+            assert_eq!(dof.focus, Some(IrDepthOfFieldFocus::Position));
+            assert_eq!(dof.position, Some([125.0, -80.0, 400.0]));
+            assert_eq!(dof.max_far_blur, Some(0.35));
+            assert_eq!(dof.distance, None);
         }
     }
 
