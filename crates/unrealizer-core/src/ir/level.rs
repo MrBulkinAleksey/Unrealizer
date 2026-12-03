@@ -123,9 +123,17 @@ pub enum IrLightKind {
     Sky,
 }
 
+/// Object references for a light attached to another placed actor.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct IrLightAttachment {
+    pub source_export: u32,
+    pub base_export: u32,
+}
+
 /// A placed light actor/component in Unreal space.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrLight {
+    pub attachment: Option<IrLightAttachment>,
     pub name: String,
     pub class: String,
     pub kind: IrLightKind,

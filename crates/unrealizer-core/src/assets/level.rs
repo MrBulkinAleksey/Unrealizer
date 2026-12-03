@@ -231,6 +231,7 @@ fn extract_light(
         IrLightKind::Directional | IrLightKind::Sky => (0.0, 0.0, 0.0),
     };
     Some(IrLight {
+        attachment: None,
         name: actor.name.clone(),
         class: class.to_string(),
         kind,

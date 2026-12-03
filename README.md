@@ -240,6 +240,11 @@ The default factor is `1.0`. Use the ratio of the target to source eye height
 above the floor to match the first-person view. The factor applies to map
 geometry, collision and authored placements before navigation is built.
 
+When a UE3 light has a source `Base` reference, the exporter records the
+link on its glTF node. The editor importer attaches the light to the
+imported base actor, sets it to Movable and applies the source attenuation
+radius at the destination scale.
+
 UE3 projector properties and resolved decal textures are listed in `map.json`.
 The UE importer creates editable deferred decal materials from the source
 color, alpha and mask cutoff. For maps with decals, the baked lighting preview

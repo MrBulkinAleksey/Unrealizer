@@ -80,6 +80,39 @@ def _spotlight_ranges(gltf):
     return ranges
 
 
+def _attach_imported_lights(gltf, by_node, lights, lifts, world_scale):
+    parents = {export: component.get_owner() for index, component in by_node.items()
+               if (export := gltf['nodes'][index].get('extras', {}).get('unrealizer_source_export'))
+               is not None and export not in lifts}
+    parents.update(lifts)
+    for index, light in lights.items():
+        parents[gltf['nodes'][index]['extras']['unrealizer_source_export']] = light
+
+    applied = 0
+    source_lights = gltf.get('extensions', {}).get('KHR_lights_punctual', {}).get('lights', [])
+    for index, node in enumerate(gltf['nodes']):
+        extras = node.get('extras', {})
+        if 'unrealizer_base_export' not in extras:
+            continue
+        actor = lights.get(index)
+        base = parents.get(extras['unrealizer_base_export'])
+        if actor is None or base is None or base == actor:
+            unreal.log_warning(f'Could not resolve UE3 light attachment on node {index}')
+            continue
+
+        component = actor.get_component_by_class(unreal.LightComponent)
+        component.set_editor_property('mobility', unreal.ComponentMobility.MOVABLE)
+        light = source_lights[node['extensions']['KHR_lights_punctual']['light']]
+        if 'range' in light:
+            component.set_editor_property('attenuation_radius', light['range'] * 100.0 * world_scale)
+        keep_world = unreal.AttachmentRule.KEEP_WORLD
+        if not actor.attach_to_actor(base, '', keep_world, keep_world, keep_world, False):
+            unreal.log_warning(f'Could not attach UE3 light on node {index} to {base.get_name()}')
+            continue
+        applied += 1
+    return applied
+
+
 def _transparent_meshes(gltf):
     materials = gltf.get('materials', [])
     blended = {i for i, mat in enumerate(materials)
@@ -300,12 +333,12 @@ def _import_decals(editor, root, destination, actors, material_sources, surface_
 def _import_lifts(editor, actors, gltf, components, modes):
     motions = [actor for actor in actors if actor.get('lift_motion')]
     if not motions:
-        return 0, 0
+        return 0, 0, {}
     lift_class = getattr(unreal, 'UTImportedLift', None)
     exit_class = getattr(unreal, 'UTLiftExit', None)
     if lift_class is None or exit_class is None:
         unreal.log_warning('Install the UTImportedLift and UTLiftExit classes to activate imported lifts')
-        return 0, 0
+        return 0, 0, {}
 
     by_export = {}
     for node, component in components.items():
@@ -315,7 +348,7 @@ def _import_lifts(editor, actors, gltf, components, modes):
                 raise ValueError(f'Multiple glTF placements match UE3 mover export {export}')
             by_export[export] = (node, component)
 
-    lift_count = 0
+    lifts = {}
     exit_count = 0
     for source in motions:
         export = source['id']
@@ -365,8 +398,8 @@ def _import_lifts(editor, actors, gltf, components, modes):
                 exit_count += 1
         if not editor.destroy_actor(owner):
             raise RuntimeError(f'Could not remove the static placement for UE3 lift {export}')
-        lift_count += 1
-    return lift_count, exit_count
+        lifts[export] = lift
+    return len(lifts), exit_count, lifts
 
 
 def import_blocking_volumes(editor, actors, destination):
@@ -437,6 +470,8 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         _scale_world_settings(sidecar, world_scale)
 
     spot_ranges = _spotlight_ranges(gltf)
+    attached_light_nodes = {index for index, node in enumerate(gltf['nodes'])
+                            if 'unrealizer_base_export' in node.get('extras', {})}
     transparent = _transparent_meshes(gltf)
     shapes = {index: _convex_shapes(entry['hulls']) for index, entry in enumerate(modes)
               if entry['mode'] == 'convex'}
@@ -451,6 +486,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
 
     by_node = {}
     spots_by_node = {}
+    attached_lights = {}
     assets = {}
     source_by_asset = {}
     for actor in editor.get_all_level_actors():
@@ -459,14 +495,18 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         is_mesh = isinstance(actor, unreal.StaticMeshActor)
         if world_scale != 1.0 and (is_mesh or isinstance(actor, unreal.Light)):
             _scale_scene_actor(actor, world_scale, is_mesh)
-        is_spot = bool(spot_ranges) and isinstance(actor, unreal.SpotLight)
-        if not (is_mesh or is_spot):
+        is_light = isinstance(actor, unreal.Light)
+        if not (is_mesh or is_light):
             continue
         # Interchange's glTF scene actors keep the source node index in their object names.
         match = re.search(r'_node_(\d+)(?:_\d+)?$', actor.get_name())
         index = int(match.group(1)) if match else None
-        if is_spot:
-            if index in spot_ranges:
+        if is_light:
+            if index in attached_light_nodes:
+                if index in attached_lights:
+                    raise RuntimeError(f'Cannot match attached light {actor.get_name()} to a unique glTF node')
+                attached_lights[index] = actor
+            if index in spot_ranges and isinstance(actor, unreal.SpotLight):
                 if index in spots_by_node:
                     raise RuntimeError(f'Cannot match spotlight {actor.get_name()} to a unique glTF node')
                 spots_by_node[index] = actor.get_component_by_class(unreal.SpotLightComponent)
@@ -590,7 +630,9 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     start_count = sum(1 for _ in _player_starts(
         editor, map_actors, player_start_class or unreal.PlayerStart))
     volume_count = import_blocking_volumes(editor, map_actors, destination)
-    lift_count, lift_exit_count = _import_lifts(editor, map_actors, gltf, by_node, modes)
+    lift_count, lift_exit_count, lifts = _import_lifts(editor, map_actors, gltf, by_node, modes)
+    attached_light_count = (_attach_imported_lights(gltf, by_node, attached_lights, lifts, world_scale)
+                            if attached_light_nodes else 0)
     decal_count, unresolved_decals, decal_materials = _import_decals(
         editor, gltf_path.parent, destination, map_actors, decal_sources, surface_layers, build_emission)
     liquids = sidecar.get('liquids')
@@ -655,6 +697,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             'matinee_autoplay': matinee_autoplay,
             'kismet_nodes': kismet_nodes,
             'spotlight_ranges': len(spots_by_node),
+            'attached_lights': attached_light_count,
             'baked_lightmaps': baked_count,
             'bsp_lightmap_sections': bsp_count,
             'unavailable_meshes': sum(modes[index]['mode'] == 'unavailable' for index in assets)}

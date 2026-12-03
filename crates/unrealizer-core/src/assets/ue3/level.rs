@@ -59,6 +59,7 @@ impl Default for ComponentProps {
 
 #[derive(Debug, Clone)]
 struct ActorProps {
+    base: Option<u32>,
     component_ref: Option<ObjectRef>,
     light_component_ref: Option<ObjectRef>,
     location: [f32; 3],
@@ -72,6 +73,7 @@ struct ActorProps {
 impl Default for ActorProps {
     fn default() -> Self {
         Self {
+            base: None,
             component_ref: None,
             light_component_ref: None,
             location: [0.0; 3],
@@ -248,6 +250,10 @@ fn read_actor_props(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Result<
             let raw = r.read_i32()?;
             if raw != 0 {
                 out.light_component_ref = Some(ObjectRef::from_raw(raw));
+            }
+        } else if tag.name == "Base" && tag.is_type("ObjectProperty") && tag.size == 4 {
+            if let ObjectRef::Export(index) = ObjectRef::from_raw(r.read_i32()?) {
+                out.base = Some(index + 1);
             }
         } else if tag.name.eq_ignore_ascii_case("Location") && tag.size == 12 {
             out.location = read_vec3(&mut r)?;
@@ -1563,6 +1569,7 @@ fn build_light(
         IrLightKind::Directional | IrLightKind::Sky => 0.0,
     };
     IrLight {
+        attachment: None,
         name,
         class,
         kind: comp.kind,
@@ -1746,9 +1753,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
             comp,
         ) {
             actor.static_mesh_component = comp_raw.map(ObjectRef::from_raw);
-            if actor.class.eq_ignore_ascii_case("InterpActor") {
-                actor.source_export = Some(idx as u32 + 1);
-            }
+            actor.source_export = Some(idx as u32 + 1);
             actor.collision_disabled |= actor_props.collision_disabled;
             actors.push(actor);
         }
@@ -1792,13 +1797,21 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         if !comp.enabled {
             continue;
         }
-        lights.push(build_light(
+        let mut light = build_light(
             export.object_name.clone(),
             class,
             actor_props.location,
             actor_props.rotation,
             comp,
-        ));
+        );
+        light.attachment =
+            actor_props
+                .base
+                .map(|base_export| crate::ir::level::IrLightAttachment {
+                    source_export: idx as u32 + 1,
+                    base_export,
+                });
+        lights.push(light);
     }
 
     for export in &pkg.exports {
@@ -1874,6 +1887,20 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
                     );
                 }
             }
+        }
+    }
+
+    let light_bases: std::collections::HashSet<_> = lights
+        .iter()
+        .filter_map(|light| light.attachment.map(|link| link.base_export))
+        .collect();
+    for actor in &mut actors {
+        if !actor.class.eq_ignore_ascii_case("InterpActor")
+            && !actor
+                .source_export
+                .is_some_and(|id| light_bases.contains(&id))
+        {
+            actor.source_export = None;
         }
     }
 

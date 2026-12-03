@@ -428,12 +428,17 @@ pub fn export_level_with_lights(
 
         let rotation = matches!(light.kind, IrLightKind::Spot | IrLightKind::Directional)
             .then(|| light_rotator_to_gltf_quat(light.rotation));
+        let mut extras = serde_json::json!({ "class": light.class });
+        if let Some(link) = light.attachment {
+            extras["unrealizer_source_export"] = serde_json::json!(link.source_export);
+            extras["unrealizer_base_export"] = serde_json::json!(link.base_export);
+        }
         children.push(doc.nodes.len() as u32);
         doc.nodes.push(GltfNode {
             name: Some(light.name.clone()),
             translation: Some(transform_position(light.location)),
             rotation,
-            extras: Some(serde_json::json!({ "class": light.class })),
+            extras: Some(extras),
             extensions: Some(serde_json::json!({
                 "KHR_lights_punctual": { "light": light_idx }
             })),
@@ -1749,6 +1754,7 @@ mod tests {
 
         let lights = vec![
             IrLight {
+                attachment: None,
                 name: "Point_0".into(),
                 class: "PointLight".into(),
                 kind: IrLightKind::Point,
@@ -1763,6 +1769,7 @@ mod tests {
                 lower_brightness: None,
             },
             IrLight {
+                attachment: None,
                 name: "Spot_0".into(),
                 class: "SpotLight".into(),
                 kind: IrLightKind::Spot,
@@ -1777,6 +1784,7 @@ mod tests {
                 lower_brightness: None,
             },
             IrLight {
+                attachment: None,
                 name: "Sky_0".into(),
                 class: "SkyLight".into(),
                 kind: IrLightKind::Sky,
