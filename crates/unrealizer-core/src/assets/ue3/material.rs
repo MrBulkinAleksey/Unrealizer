@@ -588,6 +588,7 @@ pub(crate) struct Surface {
     pub beam: Option<Beam>,
     pub fog_sheet: Option<fog_sheet::FogSheet>,
     pub layers: Option<layers::Layers>,
+    pub emissive: Option<layers::Program>,
     pub glass_stain: Option<i32>,
     pub glass_layer: Option<surface_mask::GlassLayer>,
     pub reflection_layer: Option<surface_mask::ReflectionLayer>,
@@ -727,7 +728,7 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
             }
             "LightingModel" => {
                 if let Ok(value) = props::read_enum_value(&mut reader, pkg, tag) {
-                    surface.unlit = value == "MLM_Unlit";
+                    surface.unlit = matches!(value.as_str(), "2" | "MLM_Unlit");
                     phong = matches!(value.as_str(), "0" | "MLM_Phong");
                 }
             }
@@ -751,6 +752,9 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
             "OpacityMask" => opacity_mask = Some(*payload),
             _ => {}
         }
+    }
+    if surface.blend == BlendMode::Opaque && surface.unlit {
+        surface.emissive = layers::read_emissive(pkg, data, &tags);
     }
     if surface.blend == BlendMode::Translucent && surface.unlit {
         surface.beam = beam::read(pkg, data, &tags);
@@ -1041,6 +1045,145 @@ mod tests {
         buf.extend_from_slice(&size.to_le_bytes());
         buf.extend_from_slice(&0i32.to_le_bytes()); // array_index
         buf.extend_from_slice(extra);
+    }
+
+    #[test]
+    fn reads_opaque_emission_with_signed_uv_transform_and_desaturation() {
+        let names = [
+            "None",
+            "StructProperty",
+            "ObjectProperty",
+            "FloatProperty",
+            "ByteProperty",
+            "LightingModel",
+            "EmissiveColor",
+            "Expression",
+            "Input",
+            "A",
+            "B",
+            "Texture",
+            "Coordinates",
+            "R",
+            "G",
+        ];
+        let id = |name| names.iter().position(|&n| n == name).unwrap() as i32;
+        let object = |buf: &mut Vec<u8>, name, reference: i32| {
+            push_tag(
+                buf,
+                id(name),
+                id("ObjectProperty"),
+                4,
+                &reference.to_le_bytes(),
+            );
+        };
+        let input = |buf: &mut Vec<u8>, name, reference| {
+            let mut payload = Vec::new();
+            object(&mut payload, "Expression", reference);
+            payload.extend([0; 8]);
+            let mut extra = id("Input").to_le_bytes().to_vec();
+            extra.extend(0_i32.to_le_bytes());
+            extra.extend(&payload);
+            push_tag(
+                buf,
+                id(name),
+                id("StructProperty"),
+                payload.len() as i32,
+                &extra,
+            );
+        };
+        let value = |buf: &mut Vec<u8>, name, v: f32| {
+            push_tag(buf, id(name), id("FloatProperty"), 4, &v.to_le_bytes());
+        };
+
+        let mut data = Vec::new();
+        let mut exports = Vec::new();
+        let mut export = |class, mut bytes: Vec<u8>| {
+            bytes.extend([0; 8]);
+            exports.push(ExportEntry {
+                object_name: format!("Fixture{}", exports.len() + 1),
+                class: ObjectRef::Import(class),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                flags: 0,
+                serial_size: bytes.len() as i64,
+                serial_offset: data.len() as i64,
+            });
+            data.extend(bytes);
+        };
+        let mut material = vec![0; 4];
+        push_tag(
+            &mut material,
+            id("LightingModel"),
+            id("ByteProperty"),
+            1,
+            &[2],
+        );
+        input(&mut material, "EmissiveColor", 2);
+        export(0, material);
+
+        for (class, a, b) in [(2, 3, 5), (3, 4, 0)] {
+            let mut bytes = vec![0; 4];
+            if b == 0 {
+                input(&mut bytes, "Input", a);
+            } else {
+                input(&mut bytes, "A", a);
+                input(&mut bytes, "B", b);
+            }
+            export(class, bytes);
+        }
+        let mut first = vec![0; 4];
+        object(&mut first, "Texture", 20);
+        export(4, first);
+        let mut second = vec![0; 4];
+        object(&mut second, "Texture", 21);
+        input(&mut second, "Coordinates", 6);
+        export(4, second);
+        for (class, a, b) in [(2, 7, 9), (5, 8, 10)] {
+            let mut bytes = vec![0; 4];
+            input(&mut bytes, "A", a);
+            input(&mut bytes, "B", b);
+            export(class, bytes);
+        }
+        export(6, vec![0; 4]);
+        for [r, g] in [[-2.0, -0.5], [16.0, 3.0]] {
+            let mut bytes = vec![0; 4];
+            value(&mut bytes, "R", r);
+            value(&mut bytes, "G", g);
+            export(7, bytes);
+        }
+
+        let mut pkg = test_pkg(names.iter().map(|name| name.to_string()).collect(), exports);
+        pkg.imports.extend(
+            [
+                "Add",
+                "Desaturation",
+                "TextureSample",
+                "Multiply",
+                "TextureCoordinate",
+                "Constant2Vector",
+            ]
+            .into_iter()
+            .map(|name| ImportEntry {
+                class_package: "Core".into(),
+                class_name: "Class".into(),
+                outer: ObjectRef::Null,
+                object_name: format!("MaterialExpression{name}"),
+            }),
+        );
+        let SurfaceSource::Material(surface) = surface_source(&pkg, &data, 1).unwrap() else {
+            panic!("expected an opaque emissive material");
+        };
+        let graph = surface.emissive.unwrap();
+        assert_eq!(graph.samples.len(), 2);
+        assert_eq!(graph.samples[1].tiling, [16.0, 3.0]);
+        assert_eq!(graph.samples[1].offset, [-2.0, -0.5]);
+        assert_eq!(
+            serde_json::to_value(graph.root).unwrap(),
+            serde_json::json!({"add": [{"desaturate": [
+                {"sample": 0}, {"constant": ([1.0; 4])}, [0.3f32, 0.59f32, 0.11f32]
+            ]}, {"sample": 1}]})
+        );
     }
 
     #[test]

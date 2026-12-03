@@ -473,6 +473,13 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     baked_count = 0
     bsp_count = 0
     surface_layers = sidecar.get('surface_layers', {})
+    emissive_surfaces = 0
+    if any(layer['kind'] == 'emissive' for layer in surface_layers.values()):
+        helper = runpy.run_path(str(gltf_path.with_name('import_ue_light_beams.py')))
+        emissive = runpy.run_path(str(gltf_path.with_name('import_ue_emissive.py')))
+        emissive_surfaces = emissive['import_emissive'](
+            gltf_path.parent, destination, surface_layers, by_node,
+            helper['_place_materials'], helper['_texture'])
     baked = sidecar.get('baked_lighting')
     decal_sources = sidecar.get('decal_materials', {})
     if baked_lighting and baked:
@@ -539,7 +546,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         if not levels.save_current_level():
             raise RuntimeError('Could not save the level')
     return {**liquid_counts, 'light_beam_surfaces': beam_surfaces, 'fog_sheet_surfaces': fog_sheets, 'glass_layer_surfaces': glass_surfaces,
-            'height_fog_layers': height_layers, 'post_process_volumes': post_process_volumes, 'mesh_assets': len(assets), 'mesh_actors': len(by_node),
+            'emissive_graph_surfaces': emissive_surfaces, 'height_fog_layers': height_layers, 'post_process_volumes': post_process_volumes, 'mesh_assets': len(assets), 'mesh_actors': len(by_node),
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),
             'disabled_actors': disabled_count, 'additive_materials': len(additive_materials),

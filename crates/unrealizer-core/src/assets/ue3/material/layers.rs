@@ -23,6 +23,12 @@ impl Program {
         self.params.iter().map(|p| p.value)
     }
 
+    pub fn parameters(&self) -> impl Iterator<Item = (&str, [f32; 4], bool)> + '_ {
+        self.params
+            .iter()
+            .map(|p| (p.name.as_str(), p.value, p.vector))
+    }
+
     /// The caller resolves the new texture references in the instance's package.
     pub fn apply_instance(
         &mut self,
@@ -74,19 +80,24 @@ impl Program {
     }
 }
 
+#[derive(PartialEq)]
 struct Parameter {
     name: String,
     value: [f32; 4],
     vector: bool,
 }
 
+#[derive(PartialEq)]
 pub(crate) struct Sample {
     pub reference: i32,
     pub tiling: [f32; 2],
+    pub offset: [f32; 2],
     pub normal: bool,
-    name: Option<String>,
+    pub name: Option<String>,
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum Expr {
     Constant([f32; 4]),
     Parameter(usize),
@@ -97,6 +108,7 @@ pub(crate) enum Expr {
     Multiply(Box<Expr>, Box<Expr>),
     Mix(Box<Expr>, Box<Expr>, Box<Expr>),
     Clamp(Box<Expr>, Box<Expr>, Box<Expr>),
+    Desaturate(Box<Expr>, Box<Expr>, [f32; 3]),
 }
 
 pub(super) fn read(pkg: &Package, data: &[u8], fields: &Tagged<'_>) -> Option<Layers> {
@@ -108,6 +120,13 @@ pub(super) fn read(pkg: &Package, data: &[u8], fields: &Tagged<'_>) -> Option<La
     Some(Layers { color, normal })
 }
 
+/// Keep the graph in HDR when an opaque unlit material combines samples.
+pub(super) fn read_emissive(pkg: &Package, data: &[u8], fields: &Tagged<'_>) -> Option<Program> {
+    let program =
+        Parser::read_with_coordinates(pkg, data, property(fields, "EmissiveColor")?, false, true)?;
+    (program.samples.len() >= 2).then_some(program)
+}
+
 struct Parser<'a> {
     pkg: &'a Package,
     data: &'a [u8],
@@ -116,10 +135,21 @@ struct Parser<'a> {
     budget: usize,
     mixes: usize,
     view_offset: bool,
+    affine_coordinates: bool,
 }
 
 impl<'a> Parser<'a> {
     fn read(pkg: &'a Package, data: &'a [u8], input: &[u8], normal: bool) -> Option<Program> {
+        Self::read_with_coordinates(pkg, data, input, normal, false)
+    }
+
+    fn read_with_coordinates(
+        pkg: &'a Package,
+        data: &'a [u8],
+        input: &[u8],
+        normal: bool,
+        affine_coordinates: bool,
+    ) -> Option<Program> {
         let mut parser = Self {
             pkg,
             data,
@@ -128,6 +158,7 @@ impl<'a> Parser<'a> {
             budget: 96,
             mixes: 0,
             view_offset: false,
+            affine_coordinates,
         };
         let root = parser.input(input, normal, 16)?;
         Some(Program {
@@ -169,18 +200,32 @@ impl<'a> Parser<'a> {
         };
         Some(match class.as_str() {
             "MaterialExpressionTextureSample" | "MaterialExpressionTextureSampleParameter2D" => {
-                let (tiling, view_offset) = property(&fields, "Coordinates")
-                    .and_then(|p| input_expression(self.pkg, p))
-                    .map_or(Some(([1.0; 2], false)), |r| self.uv(r))?;
-                self.view_offset |= view_offset;
-                let index = self.samples.len();
-                self.samples.push(Sample {
+                let coordinates =
+                    property(&fields, "Coordinates").and_then(|p| input_expression(self.pkg, p));
+                let (tiling, offset) = if self.affine_coordinates {
+                    coordinates.map_or(Some(([1.0; 2], [0.0; 2])), |r| self.affine_uv(r, 8))?
+                } else {
+                    let (tiling, view_offset) =
+                        coordinates.map_or(Some(([1.0; 2], false)), |r| self.uv(r))?;
+                    self.view_offset |= view_offset;
+                    (tiling, [0.0; 2])
+                };
+                let sample = Sample {
                     reference: property(&fields, "Texture")
                         .and_then(|p| object_value(self.pkg, p))
                         .unwrap_or(0),
                     tiling,
+                    offset,
                     normal,
                     name: parameter_name(self.pkg, &fields),
+                };
+                let existing = self
+                    .affine_coordinates
+                    .then(|| self.samples.iter().position(|s| *s == sample))
+                    .flatten();
+                let index = existing.unwrap_or_else(|| {
+                    self.samples.push(sample);
+                    self.samples.len() - 1
                 });
                 Expr::Sample(index)
             }
@@ -198,11 +243,18 @@ impl<'a> Parser<'a> {
                         [finite_float(self.pkg, payload)?; 4]
                     };
                 }
-                let index = self.params.len();
-                self.params.push(Parameter {
+                let parameter = Parameter {
                     name: parameter_name(self.pkg, &fields)?,
                     value,
                     vector,
+                };
+                let existing = self
+                    .affine_coordinates
+                    .then(|| self.params.iter().position(|p| *p == parameter))
+                    .flatten();
+                let index = existing.unwrap_or_else(|| {
+                    self.params.push(parameter);
+                    self.params.len() - 1
                 });
                 Expr::Parameter(index)
             }
@@ -226,6 +278,23 @@ impl<'a> Parser<'a> {
                 let mask = ["R", "G", "B", "A"].map(|name| field_enabled(pkg, &fields, name));
                 swizzle(*child("Input", normal)?, mask)?
             }
+            "MaterialExpressionDesaturation" => {
+                let factors = match property(&fields, "LuminanceFactors") {
+                    Some(payload) => {
+                        let [r, g, b, _] = linear_color(pkg, payload)?;
+                        [r, g, b]
+                    }
+                    None => [0.3, 0.59, 0.11],
+                };
+                let color = child("Input", normal)?;
+                let percent = match property(&fields, "Percent")
+                    .filter(|input| input_expression(pkg, input).is_some())
+                {
+                    Some(input) => Box::new(self.input(input, false, depth)?),
+                    None => Box::new(Expr::Constant([1.0; 4])),
+                };
+                Expr::Desaturate(color, percent, factors)
+            }
             "MaterialExpressionClamp" => Expr::Clamp(
                 child("Input", normal)?,
                 child("Min", false)?,
@@ -233,6 +302,58 @@ impl<'a> Parser<'a> {
             ),
             _ => return None,
         })
+    }
+
+    fn affine_uv(&self, reference: i32, depth: usize) -> Option<([f32; 2], [f32; 2])> {
+        let depth = depth.checked_sub(1)?;
+        let (class, fields) = expression(self.pkg, self.data, reference)?;
+        if class == "MaterialExpressionTextureCoordinate" {
+            return self.uv(reference).map(|(tiling, _)| (tiling, [0.0; 2]));
+        }
+        let input = |name| {
+            let input = property(&fields, name)?;
+            if field_enabled(self.pkg, &tagged(self.pkg, input)?, "Mask") {
+                return None;
+            }
+            input_expression(self.pkg, input)
+        };
+        let constant = |reference| {
+            let (class, fields) = expression(self.pkg, self.data, reference)?;
+            let component =
+                |name| property(&fields, name).map_or(Some(0.0), |p| finite_float(self.pkg, p));
+            match class.as_str() {
+                "MaterialExpressionConstant" => Some([component("R")?; 2]),
+                "MaterialExpressionConstant2Vector" => Some([component("R")?, component("G")?]),
+                _ => None,
+            }
+        };
+        let transform = |uv, value, reversed| {
+            let (mut scale, mut offset) = self.affine_uv(uv, depth)?;
+            let value = constant(value)?;
+            for i in 0..2 {
+                match (class.as_str(), reversed) {
+                    ("MaterialExpressionMultiply", _) => {
+                        scale[i] *= value[i];
+                        offset[i] *= value[i];
+                    }
+                    ("MaterialExpressionAdd", _) => offset[i] += value[i],
+                    ("MaterialExpressionSubtract", false) => offset[i] -= value[i],
+                    ("MaterialExpressionSubtract", true) => {
+                        scale[i] = -scale[i];
+                        offset[i] = value[i] - offset[i];
+                    }
+                    _ => return None,
+                }
+            }
+            scale
+                .iter()
+                .chain(&offset)
+                .all(|v| v.is_finite())
+                .then_some((scale, offset))
+        };
+        let a = input("A")?;
+        let b = input("B")?;
+        transform(a, b, false).or_else(|| transform(b, a, true))
     }
 
     fn uv(&self, reference: i32) -> Option<([f32; 2], bool)> {

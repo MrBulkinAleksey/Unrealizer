@@ -404,6 +404,27 @@ pub fn run(
                             "damage_gain": damage.map_or(0.0, |(_, strength)| strength),
                         })
                     }
+                    MapSurfaceLayer::Emissive(graph) => {
+                        let samples = graph
+                            .samples
+                            .iter()
+                            .enumerate()
+                            .map(|(index, sample)| {
+                                let mut image =
+                                    write(&sample.texture, &format!("emissive_{index}"))?;
+                                image["address"] = serde_json::json!(sample.address);
+                                image["tiling"] = serde_json::json!(sample.tiling);
+                                image["offset"] = serde_json::json!(sample.offset);
+                                image["parameter"] = serde_json::json!(sample.parameter);
+                                Ok(image)
+                            })
+                            .collect::<anyhow::Result<Vec<_>>>()?;
+                        serde_json::json!({
+                            "kind": "emissive", "expression": graph.expression,
+                            "parameters": graph.parameters, "samples": samples,
+                            "two_sided": graph.two_sided,
+                        })
+                    }
                     MapSurfaceLayer::Reflection {
                         mask,
                         channel,
@@ -418,6 +439,12 @@ pub fn run(
                     }
                 };
                 layers.insert(slot.to_string(), record);
+            }
+            if layers.values().any(|entry| entry["kind"] == "emissive") {
+                std::fs::write(
+                    output_dir.join("import_ue_emissive.py"),
+                    include_str!("../../../../scripts/import_ue_emissive.py"),
+                )?;
             }
             manifest["surface_layers"] = serde_json::Value::Object(layers);
             std::fs::write(

@@ -118,6 +118,15 @@ fn eval(expr: &Expr, samples: &[[f32; 4]], constants: &[[f32; 4]]) -> [f32; 4] {
             let f = eval(f, samples, constants);
             std::array::from_fn(|i| a[i] * (1.0 - f[i]) + b[i] * f[i])
         }
+        Expr::Desaturate(input, fraction, weights) => {
+            let (color, fraction) = both(input, fraction);
+            let gray = color[..3]
+                .iter()
+                .zip(weights)
+                .map(|(c, w)| c * w)
+                .sum::<f32>();
+            std::array::from_fn(|i| color[i] + (gray - color[i]) * fraction[0])
+        }
         Expr::Clamp(input, min, max) => {
             let (lo, hi) = both(min, max);
             let value = eval(input, samples, constants);

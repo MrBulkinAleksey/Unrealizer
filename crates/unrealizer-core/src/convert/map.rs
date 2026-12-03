@@ -181,7 +181,7 @@ pub struct MapFogSheet {
     pub falloff: IrTexture,
 }
 
-/// View-dependent layers supplied to the UE editor rather than baked over UV0.
+/// Material expressions supplied to the UE editor alongside the glTF fallback.
 pub enum MapSurfaceLayer {
     Glass {
         mask: IrTexture,
@@ -201,6 +201,29 @@ pub enum MapSurfaceLayer {
         texture: IrTexture,
         strength: f32,
     },
+    Emissive(Box<MapEmissiveGraph>),
+}
+
+pub struct MapEmissiveGraph {
+    pub expression: serde_json::Value,
+    pub parameters: Vec<MapEmissiveParameter>,
+    pub samples: Vec<MapEmissiveSample>,
+    pub two_sided: bool,
+}
+
+#[derive(serde::Serialize)]
+pub struct MapEmissiveParameter {
+    pub name: String,
+    pub value: [f32; 4],
+    pub vector: bool,
+}
+
+pub struct MapEmissiveSample {
+    pub texture: IrTexture,
+    pub address: [&'static str; 2],
+    pub tiling: [f32; 2],
+    pub offset: [f32; 2],
+    pub parameter: Option<String>,
 }
 
 pub enum MapGlassDistortion {
@@ -1133,6 +1156,7 @@ impl Ue3SlotTable {
             fog_sheet,
             glass_reflection,
             light_beam,
+            emissive,
         }) = ue3_material_surface(ctx, mat_ref, map, search, slot)
         {
             if let Some(specular) = specular.as_mut() {
@@ -1171,6 +1195,11 @@ impl Ue3SlotTable {
             if let Some(beam) = light_beam {
                 self.light_beams.insert(slot, beam);
                 mat.note("source light shaft falloff supplied to the UE importer");
+            }
+            if let Some(graph) = emissive {
+                self.surface_layers
+                    .insert(slot, MapSurfaceLayer::Emissive(Box::new(graph)));
+                mat.note("source HDR emissive graph supplied to the UE importer");
             }
             let mut decode =
                 |r| decode_ue3_texture_ref(owner.as_deref(), ObjectRef::from_raw(r), map, search).1;
@@ -1361,6 +1390,85 @@ fn read_glass_reflection(
     })
 }
 
+fn addressed_texture(
+    owner: Option<&str>,
+    reference: i32,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<(IrTexture, [&'static str; 2])> {
+    use crate::assets::ue3::texture::address_modes;
+
+    let reference = ObjectRef::from_raw(reference);
+    let (storage, index) = locate(owner, reference, map, search)?;
+    let (pkg, data) = package_in(storage.as_deref(), map, search)?;
+    let address = address_modes(data, pkg, index)?;
+    let texture = decode_ue3_texture_ref(owner, reference, map, search).1?;
+    Some((texture, address))
+}
+
+fn bind_layer_samples<'a>(
+    program: &mut crate::assets::ue3::material::layers::Program,
+    owner: Option<&'a str>,
+    instances: &'a [(Option<String>, i32)],
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Vec<(Option<&'a str>, i32)> {
+    let mut inputs: Vec<_> = program
+        .samples
+        .iter()
+        .map(|sample| (owner, sample.reference))
+        .collect();
+    for (package, index) in instances.iter().rev() {
+        if let Some((pkg, data)) = package_in(package.as_deref(), map, search) {
+            program.apply_instance(pkg, data, *index, |i, r| {
+                inputs[i] = (package.as_deref(), r);
+            });
+        }
+    }
+    inputs
+}
+
+fn read_emissive_graph(
+    mut program: crate::assets::ue3::material::layers::Program,
+    two_sided: bool,
+    owner: Option<&str>,
+    instances: &[(Option<String>, i32)],
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<MapEmissiveGraph> {
+    let bound = bind_layer_samples(&mut program, owner, instances, map, search);
+    let samples = program
+        .samples
+        .iter()
+        .zip(bound)
+        .map(|(sample, (package, reference))| {
+            let (texture, address) = addressed_texture(package, reference, map, search)?;
+            Some(MapEmissiveSample {
+                texture,
+                address,
+                tiling: sample.tiling,
+                offset: sample.offset,
+                parameter: sample.name.clone(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let expression = serde_json::to_value(&program.root).ok()?;
+    let parameters = program
+        .parameters()
+        .map(|(name, value, vector)| MapEmissiveParameter {
+            name: name.to_string(),
+            value,
+            vector,
+        })
+        .collect();
+    Some(MapEmissiveGraph {
+        expression,
+        parameters,
+        samples,
+        two_sided,
+    })
+}
+
 fn read_light_beam(
     beam: &crate::assets::ue3::material::Beam,
     two_sided: bool,
@@ -1369,8 +1477,6 @@ fn read_light_beam(
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
 ) -> Option<MapLightBeam> {
-    use crate::assets::ue3::texture::address_modes;
-
     let mut fetch = |sample: &crate::assets::ue3::material::BeamFalloff| {
         let (package, reference) = resolve_texture_parameter(
             owner,
@@ -1380,12 +1486,7 @@ fn read_light_beam(
             map,
             search,
         );
-        let reference = ObjectRef::from_raw(reference);
-        let (storage, index) = locate(package, reference, map, search)?;
-        let (pkg, data) = package_in(storage.as_deref(), map, search)?;
-        let address = address_modes(data, pkg, index)?;
-        let texture = decode_ue3_texture_ref(package, reference, map, search).1?;
-        Some((texture, address))
+        addressed_texture(package, reference, map, search)
     };
     let (a, address_a) = fetch(&beam.falloffs[0])?;
     let (b, address_b) = fetch(&beam.falloffs[1])?;
@@ -1410,6 +1511,7 @@ struct ResolvedSurface {
     fog_sheet: Option<MapFogSheet>,
     glass_reflection: Option<MapGlassReflection>,
     light_beam: Option<MapLightBeam>,
+    emissive: Option<MapEmissiveGraph>,
 }
 
 fn ue3_material_surface(
@@ -1447,28 +1549,18 @@ fn ue3_material_surface(
                     let mut bake = |mut program: crate::assets::ue3::material::layers::Program,
                                     name,
                                     normal| {
-                        let mut inputs: Vec<_> = program
-                            .samples
-                            .iter()
-                            .map(|sample| (owner.clone(), sample.reference))
-                            .collect();
-                        for (package, index) in instances.iter().rev() {
-                            if let Some((pkg, data)) = package_in(package.as_deref(), map, search) {
-                                program.apply_instance(pkg, data, *index, |i, r| {
-                                    inputs[i] = (package.clone(), r);
-                                });
-                            }
-                        }
+                        let inputs = bind_layer_samples(
+                            &mut program,
+                            owner.as_deref(),
+                            &instances,
+                            map,
+                            search,
+                        );
                         let textures = inputs
                             .into_iter()
                             .map(|(package, r)| {
-                                decode_ue3_texture_ref(
-                                    package.as_deref(),
-                                    ObjectRef::from_raw(r),
-                                    map,
-                                    search,
-                                )
-                                .1
+                                decode_ue3_texture_ref(package, ObjectRef::from_raw(r), map, search)
+                                    .1
                             })
                             .collect::<Option<Vec<_>>>()?;
                         surface_profiles::bake_layers(&program, textures, name, normal)
@@ -1525,6 +1617,16 @@ fn ue3_material_surface(
                     .and_then(|reflection| {
                         read_glass_reflection(reflection, owner.as_deref(), &instances, map, search)
                     });
+                let emissive = surface.emissive.take().and_then(|program| {
+                    read_emissive_graph(
+                        program,
+                        surface.two_sided,
+                        owner.as_deref(),
+                        &instances,
+                        map,
+                        search,
+                    )
+                });
                 let specular = surface.specular.take().and_then(|mut source| {
                     let mut sample = source
                         .texture
@@ -1567,6 +1669,7 @@ fn ue3_material_surface(
                     fog_sheet,
                     glass_reflection,
                     light_beam,
+                    emissive,
                 });
             }
             SurfaceSource::Parent(parent) => {
