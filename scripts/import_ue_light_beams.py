@@ -115,7 +115,7 @@ return along * across * distanceFade * BeamOpacity;
     if 'depth_scale' not in source:
         # Legacy manifests had no source graph, so keep their original edge treatment.
         fade = node(unreal.MaterialExpressionDepthFade, -120, -100)
-        fade.set_editor_property('fade_distance_default', 28.0)
+        fade.set_editor_property('fade_distance_default', 28.0 * source.get('world_scale', 1.0))
         wire(coverage, fade, 'Opacity')
         coverage = fade
     emission = node(unreal.MaterialExpressionConstant3Vector, -120, 120)
@@ -198,7 +198,8 @@ return saturate(Falloff.r * incidence * distanceFade * OpacityScale);
 
     # UE3 DepthBiasedAlpha uses (1 - Density) times its 5000 uu bias scale.
     fade = node(unreal.MaterialExpressionDepthFade, -190, -100)
-    fade.set_editor_property('fade_distance_default', 5000.0 * (1.0 - source['density']))
+    fade.set_editor_property('fade_distance_default',
+                             5000.0 * (1.0 - source['density']) * source.get('world_scale', 1.0))
     library.connect_material_expressions(opacity, '', fade, 'Opacity')
     emission = node(unreal.MaterialExpressionConstant3Vector, -190, 130)
     emission.set_editor_property('constant', unreal.LinearColor(

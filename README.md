@@ -234,6 +234,12 @@ open level. It uses existing navigation volumes or sizes a new one from the
 map's gameplay anchors. The report counts projected anchors. Pass
 `build_navigation=False` to skip this step.
 
+If the destination game uses a different player scale, call
+`import_map(gltf_path, destination, world_scale=factor)` in a fresh level.
+The default factor is `1.0`. Use the ratio of the target to source eye height
+above the floor to match the first-person view. The factor applies to map
+geometry, collision and authored placements before navigation is built.
+
 UE3 projector properties and resolved decal textures are listed in `map.json`.
 The UE importer creates editable deferred decal materials from the source
 color, alpha and mask cutoff. For maps with decals, the baked lighting preview

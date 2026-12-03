@@ -187,7 +187,7 @@ return lerp(Scene.rgb, BlurColor * color / total, amount);
     return material
 
 
-def _apply_depth_of_field(volume, source, destination, name, parent):
+def _apply_depth_of_field(volume, source, destination, name, parent, world_scale):
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     library = unreal.MaterialEditingLibrary
     path = f'{destination}/{name}'
@@ -200,6 +200,10 @@ def _apply_depth_of_field(volume, source, destination, name, parent):
     for key, parameter in _DOF_PARAMETERS.items():
         value = source.get(key)
         value = _DOF_DEFAULTS[key] if value is None else value
+        if key in ('distance', 'inner_radius'):
+            value *= world_scale
+        elif key == 'position':
+            value = [coordinate * world_scale for coordinate in value]
         if isinstance(value, list):
             ok = library.set_material_instance_vector_parameter_value(
                 instance, parameter, unreal.LinearColor(*(value + [1.0])[:4]))
@@ -362,7 +366,7 @@ return result;
     return material
 
 
-def import_atmosphere(editor, world, destination, height_fog, actors):
+def import_atmosphere(editor, world, destination, height_fog, actors, *, world_scale=1.0):
     volumes = 0
     destination += '/Atmosphere'
     brushes = [actor for actor in actors if actor.get('post_process') and actor.get('brush_faces')]
@@ -381,7 +385,7 @@ def import_atmosphere(editor, world, destination, height_fog, actors):
         volumes += 1
         if dof is not None:
             _apply_depth_of_field(volume, source.get('depth_of_field') or {}, destination,
-                                  f'MI_UE3_DepthOfField_{brush["id"]}', dof)
+                                  f'MI_UE3_DepthOfField_{brush["id"]}', dof, world_scale)
     if height_fog:
         actor = editor.spawn_actor_from_class(unreal.PostProcessVolume, unreal.Vector())
         if actor is None:

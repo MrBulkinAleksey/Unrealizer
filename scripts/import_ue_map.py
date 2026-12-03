@@ -4,6 +4,7 @@ Run inside Unreal Editor with Python, Interchange, and Geometry Script enabled.
 """
 
 import json
+import math
 from pathlib import Path
 import re
 import runpy
@@ -88,6 +89,49 @@ def _transparent_meshes(gltf):
             if any(primitive.get('material') in blended for primitive in mesh['primitives'])}
 
 
+def _scale_world_settings(sidecar, scale):
+    """Convert source distances, keeping time, angles, UVs and colors intact."""
+    for actor in sidecar.get('map_actors', []):
+        actor['location'] = [value * scale for value in actor['location']]
+        if 'brush_faces' in actor:
+            actor['brush_faces'] = [[[value * scale for value in point] for point in face]
+                                    for face in actor['brush_faces']]
+        if motion := actor.get('lift_motion'):
+            motion['displacement'] = [value * scale for value in motion['displacement']]
+        if decal := actor.get('decal'):
+            decal['location'] = [value * scale for value in decal['location']]
+            for key in ('width', 'height', 'near_plane', 'far_plane'):
+                decal[key] *= scale
+        if actor.get('particle_system'):
+            actor['particle_scale'] = actor.get('particle_scale', 1.0) * scale
+
+    for layer in sidecar.get('height_fog', []):
+        for key in ('height', 'start_distance', 'extinction_distance'):
+            layer[key] *= scale
+        layer['density'] /= scale
+    for key in ('fog_sheets', 'light_beams'):
+        for profile in sidecar.get(key, {}).values():
+            profile['distance'] *= scale
+            profile['world_scale'] = scale
+    if slime := sidecar.get('liquids', {}).get('slime'):
+        slime['terminal_velocity'] *= scale
+
+
+def _scale_scene_actor(actor, scale, is_mesh):
+    transform = actor.get_actor_transform()
+    transform.translation = transform.translation * scale
+    if is_mesh:
+        # Leave the mesh and its hulls in local space. The transform applies to both.
+        transform.scale3d = transform.scale3d * scale
+    actor.set_actor_transform(transform, False, True)
+
+    component = actor.get_component_by_class(unreal.PointLightComponent)
+    if component is not None:
+        component.set_editor_property('attenuation_radius', component.get_editor_property('attenuation_radius') * scale)
+        if component.get_editor_property('use_inverse_squared_falloff'):
+            component.set_editor_property('intensity', component.get_editor_property('intensity') * scale ** 2)
+
+
 def _player_starts(editor, actors, start_class):
     for source in actors:
         if source['class'].lower() not in ('playerstart', 'utteamplayerstart'):
@@ -102,7 +146,7 @@ def _player_starts(editor, actors, start_class):
         yield actor
 
 
-def _build_navigation(editor, world, actors):
+def _build_navigation(editor, world, actors, world_scale):
     volumes = unreal.GameplayStatics.get_all_actors_of_class(world, unreal.NavMeshBoundsVolume)
     walkable = {'pathnode', 'playerstart', 'utteamplayerstart', 'liftcenter',
                 'liftexit', 'utjumpliftexit', 'utteleporter', 'teleporter', 'utjumppad'}
@@ -121,14 +165,15 @@ def _build_navigation(editor, world, actors):
             editor.destroy_actor(volume)
             raise RuntimeError('The navigation bounds volume has no brush geometry')
         volume.set_actor_scale3d(unreal.Vector(*[
-            ((high - low) / 2 + margin) / original
+            ((high - low) / 2 + margin * world_scale) / original
             for (low, high), margin, original in zip(bounds, (250, 250, 220), (extent.x, extent.y, extent.z))]))
         volume.set_actor_label('Unrealizer Navigation Bounds')
         created = True
 
     unreal.SystemLibrary.execute_console_command(world, 'BUILDPATHS')
+    search_extent = unreal.Vector(80, 80, 150) * world_scale
     projected = sum(unreal.NavigationSystemV1.project_point_to_navigation(
-        world, unreal.Vector(*point), None, None, unreal.Vector(80, 80, 150)) is not None
+        world, unreal.Vector(*point), None, None, search_extent) is not None
                     for point in anchors)
     if anchors and not projected:
         unreal.log_warning('Navigation build could not project any source gameplay anchors')
@@ -356,8 +401,11 @@ def import_blocking_volumes(editor, actors, destination):
 
 
 def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
-               directional_mesh_lighting=True, player_start_class=None, build_navigation=True):
+               directional_mesh_lighting=True, player_start_class=None, build_navigation=True,
+               world_scale=1.0):
     """Import into the open level and restore the map's UE3 settings."""
+    if not math.isfinite(world_scale) or world_scale <= 0.0:
+        raise ValueError('world_scale must be a finite positive factor')
     gltf_path = Path(gltf_path).resolve()
     gltf = json.loads(gltf_path.read_text(encoding='utf-8'))
     sidecar = json.loads(gltf_path.with_name('map.json').read_text(encoding='utf-8'))
@@ -374,6 +422,8 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         raise ValueError('Unrecognized collision mode in map.json')
     if any(entry['mode'] == 'convex' for entry in modes) and not hasattr(unreal, 'GeometryScript_Collision'):
         raise RuntimeError('Enable the Geometry Script plugin to import the source convex hulls')
+    if world_scale != 1.0:
+        _scale_world_settings(sidecar, world_scale)
 
     spot_ranges = _spotlight_ranges(gltf)
     transparent = _transparent_meshes(gltf)
@@ -393,9 +443,13 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     assets = {}
     source_by_asset = {}
     for actor in editor.get_all_level_actors():
+        if actor.get_path_name() in before:
+            continue
         is_mesh = isinstance(actor, unreal.StaticMeshActor)
+        if world_scale != 1.0 and (is_mesh or isinstance(actor, unreal.Light)):
+            _scale_scene_actor(actor, world_scale, is_mesh)
         is_spot = bool(spot_ranges) and isinstance(actor, unreal.SpotLight)
-        if not (is_mesh or is_spot) or actor.get_path_name() in before:
+        if not (is_mesh or is_spot):
             continue
         # Interchange's glTF scene actors keep the source node index in their object names.
         match = re.search(r'_node_(\d+)(?:_\d+)?$', actor.get_name())
@@ -468,7 +522,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
 
     # Interchange restores spotlight angles and intensity but can omit the glTF range.
     for index, component in spots_by_node.items():
-        component.set_editor_property('attenuation_radius', spot_ranges[index])
+        component.set_editor_property('attenuation_radius', spot_ranges[index] * world_scale)
 
     baked_count = 0
     bsp_count = 0
@@ -531,13 +585,14 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     if height_fog or any(actor.get('post_process') for actor in map_actors):
         helper = runpy.run_path(str(gltf_path.with_name('import_ue_atmosphere.py')))
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+        options = {} if world_scale == 1.0 else {'world_scale': world_scale}
         height_layers, post_process_volumes = helper['import_atmosphere'](
-            editor, world, destination, height_fog, map_actors)
+            editor, world, destination, height_fog, map_actors, **options)
 
     nav_bounds_created, nav_projected, nav_anchors = False, 0, 0
     if build_navigation:
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
-        nav_bounds_created, nav_projected, nav_anchors = _build_navigation(editor, world, map_actors)
+        nav_bounds_created, nav_projected, nav_anchors = _build_navigation(editor, world, map_actors, world_scale)
 
     if save:
         levels = unreal.get_editor_subsystem(unreal.LevelEditorSubsystem)
