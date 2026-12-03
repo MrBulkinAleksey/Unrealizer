@@ -7,9 +7,10 @@
 use std::sync::mpsc;
 
 pub const RELEASES_LATEST_API: &str =
-    "https://api.github.com/repos/urpackage/Unrealizer/releases/latest";
-pub const RELEASES_FALLBACK_URL: &str = "https://github.com/urpackage/Unrealizer/releases/latest";
-const TRUSTED_URL_PREFIX: &str = "https://github.com/urpackage/Unrealizer/";
+    "https://api.github.com/repos/urpackage-org/Unrealizer/releases/latest";
+pub const RELEASES_FALLBACK_URL: &str =
+    "https://github.com/urpackage-org/Unrealizer/releases/latest";
+const TRUSTED_URL_PREFIX: &str = "https://github.com/urpackage-org/Unrealizer/";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateRelease {
@@ -187,7 +188,7 @@ mod tests {
 
     #[test]
     fn latest_release_outcomes() {
-        let good = "https://github.com/urpackage/Unrealizer/releases/tag/v0.2.2";
+        let good = "https://github.com/urpackage-org/Unrealizer/releases/tag/v0.2.2";
         let out = parse_latest_release(&release_json("v0.2.2", good, false, false), "0.2.1");
         assert_eq!(
             out,

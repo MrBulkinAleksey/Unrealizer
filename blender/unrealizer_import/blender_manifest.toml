@@ -1,12 +1,12 @@
 schema_version = "1.0.0"
 
 id = "unrealizer_import"
-version = "0.3.0"
+version = "0.3.2"
 name = "Unrealizer Importer"
 tagline = "Import Unreal game characters, weapons, meshes and maps"
 maintainer = "Unrealizer contributors"
 type = "add-on"
-website = "https://github.com/urpackage/Unrealizer"
+website = "https://github.com/urpackage-org/Unrealizer"
 tags = ["Import-Export"]
 blender_version_min = "4.2.0"
 license = ["SPDX:GPL-3.0-or-later"]

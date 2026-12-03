@@ -1,8 +1,8 @@
 blank_issues_enabled: false
 contact_links:
   - name: Share a Character or Weapon Recipe
-    url: https://github.com/urpackage/Unrealizer/discussions
+    url: https://github.com/urpackage-org/Unrealizer/discussions
     about: Post .recipe.json mixes, screenshots, and custom builds in Discussions.
   - name: Questions, Game Requests, and Ideas
-    url: https://github.com/urpackage/Unrealizer/discussions
+    url: https://github.com/urpackage-org/Unrealizer/discussions
     about: Ask how something works or suggest a new game or feature.

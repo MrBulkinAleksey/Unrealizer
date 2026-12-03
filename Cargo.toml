@@ -3,9 +3,9 @@ resolver = "2"
 members = ["crates/unrealizer-core", "crates/unrealizer-cli", "crates/unrealizer-viewer", "crates/unrealizer-print"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.2"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/urpackage/Unrealizer"
+repository = "https://github.com/urpackage-org/Unrealizer"
 edition = "2021"
 
 [workspace.dependencies]
