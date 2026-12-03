@@ -271,14 +271,25 @@ impl AudioViewState {
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null());
-            if let Ok(child) = cmd.spawn() {
+            if let Ok(mut child) = cmd.spawn() {
+                // A player that can't read the format (pw-play and paplay can't
+                // play UE1 tracker music) quits at once: try the next one.
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                if matches!(child.try_wait(), Ok(Some(status)) if !status.success()) {
+                    continue;
+                }
                 self.child = Some(child);
                 self.temp_file = Some(path);
                 return Ok(());
             }
         }
         let _ = std::fs::remove_file(&path);
-        Err("No audio player found (install PipeWire `pw-play`, `ffplay`, or `paplay`). Use Save Audio to export.".into())
+        if cfg!(windows) {
+            return Err(
+                "Playback needs ffplay or mpv on PATH. Or use Save Audio and open the file.".into(),
+            );
+        }
+        Err("No audio player found (install PipeWire `pw-play`, `ffplay`, or `mpv`). Use Save Audio to export.".into())
     }
 
     fn stop(&mut self) {
