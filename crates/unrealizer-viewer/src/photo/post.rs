@@ -717,6 +717,10 @@ pub fn finish(
                 size,
                 opacity,
             } => {
+                // A logo just added has no file yet: draw nothing, no error.
+                if path.as_os_str().is_empty() {
+                    continue;
+                }
                 let img = cache.image(path)?;
                 draw_logo(canvas, &img, *anchor, *size, *opacity);
             }
