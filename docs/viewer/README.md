@@ -44,6 +44,11 @@ Content Browser: folders → packages → the meshes inside each package.
   filters file names in expanded folders.
 - Drop a file or folder on the window to open it.
 
+Saved files (Save PNG, Save Audio, builder exports, maps, renders, 3D prints)
+go to the folder you started the viewer from. Started from a shortcut or the
+Start menu, they go to `Documents/Unrealizer` instead. The builders, photo
+mode and 3D print show the path before saving, and you can change it.
+
 Expanding a `.pak` or `.utoc` lists its `.uasset` and `.umap` entries. Click
 one to open it.
 
