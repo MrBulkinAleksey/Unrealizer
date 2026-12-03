@@ -18,7 +18,7 @@ pub const REPORT_LOG_LINES: usize = 40;
 /// Hard cap for the pre-filled GitHub issue URL.
 pub const MAX_URL_BYTES: usize = 6000;
 
-const REPO_ISSUE_URL: &str = "https://github.com/urpackage/Unrealizer/issues/new";
+const REPO_ISSUE_URL: &str = "https://github.com/urpackage-org/Unrealizer/issues/new";
 const TRUNCATION_MARKER: &str = "\n... (truncated for URL; full report copied to clipboard)";
 const HOME_TOKEN: &str = "<HOME>";
 const AES_TOKEN: &str = "<AES-KEY-REDACTED>";
@@ -1009,7 +1009,7 @@ mod tests {
     fn report_url_fields_and_log_tail() {
         let b = build_bug_report(&sample_input());
         assert!(b.github_url.starts_with(
-            "https://github.com/urpackage/Unrealizer/issues/new?template=bug_report.yml&os=Linux&version=v0.2.1&game=UT2004%20PC&summary=Mesh%20is%20black&repro="
+            "https://github.com/urpackage-org/Unrealizer/issues/new?template=bug_report.yml&os=Linux&version=v0.2.1&game=UT2004%20PC&summary=Mesh%20is%20black&repro="
         ));
         assert!(b.markdown.contains("## Active asset snapshot\nNone"));
         assert!(b.markdown.contains("line 59"));

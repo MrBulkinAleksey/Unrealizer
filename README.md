@@ -3,10 +3,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.1-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.1"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.1-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.1"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%C2%B7%20UE5%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 UE5 + Consoles"></a>
-  <a href="https://github.com/urpackage/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
 </p>
 
 <p align="center">
@@ -26,7 +26,7 @@ My favorite part is the **Character and Weapon Mixer**. You can take a head from
 
 New here? Start with the [quick start](docs/quick-start.md), check the [wiki](docs/wiki/README.md), or jump into the [3D viewer guide](docs/viewer/README.md).
 
-**Watch & Download:** [YouTube Walkthrough (3:28)](https://youtu.be/vZRP-dSqHpI) · [GitHub Releases](https://github.com/urpackage/Unrealizer/releases/tag/v0.3.1) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
+**Watch & Download:** [YouTube Walkthrough (3:28)](https://youtu.be/vZRP-dSqHpI) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.1) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
 
 ---
 
@@ -75,7 +75,7 @@ New here? Start with the [quick start](docs/quick-start.md), check the [wiki](do
 
 ## Cross-engine showcase mixes
 
-These 10 mixes combine parts across UT99, UT2004, and UT3 using shareable `.recipe.json` files. Open the [example recipe gallery](docs/recipes/examples/index.html) or post your own mixes on [GitHub Discussions](https://github.com/urpackage/Unrealizer/discussions).
+These 10 mixes combine parts across UT99, UT2004, and UT3 using shareable `.recipe.json` files. Open the [example recipe gallery](docs/recipes/examples/index.html) or post your own mixes on [GitHub Discussions](https://github.com/urpackage-org/Unrealizer/discussions).
 
 <table>
   <tr>
@@ -170,7 +170,7 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 
 ## Install
 
-Prebuilt downloads are on the [Releases](https://github.com/urpackage/Unrealizer/releases) page:
+Prebuilt downloads are on the [Releases](https://github.com/urpackage-org/Unrealizer/releases) page:
 
 - **Windows:** Run `unrealizer-<version>-windows-x86_64-setup.exe`. It installs per user without an admin prompt, adds `unrealizer` to PATH, and creates a Start menu shortcut for the viewer. A standalone `.zip` is available alongside it.
 - **Linux:** Unpack `unrealizer-<version>-linux-x86_64.tar.gz` and run `./install.sh` (installs to `~/.local/bin`; `./install.sh --uninstall` removes it).

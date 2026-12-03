@@ -10,4 +10,4 @@ Quick start:
   unrealizer info  <package>                show what is inside a package
   unrealizer-viewer <folder|package|.gltf>  browse assets in 3D
 
-Full command list: README.md, or https://github.com/urpackage/Unrealizer
+Full command list: README.md, or https://github.com/urpackage-org/Unrealizer

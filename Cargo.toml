@@ -5,7 +5,7 @@ members = ["crates/unrealizer-core", "crates/unrealizer-cli", "crates/unrealizer
 [workspace.package]
 version = "0.3.1"
 license = "GPL-3.0-or-later"
-repository = "https://github.com/urpackage/Unrealizer"
+repository = "https://github.com/urpackage-org/Unrealizer"
 edition = "2021"
 
 [workspace.dependencies]
