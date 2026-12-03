@@ -153,6 +153,18 @@ fn sniff_header(path: &Path, len: usize) -> Option<Vec<u8>> {
 
 /// Writes one mip level as PNG/TGA/EXR (by `output`'s extension).
 fn write_mip(texture: &IrTexture, output: &Path, mip: usize) -> anyhow::Result<()> {
+    // `-o <existing folder>` writes `<folder>/<texture>.png`.
+    let in_dir;
+    let output = if output.is_dir() {
+        in_dir = output.join(format!("{}.png", texture.name));
+        in_dir.as_path()
+    } else {
+        output
+    };
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+    }
     let level = texture.mips.get(mip).ok_or_else(|| {
         anyhow!(
             "mip level {mip} out of range: texture has {} level(s)",

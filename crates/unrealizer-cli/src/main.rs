@@ -133,7 +133,7 @@ enum Command {
         package: PathBuf,
         /// Sound or music object name (default: the first one)
         object: Option<String>,
-        /// Output file, or folder with --all
+        /// Output file or folder (a folder gets <sound>.<ext>; --all fills it)
         #[arg(short, long)]
         output: PathBuf,
         /// Export every sound and music track into the output folder

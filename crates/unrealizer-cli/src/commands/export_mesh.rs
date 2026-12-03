@@ -11,6 +11,22 @@ use unrealizer_core::package::{EngineGeneration, Package};
 /// Export a standalone mesh (UE2 static mesh; cooked UE4/UE5 static or skeletal mesh) to FBX 7.4 or glTF 2.0.
 /// Format follows the output extension (`.gltf` / `.fbx`, default FBX).
 pub fn run(package_path: &Path, output: &Path) -> anyhow::Result<()> {
+    // `-o <existing folder>` writes `<folder>/<package>.fbx`.
+    let in_dir;
+    let output = if output.is_dir() {
+        let stem = package_path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy();
+        in_dir = output.join(format!("{stem}.fbx"));
+        in_dir.as_path()
+    } else {
+        output
+    };
+    if let Some(dir) = output.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("failed to create {}", dir.display()))?;
+    }
     let ext = output
         .extension()
         .and_then(|e| e.to_str())
