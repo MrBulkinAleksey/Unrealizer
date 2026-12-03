@@ -65,7 +65,38 @@ def _specular_input(tools, folder, destination, manifest, slot, cache):
     return (gain, power, asset)
 
 
-def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals, phong, color_uv, normal_uv):
+def _reflection_input(tools, folder, destination, manifest, slot, cache):
+    source = manifest.get(str(slot))
+    if not source or source.get('kind') != 'reflection':
+        return None
+    gain, channel = source['strength'], source['channel']
+    if type(channel) is not int or not 0 <= channel < 4 or not math.isfinite(gain) or gain < 0:
+        raise ValueError(f'Invalid UE3 reflection layer for slot {slot}')
+
+    def load(desc, role):
+        name = f'layer_{slot}_{role}.png'
+        if desc['file'] != name or type(desc['srgb']) is not bool:
+            raise ValueError(f'Invalid UE3 reflection texture for slot {slot}')
+        if name not in cache:
+            task = unreal.AssetImportTask()
+            task.filename = str(Path(folder) / 'surface_layers' / name)
+            task.destination_path = destination
+            task.automated = True
+            task.replace_existing = True
+            tools.import_asset_tasks([task])
+            if len(task.imported_object_paths) != 1:
+                raise RuntimeError(f'Could not import reflection layer {name}')
+            asset = unreal.load_asset(task.imported_object_paths[0])
+            asset.set_editor_property('compression_settings', unreal.TextureCompressionSettings.TC_DEFAULT)
+            asset.set_editor_property('srgb', desc['srgb'])
+            cache[name] = asset
+        return cache[name]
+
+    desc = source.get('mask')
+    return gain, channel, load(source['texture'], 'reflection'), load(desc, 'mask') if desc else None
+
+
+def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals, phong, color_uv, normal_uv, reflection):
     materials = unreal.MaterialEditingLibrary
     name = f'M_Lightmap_{kind}_{channel}_{int(two_sided)}'
     if (color_uv, normal_uv) != ((1.0, 1.0), (1.0, 1.0)):
@@ -73,6 +104,11 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
         name += '_UV_' + suffix
     if phong:
         name += '_Phong'
+    if reflection is not None:
+        _, texture_channel, texture, separate_mask = reflection
+        name += f'_Reflection_{texture_channel}_{int(texture.get_editor_property("srgb"))}'
+        if separate_mask is not None:
+            name += f'_Mask_{int(separate_mask.get_editor_property("srgb"))}'
     if receive_decals:
         name += '_Decals'
     existing = unreal.load_asset(f'{destination}/{name}') if unreal.EditorAssetLibrary.does_asset_exist(
@@ -249,6 +285,32 @@ float3 light2 = Light2;
         connect(diffuse_uv, color, 'Coordinates')
     tint = vector_param('DiffuseTint', _vector(1, 1, 1, 1), -420, 20)
     base = binary(unreal.MaterialExpressionMultiply, color, tint, 80, -110)
+    if reflection is not None:
+        _, channel, texture, separate_mask = reflection
+        camera = expression(unreal.MaterialExpressionCameraVectorWS, -1330, -1170)
+        tangent = expression(unreal.MaterialExpressionTransform, -1090, -1170)
+        tangent.set_editor_property('transform_source_type',
+                                    unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_WORLD)
+        tangent.set_editor_property('transform_type', unreal.MaterialVectorCoordTransform.TRANSFORM_TANGENT)
+        connect(camera, tangent, 'Input')
+        sampler = (unreal.MaterialSamplerType.SAMPLERTYPE_COLOR if texture.get_editor_property('srgb')
+                   else unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
+        reflection_sample = sample('SourceReflection', texture, sampler, -700, -1170)
+        connect(mask(tangent, 'rg', -920, -1170), reflection_sample, 'Coordinates')
+        mask_texture = color
+        if separate_mask is not None:
+            sampler = (unreal.MaterialSamplerType.SAMPLERTYPE_COLOR if separate_mask.get_editor_property('srgb')
+                       else unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
+            mask_texture = sample('SourceReflectionMask', separate_mask, sampler, -700, -1010)
+        source_channel = expression(unreal.MaterialExpressionComponentMask, -450, -1100)
+        for i, component in enumerate('rgba'):
+            source_channel.set_editor_property(component, i == channel)
+        if not materials.connect_material_expressions(mask_texture, 'RGBA', source_channel, 'Input'):
+            raise RuntimeError('Could not connect the source reflection mask')
+        gain = scalar('SourceReflectionStrength', 0.0, -450, -1230)
+        scaled_mask = binary(unreal.MaterialExpressionMultiply, source_channel, gain, -190, -1080)
+        highlight = binary(unreal.MaterialExpressionMultiply, reflection_sample, scaled_mask, 80, -1080)
+        base = binary(unreal.MaterialExpressionAdd, base, highlight, 330, -1000)
     if receive_decals:
         # The preview writes emissive, so UE's standard Base Color decal response
         # cannot see it. Composite the premultiplied DBuffer color before lighting.
@@ -335,7 +397,7 @@ def _opaque_lit(source):
 
 
 def _instance(tools, destination, name, master_key, original, source, atlas, *,
-              directional_atlases=(), normal=None, specular=None, receive_decals=False):
+              directional_atlases=(), normal=None, specular=None, reflection=None, receive_decals=False):
     materials = unreal.MaterialEditingLibrary
     diffuse = materials.get_material_instance_texture_parameter_value(original, 'BaseColorTexture')
     if diffuse is None:
@@ -350,7 +412,7 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
     parent = _preview_material(tools, destination, *master_key, diffuse, atlas,
                                receive_decals=receive_decals, phong=specular is not None,
                                color_uv=uv_scale(pbr.get('baseColorTexture', {})),
-                               normal_uv=uv_scale(source.get('normalTexture', {})))
+                               normal_uv=uv_scale(source.get('normalTexture', {})), reflection=reflection)
     path = f'{destination}/{name}'
     instance = (unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path)
                 else tools.create_asset(name, destination, unreal.MaterialInstanceConstant,
@@ -390,12 +452,20 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
         if texture is not None and not materials.set_material_instance_texture_parameter_value(
                 instance, 'SourceSpecularTexture', texture):
             raise RuntimeError(f'Could not configure UE3 specular texture on {path}')
+    if reflection is not None:
+        strength, _, texture, separate_mask = reflection
+        if not (materials.set_material_instance_scalar_parameter_value(instance, 'SourceReflectionStrength', strength)
+                and materials.set_material_instance_texture_parameter_value(instance, 'SourceReflection', texture)):
+            raise RuntimeError(f'Could not configure UE3 reflection layer on {path}')
+        if separate_mask is not None and not materials.set_material_instance_texture_parameter_value(
+                instance, 'SourceReflectionMask', separate_mask):
+            raise RuntimeError(f'Could not configure UE3 reflection mask on {path}')
     materials.update_material_instance(instance)
     return instance
 
 
 def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atlas_assets=None,
-                         directional=True, receive_decals=False):
+                         directional=True, receive_decals=False, surface_layers=None):
     """Apply per-instance lightmaps and return the number of updated placements."""
     if manifest.get('version') != 1:
         raise ValueError('Unsupported Unrealizer baked lighting manifest')
@@ -458,10 +528,12 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
                 specular = (_specular_input(tools, folder, destination, manifest.get('specular', {}),
                                             source_index, atlas_assets)
                             if coefficient_files else None)
+                reflection = _reflection_input(
+                    tools, folder, destination, surface_layers or {}, source_index, atlas_assets)
                 instances[key] = _instance(tools, destination, name, master_key, original, source,
                                            atlas_assets[filename],
                                            directional_atlases=[atlas_assets[file] for file in coefficient_files],
-                                           specular=specular, receive_decals=receive_decals)
+                                           specular=specular, reflection=reflection, receive_decals=receive_decals)
             overrides.append((slot, instances[key]))
         if overrides:
             component.modify()
@@ -473,7 +545,7 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
 
 
 def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_assets, *,
-                       specular_manifest=None, receive_decals=False):
+                       specular_manifest=None, receive_decals=False, surface_layers=None):
     """Render the BSP atlas sections while retaining the original collision body."""
     original = components.get(bsp['source_node'])
     filename = bsp['gltf']
@@ -527,10 +599,12 @@ def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_asse
             specular = (_specular_input(tools, gltf_path.parent, lighting_path, specular_manifest or {},
                                         source_id, atlas_assets)
                         if coefficients else None)
+            reflection = _reflection_input(
+                tools, gltf_path.parent, lighting_path, surface_layers or {}, source_id, atlas_assets)
             material = _instance(tools, lighting_path, f'MI_bsp_{index}',
                                  (kind, 1, source.get('doubleSided', False)), material, source,
                                  atlas_assets[atlas_name], directional_atlases=coefficients, normal=normal,
-                                 specular=specular, receive_decals=receive_decals)
+                                 specular=specular, reflection=reflection, receive_decals=receive_decals)
             count += 1
         replacement.append(material)
 

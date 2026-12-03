@@ -332,7 +332,64 @@ pub fn run(
             }
             manifest["fog_sheets"] = serde_json::Value::Object(sheets);
         }
-        if manifest.get("light_beams").is_some() || manifest.get("fog_sheets").is_some() {
+        if !closure.surface_layers.is_empty() {
+            use unrealizer_core::convert::map::MapSurfaceLayer;
+
+            let folder = output_dir.join("surface_layers");
+            std::fs::create_dir_all(&folder)?;
+            let mut layers = serde_json::Map::new();
+            for (slot, layer) in closure.surface_layers {
+                let write =
+                    |texture: &unrealizer_core::ir::IrTexture, role: &str| -> anyhow::Result<_> {
+                        let name = format!("layer_{slot}_{role}.png");
+                        std::fs::write(folder.join(&name), encode_texture_png(texture)?)?;
+                        Ok(serde_json::json!({"file": name, "srgb": texture.srgb}))
+                    };
+                let record = match layer {
+                    MapSurfaceLayer::Glass {
+                        mask,
+                        channel,
+                        gain,
+                        bias,
+                        normal,
+                        damage,
+                    } => {
+                        let normal = normal.as_ref().map(|t| write(t, "normal")).transpose()?;
+                        let cracks = damage
+                            .as_ref()
+                            .map(|(t, _)| write(t, "damage"))
+                            .transpose()?;
+                        serde_json::json!({
+                            "kind": "glass", "mask": write(&mask, "mask")?, "channel": channel,
+                            "gain": gain, "bias": bias, "normal": normal, "damage": cracks,
+                            "damage_gain": damage.map_or(0.0, |(_, strength)| strength),
+                        })
+                    }
+                    MapSurfaceLayer::Reflection {
+                        mask,
+                        channel,
+                        texture,
+                        strength,
+                    } => {
+                        let mask = mask.as_ref().map(|t| write(t, "mask")).transpose()?;
+                        serde_json::json!({
+                            "kind": "reflection", "channel": channel, "strength": strength,
+                            "texture": write(&texture, "reflection")?, "mask": mask,
+                        })
+                    }
+                };
+                layers.insert(slot.to_string(), record);
+            }
+            manifest["surface_layers"] = serde_json::Value::Object(layers);
+            std::fs::write(
+                output_dir.join("import_ue_glass.py"),
+                include_str!("../../../../scripts/import_ue_glass.py"),
+            )?;
+        }
+        if manifest.get("light_beams").is_some()
+            || manifest.get("fog_sheets").is_some()
+            || manifest.get("surface_layers").is_some()
+        {
             std::fs::write(
                 output_dir.join("import_ue_light_beams.py"),
                 include_str!("../../../../scripts/import_ue_light_beams.py"),
@@ -609,6 +666,7 @@ mod tests {
             layered_uvs: Default::default(),
             light_beams: Default::default(),
             fog_sheets: Default::default(),
+            surface_layers: Default::default(),
             actors: vec![
                 (IrActor::new("Door", "StaticMeshActor"), Some(0)),
                 (IrActor::new("Light", "PointLight"), None),

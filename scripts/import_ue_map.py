@@ -472,6 +472,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
 
     baked_count = 0
     bsp_count = 0
+    surface_layers = sidecar.get('surface_layers', {})
     baked = sidecar.get('baked_lighting')
     decal_sources = sidecar.get('decal_materials', {})
     if baked_lighting and baked:
@@ -481,16 +482,24 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             source.get('texture') for source in decal_sources.values()) else {}
         baked_count = helper['apply_baked_lighting'](
             gltf_path.parent, destination, gltf, baked, by_node, atlas_assets=atlas_assets,
-            directional=directional_mesh_lighting, **decal_options)
+            directional=directional_mesh_lighting, surface_layers=surface_layers, **decal_options)
         if 'bsp' in baked:
             bsp_count = helper['apply_bsp_lighting'](
                 gltf_path, destination, gltf, baked['bsp'], by_node, atlas_assets,
-                specular_manifest=baked.get('specular'), **decal_options)
+                specular_manifest=baked.get('specular'), surface_layers=surface_layers, **decal_options)
 
     beam_surfaces = 0
     if beams := sidecar.get('light_beams'):
         helper = runpy.run_path(str(gltf_path.with_name('import_ue_light_beams.py')))
         beam_surfaces = helper['import_light_beams'](gltf_path.parent, destination, beams, by_node)
+
+    glass_surfaces = 0
+    if any(layer['kind'] == 'glass' for layer in surface_layers.values()):
+        helper = runpy.run_path(str(gltf_path.with_name('import_ue_light_beams.py')))
+        glass = runpy.run_path(str(gltf_path.with_name('import_ue_glass.py')))
+        glass_surfaces = glass['import_glass'](
+            gltf_path.parent, destination, surface_layers, by_node,
+            helper['_place_materials'], helper['_texture'])
 
     map_actors = sidecar.get('map_actors', [])
     start_count = sum(1 for _ in _player_starts(
@@ -529,7 +538,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             raise RuntimeError(f'Could not save assets in {destination}')
         if not levels.save_current_level():
             raise RuntimeError('Could not save the level')
-    return {**liquid_counts, 'light_beam_surfaces': beam_surfaces, 'fog_sheet_surfaces': fog_sheets,
+    return {**liquid_counts, 'light_beam_surfaces': beam_surfaces, 'fog_sheet_surfaces': fog_sheets, 'glass_layer_surfaces': glass_surfaces,
             'height_fog_layers': height_layers, 'post_process_volumes': post_process_volumes, 'mesh_assets': len(assets), 'mesh_actors': len(by_node),
             'convex_meshes': len(shapes), 'triangle_meshes': len(bodies) - len(shapes),
             'convex_hulls': sum(shape.get_simple_collision_shape_count() for shape in shapes.values()),

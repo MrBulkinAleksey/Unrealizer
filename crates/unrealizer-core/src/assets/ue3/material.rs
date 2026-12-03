@@ -17,6 +17,7 @@ use super::props::{self, PropTag};
 mod fog_sheet;
 pub(crate) mod layers;
 mod specular;
+mod surface_mask;
 pub(crate) use specular::Specular;
 
 const MAX_DEPTH: usize = 8;
@@ -585,6 +586,8 @@ pub(crate) struct Surface {
     pub fog_sheet: Option<fog_sheet::FogSheet>,
     pub layers: Option<layers::Layers>,
     pub glass_stain: Option<i32>,
+    pub glass_layer: Option<surface_mask::GlassLayer>,
+    pub reflection_layer: Option<surface_mask::ReflectionLayer>,
     pub specular: Option<Specular>,
 }
 
@@ -821,6 +824,16 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
                 ])
             })();
         }
+    }
+    if surface.blend == BlendMode::Translucent
+        && tags
+            .iter()
+            .any(|(tag, _)| tag.name == "bUsesDistortion" && tag.bool_value)
+    {
+        surface.glass_layer = surface_mask::glass(pkg, data, &tags);
+    }
+    if surface.blend == BlendMode::Opaque && !surface.unlit {
+        surface.reflection_layer = surface_mask::reflection(pkg, data, &tags);
     }
     let input = match surface.blend {
         BlendMode::Opaque => None,

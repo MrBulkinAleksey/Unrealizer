@@ -133,6 +133,7 @@ pub struct MapClosure {
     pub layered_uvs: HashMap<usize, LayeredUvs>,
     pub light_beams: HashMap<usize, MapLightBeam>,
     pub fog_sheets: HashMap<usize, MapFogSheet>,
+    pub surface_layers: HashMap<usize, MapSurfaceLayer>,
     pub liquids: MapLiquids,
     /// Actors with the index of the placed mesh each one draws.
     pub actors: Vec<(IrActor, Option<usize>)>,
@@ -173,6 +174,24 @@ pub struct MapFogSheet {
     pub density: f32,
     pub falloff_exponent: f32,
     pub falloff: IrTexture,
+}
+
+/// View-dependent layers supplied to the UE editor rather than baked over UV0.
+pub enum MapSurfaceLayer {
+    Glass {
+        mask: IrTexture,
+        channel: usize,
+        gain: f32,
+        bias: f32,
+        normal: Option<IrTexture>,
+        damage: Option<(IrTexture, f32)>,
+    },
+    Reflection {
+        mask: Option<IrTexture>,
+        channel: usize,
+        texture: IrTexture,
+        strength: f32,
+    },
 }
 
 /// Phong inputs used by UE3 baked specular. They are separate from glTF PBR.
@@ -944,6 +963,7 @@ pub fn load_map(
         layered_uvs: HashMap::new(),
         light_beams: HashMap::new(),
         fog_sheets: HashMap::new(),
+        surface_layers: HashMap::new(),
         liquids: MapLiquids::default(),
         actors,
         materials: slots.materials,
@@ -989,6 +1009,7 @@ pub fn load_linear_map(
         layered_uvs: HashMap::new(),
         light_beams: HashMap::new(),
         fog_sheets: HashMap::new(),
+        surface_layers: HashMap::new(),
         liquids: MapLiquids::default(),
         actors: Vec::new(),
         materials: slots.materials,
@@ -1012,6 +1033,7 @@ struct Ue3SlotTable {
     layered_uvs: HashMap<usize, LayeredUvs>,
     light_beams: HashMap<usize, MapLightBeam>,
     fog_sheets: HashMap<usize, MapFogSheet>,
+    surface_layers: HashMap<usize, MapSurfaceLayer>,
     status: Vec<(String, bool)>,
 }
 
@@ -1132,6 +1154,48 @@ impl Ue3SlotTable {
                             },
                         );
                     }
+                }
+            }
+            if let Some(glass) = &surface.glass_layer {
+                if let Some(mask) = decode(glass.mask.reference) {
+                    let normal = glass
+                        .normal
+                        .and_then(&mut decode)
+                        .and_then(|texture| texture.to_unreal_normal());
+                    let damage = glass.damage.and_then(|(reference, strength)| {
+                        decode(reference).map(|texture| (texture, strength))
+                    });
+                    self.surface_layers.insert(
+                        slot,
+                        MapSurfaceLayer::Glass {
+                            mask,
+                            channel: glass.mask.channel,
+                            gain: glass.gain,
+                            bias: glass.bias,
+                            normal,
+                            damage,
+                        },
+                    );
+                    mat.note("source dirt ramp and distortion supplied to the UE importer");
+                }
+            }
+            if let Some(layer) = &surface.reflection_layer {
+                let profile = (|| {
+                    let mask = if layer.uses_base {
+                        None
+                    } else {
+                        Some(decode(layer.mask.reference)?)
+                    };
+                    Some(MapSurfaceLayer::Reflection {
+                        mask,
+                        channel: layer.mask.channel,
+                        texture: decode(layer.reflection)?,
+                        strength: layer.strength,
+                    })
+                })();
+                if let Some(profile) = profile {
+                    self.surface_layers.insert(slot, profile);
+                    mat.note("source masked reflection supplied to the UE importer");
                 }
             }
             apply_ue3_surface(
@@ -2141,6 +2205,7 @@ fn load_ue3_map(
         layered_uvs: slots.layered_uvs,
         light_beams: slots.light_beams,
         fog_sheets: slots.fog_sheets,
+        surface_layers: slots.surface_layers,
         liquids,
         actors,
         materials: slots.materials,
