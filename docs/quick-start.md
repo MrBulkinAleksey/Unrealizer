@@ -1,6 +1,6 @@
 # Quick start
 
-Unrealizer opens the game files of classic Unreal Engine games (Unreal Gold, UT99 PC/PS2/Dreamcast, Unreal Championship 1 & 2, Unreal II, UT2004, and UT3 PC/PS3/Xbox 360) and turns characters, weapons, maps, textures, and sounds into glTF, FBX, PNG, WAV, or UT2004 static meshes. (UE4 and UE5 support is currently paused.)
+Unrealizer opens the game files of classic Unreal Engine games (Unreal Gold, UT99 PC/PS2/Dreamcast, Unreal Championship 1 & 2, Unreal II, UT2004, and UT3 PC/PS3/Xbox 360, plus UT4 and UE5 cooked content) and turns characters, weapons, maps, textures, and sounds into glTF, FBX, PNG, WAV, or UT2004 static meshes. UE4 and UE5 archives need `--game <Paks folder>`; see [docs/ue4-ue5.md](ue4-ue5.md).
 
 You need your own copy of the game. Unrealizer ships no game content; see
 [LEGAL.md](../LEGAL.md).
