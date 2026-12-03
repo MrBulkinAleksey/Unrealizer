@@ -36,9 +36,40 @@ def _atlas(tools, path, destination, kind):
     return texture
 
 
-def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals):
+def _specular_input(tools, folder, destination, manifest, slot, cache):
+    source = manifest.get(str(slot))
+    if source is None:
+        return None
+    gain, power = source['gain'], source['power']
+    if not all(math.isfinite(x) and x >= 0.0 for x in (gain, power)):
+        raise ValueError(f'Invalid UE3 specular parameters for slot {slot}')
+    asset = None
+    if texture := source.get('texture'):
+        name = texture['file']
+        if not re.fullmatch(r'ue3_spec_\d+_[\w.-]+\.png', name):
+            raise ValueError(f'Invalid UE3 specular texture for slot {slot}')
+        if name not in cache:
+            task = unreal.AssetImportTask()
+            task.filename = str(Path(folder) / 'lightmaps' / name)
+            task.destination_path = destination
+            task.automated = True
+            task.replace_existing = True
+            tools.import_asset_tasks([task])
+            if len(task.imported_object_paths) != 1:
+                raise RuntimeError(f'Could not import specular texture {name}')
+            asset = unreal.load_asset(task.imported_object_paths[0])
+            asset.set_editor_property('compression_settings', unreal.TextureCompressionSettings.TC_DEFAULT)
+            asset.set_editor_property('srgb', True)
+            cache[name] = asset
+        asset = cache[name]
+    return (gain, power, asset)
+
+
+def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals, phong):
     materials = unreal.MaterialEditingLibrary
     name = f'M_Lightmap_{kind}_{channel}_{int(two_sided)}'
+    if phong:
+        name += '_Phong'
     if receive_decals:
         name += '_Decals'
     existing = unreal.load_asset(f'{destination}/{name}') if unreal.EditorAssetLibrary.does_asset_exist(
@@ -137,10 +168,10 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
     irradiance = decode_light(raw, gain, 270)
     # Basis columns match UT3's tangent-space base pass.
     direction_weights = """
-float3 projected = saturate(float3(
-    0.816496581 * tangentNormal.y + 0.577350269 * tangentNormal.z,
-   -0.707106781 * tangentNormal.x - 0.408248290 * tangentNormal.y + 0.577350269 * tangentNormal.z,
-    0.707106781 * tangentNormal.x - 0.408248290 * tangentNormal.y + 0.577350269 * tangentNormal.z));
+const float3 L0 = float3(0, 0.816496581, 0.577350269);
+const float3 L1 = float3(-0.707106781, -0.408248290, 0.577350269);
+const float3 L2 = float3(0.707106781, -0.408248290, 0.577350269);
+float3 projected = saturate(float3(dot(tangentNormal, L0), dot(tangentNormal, L1), dot(tangentNormal, L2)));
 float3 weights = projected * projected;
 """
     inputs = []
@@ -167,7 +198,7 @@ float3 tangentNormal = normalize(lerp(float3(0, 0, 1), NormalRGB * 2 - 1, HasNor
 float3 light0 = pow(Coefficient0, 2.2) * float3(UV3.y, UV4);
 float3 light1 = pow(Coefficient1, 2.2) * float3(UV5, UV6.x);
 float3 light2 = pow(Coefficient2, 2.2) * float3(UV6.y, UV7);
-return lerp(Simple, weights.x * light0 + weights.y * light1 + weights.z * light2, DirectionalAmount);
+
 """
     elif kind.endswith('_directional'):
         default_normal = unreal.load_asset('/Engine/EngineMaterials/DefaultNormal.DefaultNormal')
@@ -191,23 +222,10 @@ return lerp(Simple, weights.x * light0 + weights.y * light1 + weights.z * light2
         code = """
 float3 tangentNormal = normalize(SourceNormal);
 """ + direction_weights + """
-return lerp(Simple, weights.x * Light0 + weights.y * Light1 + weights.z * Light2, DirectionalAmount);
+float3 light0 = Light0;
+float3 light1 = Light1;
+float3 light2 = Light2;
 """
-    if inputs:
-        directional = expression(unreal.MaterialExpressionCustom, 520, -480)
-        directional.set_editor_property('description', 'UT3 directional diffuse')
-        directional.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT3)
-        directional.set_editor_property('code', code.strip())
-        custom_inputs = []
-        for name, _ in inputs:
-            custom_input = unreal.CustomInput()
-            custom_input.set_editor_property('input_name', name)
-            custom_inputs.append(custom_input)
-        directional.set_editor_property('inputs', custom_inputs)
-        for name, value in inputs:
-            connect(value, directional, name)
-        irradiance = directional
-
     color = sample('DiffuseTexture', diffuse, unreal.MaterialSamplerType.SAMPLERTYPE_COLOR, -420, -180)
     tint = vector_param('DiffuseTint', _vector(1, 1, 1, 1), -420, 20)
     base = binary(unreal.MaterialExpressionMultiply, color, tint, 80, -110)
@@ -220,7 +238,49 @@ return lerp(Simple, weights.x * Light0 + weights.y * Light1 + weights.z * Light2
         remaining = mask(dbuffer, 'a', 80, -200)
         under = binary(unreal.MaterialExpressionMultiply, base, remaining, 255, -130)
         base = binary(unreal.MaterialExpressionAdd, under, decal_rgb, 390, -155)
-    out = binary(unreal.MaterialExpressionMultiply, base, irradiance, 505, 50)
+    if inputs:
+        inputs.append(('BaseColor', base))
+        code += """
+float3 bakedDiffuse = weights.x * light0 + weights.y * light1 + weights.z * light2;
+float3 result = BaseColor * lerp(Simple, bakedDiffuse, DirectionalAmount);
+"""
+        if phong:
+            ws = expression(unreal.MaterialExpressionCameraVectorWS, -1040, -1040)
+            ts = expression(unreal.MaterialExpressionTransform, -810, -1040)
+            ts.set_editor_property('transform_source_type',
+                                   unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_WORLD)
+            ts.set_editor_property('transform_type', unreal.MaterialVectorCoordTransform.TRANSFORM_TANGENT)
+            connect(ws, ts, 'Input')
+            white = unreal.load_asset('/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture')
+            spec = sample('SourceSpecularTexture', white, unreal.MaterialSamplerType.SAMPLERTYPE_COLOR,
+                          -810, -1210)
+            inputs.extend([
+                ('ViewTS', ts),
+                ('SpecColor', spec),
+                ('SpecGain', scalar('SourceSpecularGain', 0.0, -570, -1210)),
+                ('SpecPower', scalar('SourceSpecularPower', 1.0, -570, -1080)),
+            ])
+            code += """
+float3 reflection = reflect(-normalize(ViewTS), tangentNormal);
+float3 specDots = saturate(float3(dot(reflection, L0), dot(reflection, L1), dot(reflection, L2)));
+float3 specWeights = pow(specDots, SpecPower + 1.0);
+float3 bakedSpecular = specWeights.x * light0 + specWeights.y * light1 + specWeights.z * light2;
+result += bakedSpecular * SpecColor * SpecGain * DirectionalAmount;
+"""
+        out = expression(unreal.MaterialExpressionCustom, 520, -480)
+        out.set_editor_property('description', 'UT3 directional lightmap')
+        out.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT3)
+        out.set_editor_property('code', code.strip() + '\nreturn result;')
+        custom_inputs = []
+        for name, _ in inputs:
+            custom_input = unreal.CustomInput()
+            custom_input.set_editor_property('input_name', name)
+            custom_inputs.append(custom_input)
+        out.set_editor_property('inputs', custom_inputs)
+        for name, value in inputs:
+            connect(value, out, name)
+    else:
+        out = binary(unreal.MaterialExpressionMultiply, base, irradiance, 505, 50)
     if not materials.connect_material_property(out, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR):
         raise RuntimeError(f'Could not connect emissive color for {name}')
     if '-nullrhi' not in unreal.SystemLibrary.get_command_line().lower().split():
@@ -255,14 +315,15 @@ def _opaque_lit(source):
 
 
 def _instance(tools, destination, name, master_key, original, source, atlas, *,
-              directional_atlases=(), normal=None, receive_decals=False):
+              directional_atlases=(), normal=None, specular=None, receive_decals=False):
     materials = unreal.MaterialEditingLibrary
     diffuse = materials.get_material_instance_texture_parameter_value(original, 'BaseColorTexture')
     if diffuse is None:
         diffuse = unreal.load_asset('/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture')
     if diffuse is None:
         raise RuntimeError(f'Could not resolve base color for {original.get_name()}')
-    parent = _preview_material(tools, destination, *master_key, diffuse, atlas, receive_decals=receive_decals)
+    parent = _preview_material(tools, destination, *master_key, diffuse, atlas,
+                               receive_decals=receive_decals, phong=specular is not None)
     path = f'{destination}/{name}'
     instance = (unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path)
                 else tools.create_asset(name, destination, unreal.MaterialInstanceConstant,
@@ -293,6 +354,16 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
         if bsp and not materials.set_material_instance_scalar_parameter_value(
                 instance, 'BspHasNormal', float(normal is not None)):
             raise RuntimeError(f'Could not configure the normal source on {path}')
+    if specular is not None:
+        gain, power, texture = specular
+        if not all((
+            materials.set_material_instance_scalar_parameter_value(instance, 'SourceSpecularGain', gain),
+            materials.set_material_instance_scalar_parameter_value(instance, 'SourceSpecularPower', power),
+        )):
+            raise RuntimeError(f'Could not configure UE3 specular on {path}')
+        if texture is not None and not materials.set_material_instance_texture_parameter_value(
+                instance, 'SourceSpecularTexture', texture):
+            raise RuntimeError(f'Could not configure UE3 specular texture on {path}')
     materials.update_material_instance(instance)
     return instance
 
@@ -358,10 +429,13 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
                 name = f'MI_{mode}_{channel}_{int(master_key[2])}_{Path(filename).stem}_{source_index}'
                 if coefficient_files:
                     name += '_' + '_'.join(Path(file).stem for file in coefficient_files)
+                specular = (_specular_input(tools, folder, destination, manifest.get('specular', {}),
+                                            source_index, atlas_assets)
+                            if coefficient_files else None)
                 instances[key] = _instance(tools, destination, name, master_key, original, source,
                                            atlas_assets[filename],
                                            directional_atlases=[atlas_assets[file] for file in coefficient_files],
-                                           receive_decals=receive_decals)
+                                           specular=specular, receive_decals=receive_decals)
             overrides.append((slot, instances[key]))
         if overrides:
             component.modify()
@@ -372,7 +446,8 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
     return applied
 
 
-def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_assets, *, receive_decals=False):
+def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_assets, *,
+                       specular_manifest=None, receive_decals=False):
     """Render the BSP atlas sections while retaining the original collision body."""
     original = components.get(bsp['source_node'])
     filename = bsp['gltf']
@@ -423,10 +498,13 @@ def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_asse
                         atlas_assets[normal_name] = _atlas(
                             tools, gltf_path.parent / 'lightmaps' / normal_name, lighting_path, 'normal')
                     normal = atlas_assets[normal_name]
+            specular = (_specular_input(tools, gltf_path.parent, lighting_path, specular_manifest or {},
+                                        source_id, atlas_assets)
+                        if coefficients else None)
             material = _instance(tools, lighting_path, f'MI_bsp_{index}',
                                  (kind, 1, source.get('doubleSided', False)), material, source,
                                  atlas_assets[atlas_name], directional_atlases=coefficients, normal=normal,
-                                 receive_decals=receive_decals)
+                                 specular=specular, receive_decals=receive_decals)
             count += 1
         replacement.append(material)
 

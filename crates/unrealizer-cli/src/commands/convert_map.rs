@@ -291,6 +291,31 @@ pub fn run(
             "version": 1,
             "placements": baked.bindings,
         });
+        let mut specular = serde_json::Map::new();
+        for (slot, source) in closure.baked_specular {
+            let texture = if let Some(texture) = source.texture {
+                let name = format!("{}.png", texture.name);
+                std::fs::write(
+                    directory.join(&name),
+                    encode_texture_png(&texture)
+                        .context("failed to encode UE3 specular texture")?,
+                )?;
+                Some(serde_json::json!({"file": name}))
+            } else {
+                None
+            };
+            specular.insert(
+                slot.to_string(),
+                serde_json::json!({
+                    "power": source.power,
+                    "gain": source.gain,
+                    "texture": texture,
+                }),
+            );
+        }
+        if !specular.is_empty() {
+            manifest["baked_lighting"]["specular"] = serde_json::Value::Object(specular);
+        }
         if let Some(bsp) = baked.bsp {
             let stem = format!("{map_name}-bsp-light");
             let name = format!("{stem}.gltf");
@@ -495,6 +520,7 @@ mod tests {
                 },
             ]),
             baked_lighting: None,
+            baked_specular: Default::default(),
             actors: vec![
                 (IrActor::new("Door", "StaticMeshActor"), Some(0)),
                 (IrActor::new("Light", "PointLight"), None),

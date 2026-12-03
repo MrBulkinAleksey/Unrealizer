@@ -14,6 +14,8 @@ use crate::ir::material::BlendMode;
 use crate::package::{ObjectRef, Package};
 
 use super::props::{self, PropTag};
+mod specular;
+pub(crate) use specular::Specular;
 
 const MAX_DEPTH: usize = 8;
 
@@ -579,6 +581,7 @@ pub(crate) struct Surface {
     pub opacity: Option<OpacityInput>,
     pub beam: Option<BeamParameters>,
     pub glass_stain: Option<i32>,
+    pub specular: Option<Specular>,
 }
 
 #[derive(Default)]
@@ -716,6 +719,7 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
     let name = export.object_name.to_ascii_lowercase();
     let is_beam = name == "m_un_volumetrics_lightbeam_cheap_02";
     let is_window = name.starts_with("m_hu_deck_sm_fwindow_glass");
+    let mut phong = true;
     let mut opacity = None;
     let mut opacity_mask = None;
     for (tag, payload) in &tags {
@@ -733,8 +737,10 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
                 }
             }
             "LightingModel" => {
-                surface.unlit = props::read_enum_value(&mut reader, pkg, tag)
-                    .is_ok_and(|value| value == "MLM_Unlit");
+                if let Ok(value) = props::read_enum_value(&mut reader, pkg, tag) {
+                    surface.unlit = value == "MLM_Unlit";
+                    phong = matches!(value.as_str(), "0" | "MLM_Phong");
+                }
             }
             "TwoSided" => surface.two_sided = tag.bool_value,
             "OpacityMaskClipValue" => {
@@ -761,6 +767,9 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
         _ => opacity,
     };
     surface.opacity = input.and_then(|payload| simple_opacity(pkg, data, payload));
+    if phong && surface.blend == BlendMode::Opaque {
+        surface.specular = specular::read(pkg, data, &tags);
+    }
     Some(SurfaceSource::Material(surface))
 }
 

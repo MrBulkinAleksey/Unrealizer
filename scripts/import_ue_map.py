@@ -484,7 +484,8 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             directional=directional_mesh_lighting, **decal_options)
         if 'bsp' in baked:
             bsp_count = helper['apply_bsp_lighting'](
-                gltf_path, destination, gltf, baked['bsp'], by_node, atlas_assets, **decal_options)
+                gltf_path, destination, gltf, baked['bsp'], by_node, atlas_assets,
+                specular_manifest=baked.get('specular'), **decal_options)
 
     map_actors = sidecar.get('map_actors', [])
     start_count = sum(1 for _ in _player_starts(

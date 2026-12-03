@@ -128,6 +128,7 @@ pub struct MapClosure {
     /// UE3 collision per placed mesh, in mesh space.
     pub placed_collision: Option<Vec<PlacedMeshCollision>>,
     pub baked_lighting: Option<MapBakedLighting>,
+    pub baked_specular: HashMap<usize, BakedSpecular>,
     pub liquids: MapLiquids,
     /// Actors with the index of the placed mesh each one draws.
     pub actors: Vec<(IrActor, Option<usize>)>,
@@ -139,6 +140,13 @@ pub struct MapClosure {
     /// `(texture name, resolved)` per slot, for the manifest.
     pub texture_status: Vec<(String, bool)>,
     pub report: FidelityReport,
+}
+
+/// Phong inputs used by UE3 baked specular. They are separate from glTF PBR.
+pub struct BakedSpecular {
+    pub power: f32,
+    pub gain: f32,
+    pub texture: Option<IrTexture>,
 }
 
 /// Collision supplied by the UE3 static mesh. The render triangles can be
@@ -899,6 +907,7 @@ pub fn load_map(
         placed_meshes,
         placed_collision: None,
         baked_lighting: None,
+        baked_specular: HashMap::new(),
         liquids: MapLiquids::default(),
         actors,
         materials: slots.materials,
@@ -940,6 +949,7 @@ pub fn load_linear_map(
         placed_meshes: Vec::new(),
         placed_collision: None,
         baked_lighting: None,
+        baked_specular: HashMap::new(),
         liquids: MapLiquids::default(),
         actors: Vec::new(),
         materials: slots.materials,
@@ -958,6 +968,7 @@ struct Ue3SlotTable {
     materials: Vec<Option<IrMaterial>>,
     textures: Vec<Option<IrTexture>>,
     normal_textures: Vec<Option<IrTexture>>,
+    baked_specular: HashMap<usize, BakedSpecular>,
     status: Vec<(String, bool)>,
 }
 
@@ -1025,7 +1036,28 @@ impl Ue3SlotTable {
             .unwrap_or_else(|| format!("{}_{slot}", sanitize_texture_name(&label)));
         let mut mat = translate_legacy_to_pbr(&name, resolved.clone(), None, None, 0, false);
         mat.source_name = fallback_name;
-        if let Some((owner, surface)) = ue3_material_surface(ctx, mat_ref, map, search) {
+        if let Some((owner, surface, mut specular)) =
+            ue3_material_surface(ctx, mat_ref, map, search)
+        {
+            if let Some(specular) = specular.as_mut() {
+                if let Some(texture) = specular.texture.as_mut() {
+                    let name = format!("ue3_spec_{slot}_{}", texture.name);
+                    texture.name = sanitize_texture_name(&name);
+                    if !texture.srgb {
+                        for mip in &mut texture.mips {
+                            for pixel in mip.pixels.chunks_exact_mut(4) {
+                                for channel in &mut pixel[..3] {
+                                    *channel = encode_srgb(f32::from(*channel) / 255.0);
+                                }
+                            }
+                        }
+                        texture.srgb = true;
+                    }
+                }
+            }
+            if let Some(specular) = specular {
+                self.baked_specular.insert(slot, specular);
+            }
             apply_ue3_surface(
                 &mut mat,
                 &mut resolved,
@@ -1081,7 +1113,11 @@ fn ue3_material_surface(
     mut reference: ObjectRef,
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
-) -> Option<(Option<String>, crate::assets::ue3::material::Surface)> {
+) -> Option<(
+    Option<String>,
+    crate::assets::ue3::material::Surface,
+    Option<BakedSpecular>,
+)> {
     use crate::assets::ue3::material::{
         beam_overrides, surface_source, BeamParameters, SurfaceSource,
     };
@@ -1095,15 +1131,49 @@ fn ue3_material_surface(
             SurfaceSource::Material(mut surface) => {
                 if let Some(defaults) = surface.beam.take() {
                     let mut beam = BeamParameters::default();
-                    for (package, index) in instances {
+                    for (package, index) in &instances {
                         if let Some((pkg, data)) = package_in(package.as_deref(), map, search) {
-                            beam.inherit(beam_overrides(pkg, data, index));
+                            beam.inherit(beam_overrides(pkg, data, *index));
                         }
                     }
                     beam.inherit(defaults);
                     surface.beam = Some(beam);
                 }
-                return Some((owner, surface));
+                let specular = surface.specular.take().and_then(|mut source| {
+                    let mut sample = source
+                        .texture
+                        .as_ref()
+                        .map(|t| (owner.clone(), t.reference));
+                    for (package, index) in instances.into_iter().rev() {
+                        if let Some((pkg, data)) = package_in(package.as_deref(), map, search) {
+                            if let Some(reference) = source.apply_instance(pkg, data, index) {
+                                sample = Some((package, reference));
+                            }
+                        }
+                    }
+                    if source.gain.value <= 0.0 || source.power.value < 0.0 {
+                        return None;
+                    }
+                    let texture = if let Some((package, reference)) = sample {
+                        Some(
+                            decode_ue3_texture_ref(
+                                package.as_deref(),
+                                ObjectRef::from_raw(reference),
+                                map,
+                                search,
+                            )
+                            .1?,
+                        )
+                    } else {
+                        None
+                    };
+                    Some(BakedSpecular {
+                        power: source.power.value,
+                        gain: source.gain.value,
+                        texture,
+                    })
+                });
+                return Some((owner, surface, specular));
             }
             SurfaceSource::Parent(parent) => {
                 instances.push((owner.clone(), index as i32 + 1));
@@ -1904,6 +1974,7 @@ fn load_ue3_map(
         placed_meshes,
         placed_collision: Some(placed_collision),
         baked_lighting,
+        baked_specular: slots.baked_specular,
         liquids,
         actors,
         materials: slots.materials,
