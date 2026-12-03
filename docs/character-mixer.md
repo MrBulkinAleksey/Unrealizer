@@ -4,11 +4,11 @@ Build a new character from body regions of other characters (a head from
 one, arms from another) across the Unreal games Unrealizer reads, and install
 it into a game or UE5 project.
 
-Status: **prototype** (2026-12-01). The library core works on real UT2004
-characters and rebinds UT2004 geometry onto a UE5 skeleton. UT2004 installs
-write the sources UT2004's own `ucc make` turns into a player model (one
-build step; `ucc make` succeeds on a real install, not yet checked in a match); UT99 / UT3 / UT4 installs are still
-blocked; see [Limits](#limits).
+Status: v0.3. The library core works on real UT2004 characters and rebinds
+UT2004 geometry onto a UE5 skeleton. UT2004 installs write the sources that
+UT2004's own `ucc make` turns into a player model. `--compile` (or the
+viewer's Compile button) runs that build. No one has checked the result in a
+match yet. UT99 / UT3 / UT4 installs are blocked; see [Limits](#limits).
 
 ## Quick start
 
@@ -38,6 +38,9 @@ unrealizer mix recipe.json -o out/ --install ~/MyProject # also drop it into a U
 unrealizer mix recipe.json -o out/ --install "<steam>/Unreal Tournament 2004"  # UT2004 sources + build steps
 unrealizer games                                         # list detected installs and what each needs
 ```
+
+The viewer adds presets, per-part nudges and recipe load/save/copy; see
+[docs/viewer](viewer/README.md#character-builder).
 
 Regions: `head`, `torso`, `hips`, `left_arm`, `right_arm`, `left_hand`,
 `right_hand`, `left_leg`, `right_leg`, `left_foot`, `right_foot`. The `base`
@@ -100,6 +103,7 @@ modder would hand to UT2004's own compiler, which generates that data:
 | `<Name>/Models/<Name>.psk` | ActorX mesh (`export::psk`), Y-mirrored like UEViewer's exporter so UnrealEd's import mirror restores it |
 | `<Name>/Classes/<Name>.uc` | `#exec MESH MODELIMPORT`, `ORIGIN`/`SCALE` from the base mesh (`MeshOrigin` 0,0,105, `RotOrigin` yaw -16384, scale 0.44 for HumanFemaleA), `DEFAULTANIM` linking the base's `MeshAnimation` (`HumanFemaleA.BipedFemaleA`), `MESHMAP SETTEXTURE` per slot |
 | `<Name>/Textures/<Tex>.tga` | Only skins the game does not ship. Any skin found in the install's `Textures/PlayerSkins.utx` is referenced (`PlayerSkins.<Tex>`), not copied, so a mix of stock characters imports no textures and keeps the stock team-colour variants. Imported skins are DXT-compressed (`DXT=1 ALPHA=0` when opaque, else `DXT=5`) |
+| `<Name>/Models/<Name>.psa` | ActorX animations (`export::psa`), written when the character carries its own animations. The script imports it with `#exec ANIM IMPORT` and `#exec ANIM DIGEST ... USERAWINFO VERBOSE` and points `DEFAULTANIM` at it |
 | `System/<Name>.upl` | Player record: `Mesh=<Name>.<Name>Mesh`, `BodySkin`/`FaceSkin` = slots 0/1, the base character's stock `species=` (`xGame.SPECIES_Merc`; `SPECIES_Human` when unknown), and the `Portrait=` of the stock character whose head the mix wears (read from the install's `System/*.upl`) |
 
 Material slots no triangle uses (the base's replaced head) are dropped, and
@@ -110,6 +114,7 @@ textures.
 Then: add `EditPackages=<Name>` to `[Editor.EditorEngine]` in
 `System/UT2004.ini`, run `ucc make` in `System/`, pick the character.
 `mix --install` prints these steps; `apply_install` never edits the ini.
+`--compile` and the viewer's Compile button do the ini entry and the build.
 
 ## Viewer / GUI API
 
@@ -145,8 +150,7 @@ sit on the right bones, the UE5 rebind takes the A-pose, nothing is mirrored.
 
 ## Limits
 
-- **UT2004 builds, but is not yet checked in a match.** On 2026-12-01
-  `ucc make` built a Merc/Egypt/Night mix on a real UT2004 install with
+- **UT2004 builds, but is not yet checked in a match.** `ucc make` built a Merc/Egypt/Night mix on a real UT2004 install with
   0 errors and 0 warnings (MODELIMPORT, DEFAULTANIM link and stock skin
   references all accepted). With stock skins referenced and collapsed seam
   triangles removed, `NightMerc.u` is 343 KB (28 MB when the skins were
@@ -171,12 +175,10 @@ sit on the right bones, the UE5 rebind takes the A-pose, nothing is mirrored.
   morph targets are not mixed (morph loss is reported). Non-humanoid rigs
   (Krall, Skaarj tails) need `bone_overrides` and may still not fit.
 - **Loaders:** UE2 packages load with skins; UE1/UE3 load geometry and
-  skeleton only (no textures); UE4/UE5 skeletal meshes cannot be loaded yet
-  (only UE5 skeletons, which can serve as a base via the library).
+  skeleton only (no textures); UE4/UE5 cooked skeletal meshes load with their
+  materials (from loose files or `.pak`/`.utoc`).
 - **Swapped regions keep their own textures** (each part adds its source's
   material slots), so a mixed character has more slots than either source.
 - The glTF exporter assumes the legacy bone-quaternion convention, so
   exporting a mix whose *base* is a UE5 skeleton gives wrong joint
   rotations in glTF (the geometry is right). UE2 bases export correctly.
-
-> **Canon review note (2026-11-30):** Since PR #56 the core reads cooked UE4/UE5 skeletal meshes (`assets::ue45::skeletal_mesh`: LOD0, reference skeleton, skin weights, stored in the legacy UE1-3 bone convention). "UE4/UE5 skeletal meshes cannot be loaded yet" means `mixer::load_source` does not route to that reader yet. The wrong-joint glTF limit applies only to bases from the editor-save `assets::ue5::skeleton` reader. Dates written 2026-12-01 are UTC (evening of 2026-11-30 Pacific).

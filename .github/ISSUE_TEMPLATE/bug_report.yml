@@ -22,14 +22,14 @@ body:
     id: version
     attributes:
       label: Unrealizer version
-      placeholder: e.g. v0.1.0 or commit hash
+      placeholder: e.g. v0.3.0 or commit hash (`unrealizer --version`)
     validations:
       required: true
   - type: input
     id: game
     attributes:
       label: Game and platform
-      placeholder: e.g. UT2004 PC, UT3 Xbox 360, UT99 Dreamcast
+      placeholder: e.g. UT2004 PC, UT3 Xbox 360, UT99 Dreamcast, UT4, a UE5 game
     validations:
       required: true
   - type: textarea
