@@ -171,6 +171,31 @@ impl ViewerPrefs {
     }
 }
 
+/// Where exports, mixes, maps, prints and renders go by default: the working
+/// folder when the viewer was started from a terminal, else `Documents/Unrealizer`.
+/// A shortcut starts the viewer in its own install folder (read-only under
+/// Program Files) and a macOS app starts in `/`, so neither is used.
+pub fn save_dir() -> PathBuf {
+    let cwd = std::env::current_dir().ok();
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf));
+    match cwd {
+        Some(c) if c.parent().is_some() && Some(&c) != exe_dir.as_ref() => c,
+        cwd => {
+            let home = std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from);
+            match home {
+                Some(h) if h.join("Documents").is_dir() => h.join("Documents").join("Unrealizer"),
+                Some(h) => h.join("Unrealizer"),
+                None => cwd.unwrap_or_default(),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

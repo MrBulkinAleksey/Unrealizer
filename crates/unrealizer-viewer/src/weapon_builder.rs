@@ -100,7 +100,7 @@ pub struct WeaponBuilder {
 
 impl Default for WeaponBuilder {
     fn default() -> Self {
-        let out = std::env::current_dir().unwrap_or_default().join("mixes");
+        let out = crate::prefs::save_dir().join("mixes");
         let recipe = out.join("MyWeapon.recipe.json");
         WeaponBuilder {
             name: "MyWeapon".into(),

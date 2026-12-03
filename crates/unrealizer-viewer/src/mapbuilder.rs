@@ -46,7 +46,7 @@ pub struct MapBuilder {
 
 impl Default for MapBuilder {
     fn default() -> Self {
-        let out = std::env::current_dir().unwrap_or_default().join("maps");
+        let out = crate::prefs::save_dir().join("maps");
         MapBuilder {
             project: MapProject::starter("DM-MyFirstMap", TargetGame::Ut2004),
             selected: None,
