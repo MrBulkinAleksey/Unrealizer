@@ -133,6 +133,7 @@ pub struct MapClosure {
     pub actors: Vec<(IrActor, Option<usize>)>,
     pub materials: Vec<Option<IrMaterial>>,
     pub textures: Vec<Option<IrTexture>>,
+    pub normal_textures: Vec<Option<IrTexture>>,
     /// Per slot: the `AnimNext` frame chain when the texture is animated.
     pub texture_animations: Vec<Option<TextureAnimation>>,
     /// `(texture name, resolved)` per slot, for the manifest.
@@ -902,6 +903,7 @@ pub fn load_map(
         actors,
         materials: slots.materials,
         textures: slots.textures,
+        normal_textures: Vec::new(),
         texture_animations: slots.animations,
         texture_status: slots.status,
         report,
@@ -942,6 +944,7 @@ pub fn load_linear_map(
         actors: Vec::new(),
         materials: slots.materials,
         textures: slots.textures,
+        normal_textures: Vec::new(),
         texture_animations: slots.animations,
         texture_status: slots.status,
         report,
@@ -954,6 +957,7 @@ struct Ue3SlotTable {
     used_names: std::collections::HashSet<String>,
     materials: Vec<Option<IrMaterial>>,
     textures: Vec<Option<IrTexture>>,
+    normal_textures: Vec<Option<IrTexture>>,
     status: Vec<(String, bool)>,
 }
 
@@ -1012,7 +1016,7 @@ impl Ue3SlotTable {
         if let Some(tex) = resolved.as_mut() {
             tex.name = self.unique_name(&tex.name, slot);
         }
-        let label = tex_name.unwrap_or_else(|| fallback_name.clone());
+        let mut label = tex_name.unwrap_or_else(|| fallback_name.clone());
         // Interchange identifies section materials by name. Reuse the unique
         // texture names so two variants of a material cannot collapse into one slot.
         let name = resolved
@@ -1031,6 +1035,26 @@ impl Ue3SlotTable {
                 search,
             );
         }
+        let normal = if mat.unlit {
+            None
+        } else {
+            ue3_texture_in(ctx, mat_ref, map, search, Channel::Normal)
+                .texture
+                .and_then(|texture| texture.to_gltf_normal())
+                .map(|mut texture| {
+                    texture.name = self.unique_name(&texture.name, slot);
+                    mat.attach_ir_texture(
+                        crate::ir::material::MaterialTextureRole::NormalMap,
+                        &texture,
+                    );
+                    texture
+                })
+        };
+        self.normal_textures.push(normal);
+        mat.base_color_map = resolved.as_ref().map(|texture| texture.name.clone());
+        if let Some(texture) = resolved.as_ref().filter(|_| label == mat.source_name) {
+            label.clone_from(&texture.name);
+        }
         self.status.push((label, resolved.is_some()));
         self.materials.push(Some(mat));
         self.textures.push(resolved);
@@ -1047,6 +1071,7 @@ impl Ue3SlotTable {
         self.status.push((texture.name.clone(), true));
         self.materials.push(Some(mat));
         self.textures.push(Some(texture));
+        self.normal_textures.push(None);
         slot
     }
 }
@@ -1057,15 +1082,31 @@ fn ue3_material_surface(
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
 ) -> Option<(Option<String>, crate::assets::ue3::material::Surface)> {
-    use crate::assets::ue3::material::{surface_source, SurfaceSource};
+    use crate::assets::ue3::material::{
+        beam_overrides, surface_source, BeamParameters, SurfaceSource,
+    };
 
     let mut ctx = ctx.map(str::to_string);
+    let mut instances: Vec<(Option<String>, i32)> = Vec::new();
     for _ in 0..8 {
         let (owner, index) = locate(ctx.as_deref(), reference, map, search)?;
         let (pkg, data) = package_in(owner.as_deref(), map, search)?;
         match surface_source(pkg, data, index as i32 + 1)? {
-            SurfaceSource::Material(surface) => return Some((owner, surface)),
+            SurfaceSource::Material(mut surface) => {
+                if let Some(defaults) = surface.beam.take() {
+                    let mut beam = BeamParameters::default();
+                    for (package, index) in instances {
+                        if let Some((pkg, data)) = package_in(package.as_deref(), map, search) {
+                            beam.inherit(beam_overrides(pkg, data, index));
+                        }
+                    }
+                    beam.inherit(defaults);
+                    surface.beam = Some(beam);
+                }
+                return Some((owner, surface));
+            }
             SurfaceSource::Parent(parent) => {
+                instances.push((owner.clone(), index as i32 + 1));
                 ctx = owner;
                 reference = ObjectRef::from_raw(parent);
             }
@@ -1097,6 +1138,45 @@ fn apply_ue3_surface(
         BlendMode::Masked | BlendMode::Translucent | BlendMode::Additive
     ) {
         return;
+    }
+
+    if let Some(stain_ref) = surface.glass_stain {
+        let (_, stain) = decode_ue3_texture_ref(ctx, ObjectRef::from_raw(stain_ref), map, search);
+        if let Some(mut stain) = stain {
+            let damage = color.as_ref().and_then(IrTexture::base);
+            bake_window_glass(&mut stain, damage);
+            stain.name = format!("{}_glass", material.name);
+            *color = Some(stain);
+            material
+                .note("baked the source glass stain into opacity; cubemap and refraction omitted");
+            return;
+        }
+    }
+
+    if let Some(beam) = surface.beam {
+        if let (Some(texture), Some(rgba), Some(opacity)) =
+            (color.as_mut(), beam.color, beam.opacity)
+        {
+            for mip in &mut texture.mips {
+                for pixel in mip.pixels.chunks_exact_mut(4) {
+                    let falloff = if texture.srgb {
+                        decode_srgb(pixel[0])
+                    } else {
+                        f32::from(pixel[0]) / 255.0
+                    };
+                    pixel[3] = (falloff * 255.0).round() as u8;
+                    for (channel, &value) in pixel[..3].iter_mut().zip(&rgba[..3]) {
+                        *channel = encode_srgb(value * rgba[3]);
+                    }
+                }
+            }
+            texture.srgb = true;
+            material.base_color_tint[3] = opacity.clamp(0.0, 1.0);
+            material.note(
+                "beam color and opacity from UE3 parameters; view-dependent falloff approximated",
+            );
+            return;
+        }
     }
 
     match surface.opacity {
@@ -1179,6 +1259,33 @@ fn apply_ue3_surface(
         material.base_color_tint[3] = 0.35;
         material.note("approximated unresolved opacity with a constant");
     }
+}
+
+fn bake_window_glass(stain: &mut IrTexture, damage: Option<&crate::ir::texture::IrTextureMip>) {
+    for mip in &mut stain.mips {
+        for (i, pixel) in mip.pixels.chunks_exact_mut(4).enumerate() {
+            // The original uses the plaster texture's blue channel in both
+            // opacity and distortion. Project the stain onto translucency in
+            // the portable material, leaving the skyline visible between stains.
+            let blue = if stain.srgb {
+                decode_srgb(pixel[2])
+            } else {
+                f32::from(pixel[2]) / 255.0
+            };
+            let dirt = (blue * 18.0).clamp(0.0, 1.0);
+            let damage = damage.map_or(0.0, |mask| {
+                let x = i % mip.width as usize * mask.width as usize / mip.width as usize;
+                let y = i / mip.width as usize * mask.height as usize / mip.height as usize;
+                decode_srgb(mask.pixels[(y * mask.width as usize + x) * 4])
+            });
+            let shade = 0.017 + 0.20 * damage;
+            pixel[0] = encode_srgb(shade);
+            pixel[1] = encode_srgb(shade * 1.08);
+            pixel[2] = encode_srgb(shade * 1.20);
+            pixel[3] = ((0.015 + 0.62 * dirt + 0.65 * damage).min(1.0) * 255.0).round() as u8;
+        }
+    }
+    stain.srgb = true;
 }
 
 fn decode_srgb(value: u8) -> f32 {
@@ -1801,6 +1908,7 @@ fn load_ue3_map(
         actors,
         materials: slots.materials,
         textures: slots.textures,
+        normal_textures: slots.normal_textures,
         texture_animations,
         texture_status: slots.status,
         report,

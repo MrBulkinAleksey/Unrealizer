@@ -96,7 +96,7 @@ pub fn run(
         &closure.level.lights,
         &closure.materials,
         &closure.textures,
-        &[],
+        &closure.normal_textures,
         &bin_name,
         "textures",
     )
@@ -105,8 +105,11 @@ pub fn run(
     // material carries its frames in `extras.unrealizer_animation` (frame 0
     // is the base colour texture); the frames are written next to it.
     let mut tex_alloc = unrealizer_core::export::gltf::TextureFileAllocator::new();
-    let mut texture_files =
-        tex_alloc.alloc_slot_textures(closure.materials.len(), &closure.textures, &[]);
+    let mut texture_files = tex_alloc.alloc_slot_textures(
+        closure.materials.len(),
+        &closure.textures,
+        &closure.normal_textures,
+    );
     let mut animations = Vec::new();
     let has_tex_anims = closure.texture_animations.iter().any(Option::is_some);
     let gltf_text = if has_tex_anims {
@@ -500,6 +503,7 @@ mod tests {
             ],
             materials: vec![],
             textures: vec![],
+            normal_textures: vec![],
             texture_animations: vec![],
             texture_status: vec![],
             report: FidelityReport::new("sample", "test"),

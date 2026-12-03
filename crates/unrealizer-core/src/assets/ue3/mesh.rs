@@ -507,7 +507,7 @@ pub(crate) fn half_to_f32(h: u16) -> f32 {
 }
 
 /// `FPackedNormal`: `x = (b0 / 127.5) - 1`, etc.
-fn unpack_normal(data: u32) -> [f32; 3] {
+pub(super) fn unpack_normal(data: u32) -> [f32; 3] {
     [
         ((data & 0xFF) as f32) / 127.5 - 1.0,
         (((data >> 8) & 0xFF) as f32) / 127.5 - 1.0,
@@ -515,7 +515,7 @@ fn unpack_normal(data: u32) -> [f32; 3] {
     ]
 }
 
-fn tangent_with_sign(
+pub(super) fn tangent_with_sign(
     tangent: [f32; 3],
     binormal: Option<[f32; 3]>,
     normal: [f32; 3],

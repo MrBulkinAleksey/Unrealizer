@@ -13,6 +13,7 @@ use crate::ir::{IrMeshMaterial, IrMeshSection, IrSkeletalMesh, IrVertex};
 use crate::package::{ExportEntry, Package};
 
 use super::material::{export_bytes, tagged, tagged_len, Tagged};
+use super::mesh::{tangent_with_sign, unpack_normal};
 use super::props;
 
 /// A UE3 static mesh: render geometry, the kDOP collision triangles
@@ -149,11 +150,13 @@ pub fn parse_static_mesh(
     let mut mesh = IrSkeletalMesh::new(export.object_name.clone());
     mesh.additional_uvs = (1..num_uv).map(|_| Vec::with_capacity(uv_count)).collect();
     for pos in &positions {
-        let _tangent = r.read_u32()?;
-        if version < 477 {
-            r.read_u32()?;
-        }
-        let normal = r.read_u32()?;
+        let tangent = unpack_normal(r.read_u32()?);
+        let binormal = if version < 477 {
+            Some(unpack_normal(r.read_u32()?))
+        } else {
+            None
+        };
+        let packed_normal = r.read_u32()?;
         r.skip(color as u64)?;
         let mut read_uv = || -> Result<[f32; 2]> {
             if full {
@@ -167,7 +170,8 @@ pub fn parse_static_mesh(
             channel.push(read_uv()?);
         }
         let mut vertex = IrVertex::new(*pos, uv);
-        vertex.normal = unpack_normal(normal);
+        vertex.normal = unpack_normal(packed_normal);
+        vertex.tangent = tangent_with_sign(tangent, binormal, vertex.normal, packed_normal);
         mesh.add_vertex(vertex);
     }
     if version >= 615 {
@@ -416,10 +420,6 @@ fn bad(r: &PkgReader<'_>, message: String) -> ParseError {
     }
 }
 
-fn unpack_normal(data: u32) -> [f32; 3] {
-    [0, 8, 16].map(|s| ((data >> s) & 0xFF) as f32 / 127.5 - 1.0)
-}
-
 fn half(h: u16) -> f32 {
     let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
     let exp = ((h >> 10) & 0x1F) as i32;
@@ -493,9 +493,10 @@ mod tests {
         w.write_i32(28); // bulk elem size
         w.write_i32(3); // bulk count
         let lightmap_uvs = [[0.125, 0.25], [0.75, 0.25], [0.125, 0.875]];
-        for [u, v] in lightmap_uvs {
-            w.write_u32(0); // tangent
-            w.write_u32(0); // normal
+        for (i, [u, v]) in lightmap_uvs.into_iter().enumerate() {
+            w.write_u32(u32::from_le_bytes([255, 128, 128, 128]));
+            let sign = if i == 1 { 0 } else { 255 };
+            w.write_u32(u32::from_le_bytes([128, 128, 255, sign]));
             w.write_u32(0); // color
             w.write_f32(0.0);
             w.write_f32(0.0);
@@ -572,6 +573,13 @@ mod tests {
         assert_eq!(parsed.mesh.indices, vec![0, 1, 2]);
         assert_eq!(parsed.mesh.sections.len(), 1);
         assert_eq!(parsed.mesh.additional_uvs, vec![lightmap_uvs]);
+        let signs: Vec<_> = parsed
+            .mesh
+            .vertices
+            .iter()
+            .map(|v| v.tangent.unwrap()[3])
+            .collect();
+        assert_eq!(signs, [1.0, -1.0, 1.0]);
 
         let gltf = crate::export::gltf::export_mesh(&parsed.mesh, "mesh.bin").unwrap();
         let json: serde_json::Value = serde_json::from_str(&gltf.json).unwrap();
