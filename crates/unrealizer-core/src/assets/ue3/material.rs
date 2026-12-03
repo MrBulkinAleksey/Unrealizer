@@ -14,6 +14,7 @@ use crate::ir::material::BlendMode;
 use crate::package::{ObjectRef, Package};
 
 use super::props::{self, PropTag};
+mod fog_sheet;
 pub(crate) mod layers;
 mod specular;
 pub(crate) use specular::Specular;
@@ -581,6 +582,7 @@ pub(crate) struct Surface {
     pub alpha_cutoff: Option<f32>,
     pub opacity: Option<OpacityInput>,
     pub beam: Option<BeamParameters>,
+    pub fog_sheet: Option<fog_sheet::FogSheet>,
     pub layers: Option<layers::Layers>,
     pub glass_stain: Option<i32>,
     pub specular: Option<Specular>,
@@ -757,6 +759,7 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
     let mut surface = Surface::default();
     let name = export.object_name.to_ascii_lowercase();
     let is_beam = name == "m_un_volumetrics_lightbeam_cheap_02";
+    let is_fog_sheet = name == "m_ev_fogsheet_master_01";
     let is_window = name.starts_with("m_hu_deck_sm_fwindow_glass");
     let mut phong = true;
     let mut opacity = None;
@@ -789,6 +792,9 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
                     .map(|v| v.clamp(0.0, 1.0));
             }
             "Expressions" if is_beam => surface.beam = Some(beam_defaults(pkg, data, payload)),
+            "Expressions" if is_fog_sheet => {
+                surface.fog_sheet = Some(fog_sheet::FogSheet::from_expressions(pkg, data, payload));
+            }
             "ReferencedTextures" if is_window => {
                 surface.glass_stain = obj_array(pkg, payload).into_iter().find(|&r| {
                     object_name(pkg, ObjectRef::from_raw(r))

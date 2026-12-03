@@ -277,6 +277,7 @@ fn is_map_actor_class(class: &str) -> bool {
             | "utjumpliftexit"
             | "interpactor"
             | "blockingvolume"
+            | "postprocessvolume"
             | "utslimevolume"
             | "pathnode"
             | "decalactor"
@@ -293,6 +294,91 @@ fn is_map_actor_class(class: &str) -> bool {
     .any(|prefix| class.starts_with(prefix))
 }
 
+fn read_post_process(
+    pkg: &Package,
+    bytes: &[u8],
+    settings: &mut crate::ir::level::IrPostProcess,
+) -> Result<()> {
+    let mut r = PkgReader::new(bytes, pkg);
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        if tag.is_type("BoolProperty") {
+            continue;
+        }
+        let end = payload_end(&r, &tag)?;
+        let vec = |r: &mut PkgReader<'_>| {
+            read_vec3(r).map(|values| values.iter().all(|v| v.is_finite()).then_some(values))
+        };
+        match (tag.name.as_str(), tag.size) {
+            ("Bloom_Scale", 4) => settings.bloom = finite(r.read_f32()?),
+            ("Scene_Desaturation", 4) => settings.desaturation = finite(r.read_f32()?),
+            ("Scene_HighLights", 12) => settings.highlights = vec(&mut r)?,
+            ("Scene_MidTones", 12) => settings.midtones = vec(&mut r)?,
+            ("Scene_Shadows", 12) => settings.shadows = vec(&mut r)?,
+            _ => {}
+        }
+        r.seek(end)?;
+    }
+    Ok(())
+}
+
+fn finite(value: f32) -> Option<f32> {
+    value.is_finite().then_some(value)
+}
+
+fn read_height_fog(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    actor_height: f32,
+) -> Result<Option<crate::ir::level::IrHeightFog>> {
+    let mut r = export_reader(pkg, export, data)?;
+    skip_component_prefix_ue3(&mut r)?;
+    // Defaults from UE3's HeightFogComponent.
+    let mut layer = crate::ir::level::IrHeightFog {
+        height: actor_height,
+        density: 0.00005,
+        start_distance: 0.0,
+        extinction_distance: 1.0e8,
+        color: [1.0; 3],
+        brightness: 0.1,
+    };
+    let mut enabled = true;
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        if tag.is_type("BoolProperty") {
+            if tag.name == "bEnabled" {
+                enabled = tag.bool_value;
+            }
+            continue;
+        }
+        let end = payload_end(&r, &tag)?;
+        match (tag.name.as_str(), tag.size) {
+            ("Height", 4) => layer.height = r.read_f32()?,
+            ("Density", 4) => layer.density = r.read_f32()?,
+            ("StartDistance", 4) => layer.start_distance = r.read_f32()?,
+            ("ExtinctionDistance", 4) => layer.extinction_distance = r.read_f32()?,
+            ("LightBrightness", 4) => layer.brightness = r.read_f32()?,
+            ("LightColor", 4) => layer.color = fcolor_dw_to_linear_rgb(r.read_u32()?),
+            _ => {}
+        }
+        r.seek(end)?;
+    }
+    let valid = enabled
+        && layer.density > 0.0
+        && layer.extinction_distance > 0.0
+        && layer.start_distance >= 0.0
+        && layer.brightness >= 0.0
+        && [
+            layer.height,
+            layer.density,
+            layer.start_distance,
+            layer.extinction_distance,
+            layer.brightness,
+        ]
+        .into_iter()
+        .all(f32::is_finite);
+    Ok(valid.then_some(layer))
+}
+
 fn read_map_actor(
     pkg: &Package,
     export: &ExportEntry,
@@ -302,6 +388,9 @@ fn read_map_actor(
 ) -> Result<IrMapActor> {
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame_ue3(&mut r, export)?;
+    let mut post_process = class
+        .eq_ignore_ascii_case("PostProcessVolume")
+        .then(crate::ir::level::IrPostProcess::default);
     let mut actor = IrMapActor {
         id,
         name: export.object_name.clone(),
@@ -318,6 +407,7 @@ fn read_map_actor(
         particle_system: None,
         particle_scale: None,
         brush: None,
+        post_process: None,
         brush_faces: Vec::new(),
     };
     let mut pivot = [0.0; 3];
@@ -335,6 +425,18 @@ fn read_map_actor(
         }
         let end = payload_end(&r, &tag)?;
         match (tag.name.as_str(), tag.size) {
+            ("Priority", 4) if post_process.is_some() => {
+                if let Some(settings) = post_process.as_mut() {
+                    settings.priority = finite(r.read_f32()?).unwrap_or_default();
+                }
+            }
+            ("Settings", size)
+                if size >= 0 && post_process.is_some() && tag.is_type("StructProperty") =>
+            {
+                if let Some(settings) = post_process.as_mut() {
+                    read_post_process(pkg, r.read_bytes(size as usize)?, settings)?;
+                }
+            }
             ("Location", 12) => actor.location = read_vec3(&mut r)?,
             ("Rotation", 12) => actor.rotation = read_rot3(&mut r)?,
             ("PrePivot", 12) => pivot = read_vec3(&mut r)?,
@@ -425,7 +527,10 @@ fn read_map_actor(
     let model = actor
         .brush
         .and_then(|id| pkg.exports.get((id - 1) as usize))
-        .filter(|model| collision_enabled && export_class_name(pkg, model) == "Model");
+        .filter(|model| {
+            (collision_enabled || post_process.is_some())
+                && export_class_name(pkg, model) == "Model"
+        });
     if let Some(model) = model {
         match read_ue3_model_polys(pkg, model, data) {
             Ok(polys) => {
@@ -462,6 +567,7 @@ fn read_map_actor(
             }
         }
     }
+    actor.post_process = post_process;
     Ok(actor)
 }
 
@@ -1432,9 +1538,29 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
     let mut light_by_outer: HashMap<usize, i32> = HashMap::new();
     let mut candidate_light_actors: HashSet<usize> = HashSet::new();
     let mut map_actors = Vec::new();
+    let mut height_fog = Vec::new();
 
     for (idx, export) in pkg.exports.iter().enumerate() {
         let class = export_class_name(pkg, export);
+        if class == "HeightFogComponent" && export.flags & RF_COMPONENT_TEMPLATE_NAME == 0 {
+            if let ObjectRef::Export(owner) = export.outer {
+                if let Some(actor) = pkg
+                    .exports
+                    .get(owner as usize)
+                    .filter(|actor| export_class_name(pkg, actor) == "HeightFog")
+                {
+                    if let Ok(actor) = read_actor_props(pkg, actor, data) {
+                        match read_height_fog(pkg, export, data, actor.location[2]) {
+                            Ok(Some(layer)) => height_fog.push(layer),
+                            Ok(None) => {}
+                            Err(error) => {
+                                tracing::warn!(component = %export.object_name, %error, "could not read UE3 height fog")
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if is_map_actor_class(&class)
             && matches!(export.outer, ObjectRef::Export(i)
                 if pkg.exports.get(i as usize)
@@ -1722,6 +1848,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         actors,
         lights,
         map_actors,
+        height_fog,
     })
 }
 

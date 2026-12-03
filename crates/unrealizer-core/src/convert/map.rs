@@ -132,6 +132,7 @@ pub struct MapClosure {
     pub baked_specular: HashMap<usize, BakedSpecular>,
     pub layered_uvs: HashMap<usize, LayeredUvs>,
     pub light_beams: HashMap<usize, MapLightBeam>,
+    pub fog_sheets: HashMap<usize, MapFogSheet>,
     pub liquids: MapLiquids,
     /// Actors with the index of the placed mesh each one draws.
     pub actors: Vec<(IrActor, Option<usize>)>,
@@ -163,6 +164,15 @@ pub struct MapLightBeam {
     pub opacity: f32,
     pub distance: f32,
     pub falloffs: [IrTexture; 2],
+}
+
+pub struct MapFogSheet {
+    pub color: [f32; 4],
+    pub opacity: f32,
+    pub distance: f32,
+    pub density: f32,
+    pub falloff_exponent: f32,
+    pub falloff: IrTexture,
 }
 
 /// Phong inputs used by UE3 baked specular. They are separate from glTF PBR.
@@ -933,6 +943,7 @@ pub fn load_map(
         baked_specular: HashMap::new(),
         layered_uvs: HashMap::new(),
         light_beams: HashMap::new(),
+        fog_sheets: HashMap::new(),
         liquids: MapLiquids::default(),
         actors,
         materials: slots.materials,
@@ -977,6 +988,7 @@ pub fn load_linear_map(
         baked_specular: HashMap::new(),
         layered_uvs: HashMap::new(),
         light_beams: HashMap::new(),
+        fog_sheets: HashMap::new(),
         liquids: MapLiquids::default(),
         actors: Vec::new(),
         materials: slots.materials,
@@ -999,6 +1011,7 @@ struct Ue3SlotTable {
     layered_normals: HashMap<usize, IrTexture>,
     layered_uvs: HashMap<usize, LayeredUvs>,
     light_beams: HashMap<usize, MapLightBeam>,
+    fog_sheets: HashMap<usize, MapFogSheet>,
     status: Vec<(String, bool)>,
 }
 
@@ -1066,7 +1079,7 @@ impl Ue3SlotTable {
             .unwrap_or_else(|| format!("{}_{slot}", sanitize_texture_name(&label)));
         let mut mat = translate_legacy_to_pbr(&name, resolved.clone(), None, None, 0, false);
         mat.source_name = fallback_name;
-        if let Some((owner, surface, mut specular, layered)) =
+        if let Some((owner, surface, mut specular, layered, fog_sheet)) =
             ue3_material_surface(ctx, mat_ref, map, search, slot)
         {
             if let Some(specular) = specular.as_mut() {
@@ -1098,6 +1111,9 @@ impl Ue3SlotTable {
                 if layered.view_offset {
                     mat.note("used the underlying UVs for view-dependent bump offsets");
                 }
+            }
+            if let Some(fog_sheet) = fog_sheet {
+                self.fog_sheets.insert(slot, fog_sheet);
             }
             let mut decode =
                 |r| decode_ue3_texture_ref(owner.as_deref(), ObjectRef::from_raw(r), map, search).1;
@@ -1184,6 +1200,7 @@ fn ue3_material_surface(
     crate::assets::ue3::material::Surface,
     Option<BakedSpecular>,
     Option<LayeredMaterial>,
+    Option<MapFogSheet>,
 )> {
     use crate::assets::ue3::material::{
         beam_overrides, surface_source, BeamParameters, SurfaceSource,
@@ -1256,6 +1273,31 @@ fn ue3_material_surface(
                         },
                     })
                 });
+                let fog_sheet = surface.fog_sheet.take().and_then(|mut source| {
+                    let mut sample = source.falloff.map(|r| (owner.clone(), r));
+                    for (package, index) in instances.iter().rev() {
+                        if let Some((pkg, data)) = package_in(package.as_deref(), map, search) {
+                            if let Some(reference) = source.apply_instance(pkg, data, *index) {
+                                sample = Some((package.clone(), reference));
+                            }
+                        }
+                    }
+                    let (package, reference) = sample?;
+                    Some(MapFogSheet {
+                        color: source.color?,
+                        opacity: source.opacity?.max(0.0),
+                        distance: source.distance?.max(0.001),
+                        density: source.density?.clamp(0.0, 1.0),
+                        falloff_exponent: source.falloff_exponent?.max(0.0),
+                        falloff: decode_ue3_texture_ref(
+                            package.as_deref(),
+                            ObjectRef::from_raw(reference),
+                            map,
+                            search,
+                        )
+                        .1?,
+                    })
+                });
                 let specular = surface.specular.take().and_then(|mut source| {
                     let mut sample = source
                         .texture
@@ -1290,7 +1332,7 @@ fn ue3_material_surface(
                         texture,
                     })
                 });
-                return Some((owner, surface, specular, layered));
+                return Some((owner, surface, specular, layered, fog_sheet));
             }
             SurfaceSource::Parent(parent) => {
                 instances.push((owner.clone(), index as i32 + 1));
@@ -2098,6 +2140,7 @@ fn load_ue3_map(
         baked_specular: slots.baked_specular,
         layered_uvs: slots.layered_uvs,
         light_beams: slots.light_beams,
+        fog_sheets: slots.fog_sheets,
         liquids,
         actors,
         materials: slots.materials,

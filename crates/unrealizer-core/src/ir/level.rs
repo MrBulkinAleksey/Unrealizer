@@ -166,9 +166,33 @@ pub struct IrMapActor {
     pub particle_scale: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub brush: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_process: Option<IrPostProcess>,
     /// Brush faces in world-space Unreal units, including the actor transform.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub brush_faces: Vec<Vec<[f32; 3]>>,
+}
+
+/// Authored UE3 color grading and bloom inside a brush volume.
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize)]
+pub struct IrPostProcess {
+    pub priority: f32,
+    pub bloom: Option<f32>,
+    pub desaturation: Option<f32>,
+    pub highlights: Option<[f32; 3]>,
+    pub midtones: Option<[f32; 3]>,
+    pub shadows: Option<[f32; 3]>,
+}
+
+/// A UE3 height fog plane and the optical parameters of the layer below it.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct IrHeightFog {
+    pub height: f32,
+    pub density: f32,
+    pub start_distance: f32,
+    pub extinction_distance: f32,
+    pub color: [f32; 3],
+    pub brightness: f32,
 }
 
 /// A UE3 projector in Unreal world coordinates, before material resolution.
@@ -208,6 +232,7 @@ pub struct IrLevel {
     pub actors: Vec<IrActor>,
     pub lights: Vec<IrLight>,
     pub map_actors: Vec<IrMapActor>,
+    pub height_fog: Vec<IrHeightFog>,
 }
 
 /// UE1/UE2 `EPolyFlags` that matter for export.

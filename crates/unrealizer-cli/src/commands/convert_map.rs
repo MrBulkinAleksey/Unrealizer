@@ -298,6 +298,41 @@ pub fn run(
                 );
             }
             manifest["light_beams"] = serde_json::Value::Object(beams);
+        }
+        if !closure.level.height_fog.is_empty() {
+            manifest["height_fog"] = serde_json::json!(&closure.level.height_fog);
+        }
+        if !closure.level.height_fog.is_empty()
+            || closure
+                .level
+                .map_actors
+                .iter()
+                .any(|a| a.post_process.is_some())
+        {
+            std::fs::write(
+                output_dir.join("import_ue_atmosphere.py"),
+                include_str!("../../../../scripts/import_ue_atmosphere.py"),
+            )?;
+        }
+        if !closure.fog_sheets.is_empty() {
+            let folder = output_dir.join("fog_sheets");
+            std::fs::create_dir_all(&folder)?;
+            let mut sheets = serde_json::Map::new();
+            for (slot, sheet) in closure.fog_sheets {
+                let name = format!("fog_{slot}.png");
+                std::fs::write(folder.join(&name), encode_texture_png(&sheet.falloff)?)?;
+                sheets.insert(
+                    slot.to_string(),
+                    serde_json::json!({
+                        "file": name, "srgb": sheet.falloff.srgb,
+                        "color": sheet.color, "opacity": sheet.opacity, "distance": sheet.distance,
+                        "density": sheet.density, "falloff_exponent": sheet.falloff_exponent,
+                    }),
+                );
+            }
+            manifest["fog_sheets"] = serde_json::Value::Object(sheets);
+        }
+        if manifest.get("light_beams").is_some() || manifest.get("fog_sheets").is_some() {
             std::fs::write(
                 output_dir.join("import_ue_light_beams.py"),
                 include_str!("../../../../scripts/import_ue_light_beams.py"),
@@ -573,6 +608,7 @@ mod tests {
             baked_specular: Default::default(),
             layered_uvs: Default::default(),
             light_beams: Default::default(),
+            fog_sheets: Default::default(),
             actors: vec![
                 (IrActor::new("Door", "StaticMeshActor"), Some(0)),
                 (IrActor::new("Light", "PointLight"), None),

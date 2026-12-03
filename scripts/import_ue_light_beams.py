@@ -111,7 +111,89 @@ return along * across * distanceFade * BeamOpacity;
     return material
 
 
-def import_light_beams(folder, destination, sources, components):
+def _fog_material(tools, folder, destination, slot, source):
+    filename = source['file']
+    color = source['color']
+    if (filename != f'fog_{slot}.png' or type(source['srgb']) is not bool
+            or len(color) != 4 or not all(math.isfinite(x) for x in (*color, source['opacity'],
+                source['distance'], source['density'], source['falloff_exponent']))):
+        raise ValueError(f'Invalid UE3 fog sheet material at slot {slot}')
+
+    name = f'M_UE3_FogSheet_{slot}'
+    path = f'{destination}/{name}'
+    library = unreal.MaterialEditingLibrary
+    if unreal.EditorAssetLibrary.does_asset_exist(path):
+        material = unreal.load_asset(path)
+        library.delete_all_material_expressions(material)
+    else:
+        material = tools.create_asset(name, destination, unreal.Material, unreal.MaterialFactoryNew())
+    if material is None:
+        raise RuntimeError(f'Could not create {path}')
+    material.set_editor_property('shading_model', unreal.MaterialShadingModel.MSM_UNLIT)
+    material.set_editor_property('blend_mode', unreal.BlendMode.BLEND_TRANSLUCENT)
+    material.set_editor_property('two_sided', True)
+
+    def node(cls, x, y):
+        return library.create_material_expression(material, cls, x, y)
+
+    def constant(value, x, y):
+        expression = node(unreal.MaterialExpressionConstant, x, y)
+        expression.set_editor_property('r', value)
+        return expression
+
+    camera = node(unreal.MaterialExpressionCameraVectorWS, -1000, -230)
+    tangent = node(unreal.MaterialExpressionTransform, -760, -230)
+    tangent.set_editor_property('transform_source_type',
+                                unreal.MaterialVectorCoordTransformSource.TRANSFORMSOURCE_WORLD)
+    tangent.set_editor_property('transform_type', unreal.MaterialVectorCoordTransform.TRANSFORM_TANGENT)
+    library.connect_material_expressions(camera, '', tangent, 'Input')
+    depth = node(unreal.MaterialExpressionPixelDepth, -760, -75)
+    texture = node(unreal.MaterialExpressionTextureSample, -760, 80)
+    texture.set_editor_property('texture', _texture(
+        tools, folder / 'fog_sheets' / filename, destination, source['srgb']))
+    texture.set_editor_property('sampler_type', unreal.MaterialSamplerType.SAMPLERTYPE_COLOR
+                                if source['srgb'] else unreal.MaterialSamplerType.SAMPLERTYPE_LINEAR_COLOR)
+
+    inputs = [
+        ('ViewTS', tangent), ('Depth', depth), ('Falloff', texture),
+        ('OpacityScale', constant(source['opacity'], -760, 280)),
+        ('DistanceScale', constant(source['distance'], -760, 420)),
+        ('Exponent', constant(source['falloff_exponent'], -760, 560)),
+    ]
+    opacity = node(unreal.MaterialExpressionCustom, -470, -140)
+    opacity.set_editor_property('description', 'UE3 textured fog sheet incidence and distance')
+    opacity.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT1)
+    opacity.set_editor_property('code', """
+float distanceFade = saturate(0.0005 * Depth / DistanceScale);
+float incidence = pow(max(abs(normalize(ViewTS).z), 1e-6), Exponent);
+return saturate(Falloff.r * incidence * distanceFade * OpacityScale);
+""".strip())
+    pins = []
+    for pin, _ in inputs:
+        item = unreal.CustomInput()
+        item.set_editor_property('input_name', pin)
+        pins.append(item)
+    opacity.set_editor_property('inputs', pins)
+    for pin, expr in inputs:
+        if not library.connect_material_expressions(expr, '', opacity, pin):
+            raise RuntimeError(f'Could not connect UE3 fog sheet input {pin}')
+
+    # UE3 DepthBiasedAlpha uses (1 - Density) times its 5000 uu bias scale.
+    fade = node(unreal.MaterialExpressionDepthFade, -190, -100)
+    fade.set_editor_property('fade_distance_default', 5000.0 * (1.0 - source['density']))
+    library.connect_material_expressions(opacity, '', fade, 'Opacity')
+    emission = node(unreal.MaterialExpressionConstant3Vector, -190, 130)
+    emission.set_editor_property('constant', unreal.LinearColor(
+        r=color[0] * color[3], g=color[1] * color[3], b=color[2] * color[3], a=1.0))
+    if not (library.connect_material_property(fade, '', unreal.MaterialProperty.MP_OPACITY)
+            and library.connect_material_property(emission, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR)):
+        raise RuntimeError(f'Could not connect UE3 fog sheet outputs for {slot}')
+    if '-nullrhi' not in unreal.SystemLibrary.get_command_line().lower().split():
+        library.recompile_material(material)
+    return material
+
+
+def _place_materials(folder, destination, sources, components, build_material):
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     placed = 0
     materials = {}
@@ -131,8 +213,15 @@ def import_light_beams(folder, destination, sources, components):
             if index not in sources:
                 continue
             if index not in materials:
-                materials[index] = _material(tools, Path(folder), destination + '/LightBeams',
-                                             index, sources[index])
+                materials[index] = build_material(tools, Path(folder), destination, index, sources[index])
             component.set_material(slot, materials[index])
             placed += 1
     return placed
+
+
+def import_light_beams(folder, destination, sources, components):
+    return _place_materials(folder, destination + '/LightBeams', sources, components, _material)
+
+
+def import_fog_sheets(folder, destination, sources, components):
+    return _place_materials(folder, destination + '/Atmosphere', sources, components, _fog_material)
