@@ -433,6 +433,9 @@ pub fn export_level_with_lights(
             extras["unrealizer_source_export"] = serde_json::json!(link.source_export);
             extras["unrealizer_base_export"] = serde_json::json!(link.base_export);
         }
+        if light.rendering != Default::default() {
+            extras["unrealizer_ue3_light"] = serde_json::json!(light.rendering);
+        }
         children.push(doc.nodes.len() as u32);
         doc.nodes.push(GltfNode {
             name: Some(light.name.clone()),
@@ -1754,6 +1757,7 @@ mod tests {
 
         let lights = vec![
             IrLight {
+                rendering: Default::default(),
                 attachment: None,
                 name: "Point_0".into(),
                 class: "PointLight".into(),
@@ -1769,6 +1773,7 @@ mod tests {
                 lower_brightness: None,
             },
             IrLight {
+                rendering: Default::default(),
                 attachment: None,
                 name: "Spot_0".into(),
                 class: "SpotLight".into(),
@@ -1784,6 +1789,7 @@ mod tests {
                 lower_brightness: None,
             },
             IrLight {
+                rendering: Default::default(),
                 attachment: None,
                 name: "Sky_0".into(),
                 class: "SkyLight".into(),

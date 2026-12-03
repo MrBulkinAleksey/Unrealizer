@@ -221,6 +221,9 @@ pub fn run(
                 "inner_cone_deg": l.inner_cone_deg,
                 "outer_cone_deg": l.outer_cone_deg,
             });
+            if l.rendering != Default::default() {
+                val["ue3_rendering"] = serde_json::json!(l.rendering);
+            }
             if let Some(lc) = l.lower_color {
                 val["lower_color"] = serde_json::json!(lc);
             }

@@ -244,6 +244,10 @@ When a UE3 light has a source `Base` reference, the exporter records the
 link on its glTF node. The editor importer attaches the light to the
 imported base actor, sets it to Movable and applies the source attenuation
 radius at the destination scale.
+Explicit UE3 shadow flags are restored on imported lights. When a point or
+spot light stores an authored falloff exponent, its UE import uses that
+exponent and unitless source brightness. These settings are kept alongside
+the portable glTF light properties.
 
 UE3 projector properties and resolved decal textures are listed in `map.json`.
 The UE importer creates editable deferred decal materials from the source

@@ -526,6 +526,7 @@ fn extract_light(name: String, class: &str, props: &Props, world: &Xform) -> Opt
         .unwrap_or(44.0);
 
     Some(IrLight {
+        rendering: Default::default(),
         attachment: None,
         name,
         class: class.to_string(),

@@ -80,6 +80,24 @@ def _spotlight_ranges(gltf):
     return ranges
 
 
+def _apply_light_rendering(component, settings, source):
+    shadows = {name: settings[name] for name in ('cast_shadows', 'cast_static_shadows', 'cast_dynamic_shadows')
+               if name in settings}
+    falloff = settings.get('falloff_exponent')
+    local = isinstance(component, unreal.PointLightComponent)
+    legacy_falloff = falloff is not None and local
+    if shadows:
+        component.set_editor_properties(shadows)
+    if legacy_falloff:
+        component.set_editor_properties({
+            'use_inverse_squared_falloff': False,
+            'intensity_units': unreal.LightUnits.UNITLESS,
+            'light_falloff_exponent': falloff,
+            'intensity': source['intensity'],
+        })
+    return bool(shadows), legacy_falloff
+
+
 def _attach_imported_lights(gltf, by_node, lights, lifts, world_scale):
     parents = {export: component.get_owner() for index, component in by_node.items()
                if (export := gltf['nodes'][index].get('extras', {}).get('unrealizer_source_export'))
@@ -487,6 +505,8 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     by_node = {}
     spots_by_node = {}
     attached_lights = {}
+    light_shadow_overrides = light_falloff_overrides = 0
+    source_lights = gltf.get('extensions', {}).get('KHR_lights_punctual', {}).get('lights', [])
     assets = {}
     source_by_asset = {}
     for actor in editor.get_all_level_actors():
@@ -502,6 +522,14 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
         match = re.search(r'_node_(\d+)(?:_\d+)?$', actor.get_name())
         index = int(match.group(1)) if match else None
         if is_light:
+            if index is not None and 0 <= index < len(gltf['nodes']):
+                node = gltf['nodes'][index]
+                if settings := node.get('extras', {}).get('unrealizer_ue3_light'):
+                    source_index = node['extensions']['KHR_lights_punctual']['light']
+                    shadows, falloff = _apply_light_rendering(
+                        actor.get_component_by_class(unreal.LightComponent), settings, source_lights[source_index])
+                    light_shadow_overrides += int(shadows)
+                    light_falloff_overrides += int(falloff)
             if index in attached_light_nodes:
                 if index in attached_lights:
                     raise RuntimeError(f'Cannot match attached light {actor.get_name()} to a unique glTF node')
@@ -698,6 +726,8 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
             'kismet_nodes': kismet_nodes,
             'spotlight_ranges': len(spots_by_node),
             'attached_lights': attached_light_count,
+            'light_shadow_overrides': light_shadow_overrides,
+            'light_falloff_overrides': light_falloff_overrides,
             'baked_lightmaps': baked_count,
             'bsp_lightmap_sections': bsp_count,
             'unavailable_meshes': sum(modes[index]['mode'] == 'unavailable' for index in assets)}

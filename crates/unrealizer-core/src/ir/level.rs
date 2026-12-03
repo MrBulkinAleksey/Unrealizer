@@ -130,9 +130,23 @@ pub struct IrLightAttachment {
     pub base_export: u32,
 }
 
+/// Render controls explicitly stored on a source light.
+#[derive(Debug, Clone, Copy, PartialEq, Default, serde::Serialize)]
+pub struct IrLightRendering {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cast_shadows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cast_static_shadows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cast_dynamic_shadows: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub falloff_exponent: Option<f32>,
+}
+
 /// A placed light actor/component in Unreal space.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrLight {
+    pub rendering: IrLightRendering,
     pub attachment: Option<IrLightAttachment>,
     pub name: String,
     pub class: String,

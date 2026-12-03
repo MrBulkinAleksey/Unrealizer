@@ -88,6 +88,7 @@ impl Default for ActorProps {
 
 #[derive(Debug, Clone)]
 struct LightComponentProps {
+    rendering: crate::ir::level::IrLightRendering,
     outer: ObjectRef,
     kind: IrLightKind,
     enabled: bool,
@@ -893,6 +894,7 @@ fn read_light_component_props(
     let mut r = export_reader(pkg, export, data)?;
     skip_component_prefix_ue3(&mut r)?;
     let mut out = LightComponentProps {
+        rendering: Default::default(),
         outer: export.outer,
         kind,
         enabled: true,
@@ -906,8 +908,16 @@ fn read_light_component_props(
     };
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         if tag.is_type("BoolProperty") {
-            if tag.name.eq_ignore_ascii_case("bEnabled") {
-                out.enabled = props::read_bool_value(&tag)?;
+            match tag.name.to_ascii_lowercase().as_str() {
+                "benabled" => out.enabled = props::read_bool_value(&tag)?,
+                "castshadows" => out.rendering.cast_shadows = Some(props::read_bool_value(&tag)?),
+                "caststaticshadows" => {
+                    out.rendering.cast_static_shadows = Some(props::read_bool_value(&tag)?)
+                }
+                "castdynamicshadows" => {
+                    out.rendering.cast_dynamic_shadows = Some(props::read_bool_value(&tag)?)
+                }
+                _ => {}
             }
             continue;
         }
@@ -922,6 +932,8 @@ fn read_light_component_props(
             out.inner_cone_deg = r.read_f32()?;
         } else if tag.name.eq_ignore_ascii_case("OuterConeAngle") && tag.size == 4 {
             out.outer_cone_deg = r.read_f32()?;
+        } else if tag.name == "FalloffExponent" && tag.is_type("FloatProperty") && tag.size == 4 {
+            out.rendering.falloff_exponent = finite(r.read_f32()?).filter(|e| *e >= 0.0);
         } else if tag.name.eq_ignore_ascii_case("LowerColor") && tag.size == 4 {
             out.lower_color = Some(fcolor_dw_to_linear_rgb(r.read_u32()?));
         } else if tag.name.eq_ignore_ascii_case("LowerBrightness") && tag.size == 4 {
@@ -1569,6 +1581,7 @@ fn build_light(
         IrLightKind::Directional | IrLightKind::Sky => 0.0,
     };
     IrLight {
+        rendering: comp.rendering,
         attachment: None,
         name,
         class,
