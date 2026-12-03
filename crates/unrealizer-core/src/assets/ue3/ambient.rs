@@ -26,6 +26,12 @@ pub struct Emitter {
     pub delay: [f32; 2],
     pub volume: [f32; 2],
     pub pitch: [f32; 2],
+    #[serde(flatten)]
+    acoustics: Acoustics,
+}
+
+#[derive(serde::Serialize)]
+struct Acoustics {
     pub attenuation: bool,
     pub spatialization: bool,
     pub distance_model: String,
@@ -34,6 +40,53 @@ pub struct Emitter {
     pub low_pass: bool,
     pub low_pass_inner: [f32; 2],
     pub low_pass_outer: [f32; 2],
+}
+
+impl Default for Acoustics {
+    fn default() -> Self {
+        Self {
+            attenuation: true,
+            spatialization: true,
+            distance_model: "ATTENUATION_Linear".into(),
+            inner_radius: [400.0; 2],
+            outer_radius: [5000.0; 2],
+            low_pass: false,
+            low_pass_inner: [1500.0; 2],
+            low_pass_outer: [2500.0; 2],
+        }
+    }
+}
+
+impl Acoustics {
+    fn apply(&mut self, tag: &super::props::PropTag, mut field: PkgReader<'_>) -> Option<()> {
+        match (tag.name.as_str(), tag.type_name.as_str()) {
+            ("DistanceModel", "ByteProperty") => {
+                let pkg = field.pkg();
+                self.distance_model = read_fname_text(&mut field, pkg).ok()?;
+            }
+            ("bSpatialize", "BoolProperty") => self.spatialization = read_bool_value(tag).ok()?,
+            ("bAttenuate", "BoolProperty") => self.attenuation = read_bool_value(tag).ok()?,
+            ("bAttenuateWithLPF" | "bAttenuateWithLowPassFilter", "BoolProperty") => {
+                self.low_pass = read_bool_value(tag).ok()?;
+            }
+            (name, "StructProperty")
+                if tag.struct_name.as_deref() == Some("RawDistributionFloat") =>
+            {
+                let target = match name {
+                    "MinRadius" => &mut self.inner_radius,
+                    "MaxRadius" => &mut self.outer_radius,
+                    "LPFMinRadius" => &mut self.low_pass_inner,
+                    "LPFMaxRadius" => &mut self.low_pass_outer,
+                    _ => return Some(()),
+                };
+                if let Some(range) = distribution(field)? {
+                    *target = range;
+                }
+            }
+            _ => {}
+        }
+        Some(())
+    }
 }
 
 pub(crate) fn candidates(pkg: &Package) -> impl Iterator<Item = (usize, bool)> + '_ {
@@ -152,14 +205,7 @@ pub(crate) fn read(
         delay: [1.0; 2],
         volume: [1.0; 2],
         pitch: [1.0; 2],
-        attenuation: true,
-        spatialization: true,
-        distance_model: "ATTENUATION_Linear".into(),
-        inner_radius: [400.0; 2],
-        outer_radius: [5000.0; 2],
-        low_pass: false,
-        low_pass_inner: [1500.0; 2],
-        low_pass_outer: [2500.0; 2],
+        acoustics: Acoustics::default(),
     };
     let mut actor = reader(pkg, data, export)?;
     let (mut node, mut node_instance, mut cue, mut component) = (
@@ -223,34 +269,23 @@ pub(crate) fn read(
                 }
             }
             ("SoundSlots", "ArrayProperty") if !looping => slots = sound_slots(field)?,
-            ("DistanceModel", "ByteProperty") => {
-                emitter.distance_model = read_fname_text(&mut field, pkg).ok()?
-            }
-            ("bSpatialize", "BoolProperty") => {
-                emitter.spatialization = read_bool_value(&tag).ok()?
-            }
-            ("bAttenuate", "BoolProperty") => emitter.attenuation = read_bool_value(&tag).ok()?,
-            ("bAttenuateWithLPF", "BoolProperty") => {
-                emitter.low_pass = read_bool_value(&tag).ok()?
-            }
             (name, "StructProperty")
                 if tag.struct_name.as_deref() == Some("RawDistributionFloat") =>
             {
                 let target = match name {
-                    "MinRadius" => &mut emitter.inner_radius,
-                    "MaxRadius" => &mut emitter.outer_radius,
-                    "LPFMinRadius" => &mut emitter.low_pass_inner,
-                    "LPFMaxRadius" => &mut emitter.low_pass_outer,
                     "VolumeModulation" => &mut emitter.volume,
                     "PitchModulation" => &mut emitter.pitch,
                     "DelayTime" => &mut emitter.delay,
-                    _ => continue,
+                    _ => {
+                        emitter.acoustics.apply(&tag, field)?;
+                        continue;
+                    }
                 };
                 if let Some(range) = distribution(field)? {
                     *target = range;
                 }
             }
-            _ => {}
+            _ => emitter.acoustics.apply(&tag, field)?,
         }
     }
     if slots.is_empty() {
@@ -273,4 +308,121 @@ pub(crate) fn read(
     let (waves, parsed_slots) = slots.into_iter().unzip();
     emitter.slots = parsed_slots;
     Some((emitter, waves))
+}
+
+#[derive(serde::Serialize)]
+pub struct Cue {
+    pub wave: usize,
+    pub looping: bool,
+    pub volume: [f32; 2],
+    pub pitch: [f32; 2],
+    #[serde(flatten)]
+    acoustics: Acoustics,
+}
+
+/// The sound lifecycle authored on an InterpActor in either direction.
+pub(crate) fn mover_sounds(
+    pkg: &Package,
+    data: &[u8],
+    index: usize,
+) -> Option<Vec<(&'static str, ObjectRef)>> {
+    let mut r = reader(pkg, data, pkg.exports.get(index)?)?;
+    let mut cues = Vec::new();
+    while let Some(tag) = read_tag(&mut r, pkg).ok()? {
+        let mut field = value(&mut r, &tag)?;
+        let phase = match (tag.name.as_str(), tag.type_name.as_str()) {
+            ("OpenSound", "ObjectProperty") => "out_start",
+            ("OpeningAmbientSound", "ObjectProperty") => "out_travel",
+            ("OpenedSound", "ObjectProperty") => "out_end",
+            ("CloseSound", "ObjectProperty") => "back_start",
+            ("ClosingAmbientSound", "ObjectProperty") => "back_travel",
+            ("ClosedSound", "ObjectProperty") => "back_end",
+            _ => continue,
+        };
+        let cue = read_object(&mut field)?;
+        if !cue.is_null() {
+            cues.push((phase, cue));
+        }
+    }
+    Some(cues)
+}
+
+/// A linear SoundCue composed of attenuation, modulation, optional indefinite
+/// looping and a single wave. Reject branched or time-dependent cue graphs.
+pub(crate) fn read_cue(pkg: &Package, data: &[u8], index: usize) -> Option<(Cue, ObjectRef)> {
+    let export = pkg.exports.get(index)?;
+    if export_class_name(pkg, export) != "SoundCue" {
+        return None;
+    }
+    let r = reader(pkg, data, export)?;
+    let [volume, pitch] = multipliers(r, [0.75, 1.0])?;
+    let mut node = read_object(&mut property(
+        reader(pkg, data, export)?,
+        "FirstNode",
+        "ObjectProperty",
+    )?)?;
+    let mut cue = Cue {
+        wave: 0,
+        looping: false,
+        volume: [volume; 2],
+        pitch: [pitch; 2],
+        acoustics: Acoustics {
+            attenuation: false,
+            ..Acoustics::default()
+        },
+    };
+    for _ in 0..16 {
+        let export = match node {
+            ObjectRef::Export(i) => pkg.exports.get(i as usize)?,
+            ObjectRef::Import(i) if pkg.imports.get(i as usize)?.class_name == "SoundNodeWave" => {
+                return Some((cue, node));
+            }
+            _ => return None,
+        };
+        let class = export_class_name(pkg, export);
+        if class == "SoundNodeWave" {
+            return Some((cue, node));
+        }
+        let mut r = reader(pkg, data, export)?;
+        match class.as_str() {
+            "SoundNodeAttenuation" => {
+                cue.acoustics = Acoustics {
+                    low_pass: true,
+                    ..Acoustics::default()
+                };
+                while let Some(tag) = read_tag(&mut r, pkg).ok()? {
+                    cue.acoustics.apply(&tag, value(&mut r, &tag)?)?;
+                }
+            }
+            "SoundNodeModulator" => {
+                for (name, range) in [
+                    ("VolumeModulation", &mut cue.volume),
+                    ("PitchModulation", &mut cue.pitch),
+                ] {
+                    if let Some(f) = property(reader(pkg, data, export)?, name, "StructProperty") {
+                        if let Some([low, high]) = distribution(f)? {
+                            *range = [range[0] * low, range[1] * high];
+                        }
+                    }
+                }
+            }
+            "SoundNodeLooping" => {
+                let source = super::matinee::Source { pkg, data };
+                let ObjectRef::Export(i) = node else {
+                    return None;
+                };
+                if source.flag(i + 1, "bLoopIndefinitely") == Some(false) {
+                    return None;
+                }
+                cue.looping = true;
+            }
+            _ => return None,
+        }
+        let mut children = property(reader(pkg, data, export)?, "ChildNodes", "ArrayProperty")?;
+        if children.read_i32().ok()? != 1 || children.remaining() != 4 {
+            return None;
+        }
+        node = read_object(&mut children)?;
+    }
+    None
 }

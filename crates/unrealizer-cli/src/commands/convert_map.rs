@@ -282,7 +282,11 @@ pub fn run(
             include_str!("../../../../scripts/import_ue_map.py"),
         )?;
         let ambient = &closure.ambient;
-        if !ambient.emitters.is_empty() || !ambient.unresolved.is_empty() {
+        if !ambient.emitters.is_empty()
+            || !ambient.unresolved.is_empty()
+            || !ambient.movers.is_empty()
+            || !ambient.unresolved_mover_cues.is_empty()
+        {
             let folder = output_dir.join("audio");
             std::fs::create_dir_all(&folder)?;
             let mut waves = serde_json::Map::new();
@@ -295,7 +299,7 @@ pub fn run(
                         waves.insert(index.to_string(), serde_json::json!({ "file": file }));
                     }
                     Err(error) => {
-                        eprintln!("Could not convert ambient wave {}: {error}", sound.name)
+                        eprintln!("Could not convert map audio wave {}: {error}", sound.name)
                     }
                 }
             }
@@ -303,6 +307,8 @@ pub fn run(
                 "emitters": ambient.emitters,
                 "waves": waves,
                 "unresolved": ambient.unresolved,
+                "movers": ambient.movers,
+                "unresolved_mover_cues": ambient.unresolved_mover_cues,
             });
         }
         let default_reverb = &closure.level.default_reverb;

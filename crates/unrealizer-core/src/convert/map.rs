@@ -2562,7 +2562,7 @@ fn load_ue3_map(
         ));
     }
     let kismet = crate::assets::ue3::kismet::graph(pkg, data, &matinee);
-    let ambient = load_ambient(pkg, data, search);
+    let ambient = load_ambient(pkg, data, search, &level.map_actors);
     Ok(MapClosure {
         ambient,
         matinee,
@@ -2596,13 +2596,33 @@ pub struct MapAmbient {
     pub emitters: Vec<crate::assets::ue3::ambient::Emitter>,
     pub waves: Vec<crate::ir::sound::IrSound>,
     pub unresolved: Vec<usize>,
+    pub movers: std::collections::BTreeMap<
+        u32,
+        std::collections::BTreeMap<&'static str, crate::assets::ue3::ambient::Cue>,
+    >,
+    pub unresolved_mover_cues: Vec<(u32, &'static str)>,
 }
 
-fn load_ambient(pkg: &Package, data: &[u8], search: &mut PackageSearch) -> MapAmbient {
+fn load_ambient(
+    pkg: &Package,
+    data: &[u8],
+    search: &mut PackageSearch,
+    actors: &[crate::ir::level::IrMapActor],
+) -> MapAmbient {
     use crate::assets::ue3::ambient;
 
     let mut result = MapAmbient::default();
     let mut wave_ids = HashMap::new();
+    let mut wave_id = |owner: Option<&str>, reference, search: &mut PackageSearch| {
+        let key = locate(owner, reference, (pkg, data), search)?;
+        *wave_ids.entry(key.clone()).or_insert_with(|| {
+            let (owner, bytes) = package_in(key.0.as_deref(), (pkg, data), search)?;
+            let clip = crate::assets::sound::read_sound_export(owner, key.1, bytes, None).ok()?;
+            let id = result.waves.len();
+            result.waves.push(clip);
+            Some(id)
+        })
+    };
     for (index, looping) in ambient::candidates(pkg) {
         let Some((mut emitter, refs)) = ambient::read(pkg, data, index, looping) else {
             result.unresolved.push(index + 1);
@@ -2610,17 +2630,7 @@ fn load_ambient(pkg: &Package, data: &[u8], search: &mut PackageSearch) -> MapAm
         };
         let ids = refs
             .into_iter()
-            .map(|reference| {
-                let key = locate(None, reference, (pkg, data), search)?;
-                *wave_ids.entry(key.clone()).or_insert_with(|| {
-                    let (owner, bytes) = package_in(key.0.as_deref(), (pkg, data), search)?;
-                    let clip =
-                        crate::assets::sound::read_sound_export(owner, key.1, bytes, None).ok()?;
-                    let id = result.waves.len();
-                    result.waves.push(clip);
-                    Some(id)
-                })
-            })
+            .map(|reference| wave_id(None, reference, search))
             .collect::<Option<Vec<_>>>();
         if let Some(ids) = ids {
             for (slot, id) in emitter.slots.iter_mut().zip(ids) {
@@ -2629,6 +2639,29 @@ fn load_ambient(pkg: &Package, data: &[u8], search: &mut PackageSearch) -> MapAm
             result.emitters.push(emitter);
         } else {
             result.unresolved.push(index + 1);
+        }
+    }
+    for actor in actors.iter().filter(|actor| actor.lift_motion.is_some()) {
+        let Some(cues) = ambient::mover_sounds(pkg, data, actor.id as usize - 1) else {
+            continue;
+        };
+        for (phase, reference) in cues {
+            let resolved = (|| {
+                let (owner, index) = locate(None, reference, (pkg, data), search)?;
+                let (cue_pkg, bytes) = package_in(owner.as_deref(), (pkg, data), search)?;
+                let (mut cue, wave) = ambient::read_cue(cue_pkg, bytes, index)?;
+                cue.wave = wave_id(owner.as_deref(), wave, search)?;
+                Some(cue)
+            })();
+            if let Some(cue) = resolved {
+                result
+                    .movers
+                    .entry(actor.id)
+                    .or_default()
+                    .insert(phase, cue);
+            } else {
+                result.unresolved_mover_cues.push((actor.id, phase));
+            }
         }
     }
     result

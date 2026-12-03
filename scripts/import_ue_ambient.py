@@ -62,10 +62,16 @@ def _load_wave(tools, root, destination, entry, looping):
     return wave
 
 
-def import_ambient(editor, root, destination, ambient, world_scale):
+def import_ambient(editor, root, destination, ambient, world_scale, lifts=None):
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     wave_table = ambient['waves']
     imported = {}
+    def wave_for(entry, looping):
+        key = (str(entry['wave']), looping)
+        if key not in imported:
+            imported[key] = _load_wave(tools, root, destination, wave_table[key[0]], looping)
+        return imported[key]
+
     counts = {'ambient_loops': 0, 'ambient_intermittent': 0, 'ambient_waves': 0,
               'ambient_unresolved': len(ambient['unresolved'])}
     tagged = {str(tag): actor for actor in editor.get_all_level_actors()
@@ -85,12 +91,7 @@ def import_ambient(editor, root, destination, ambient, world_scale):
         source_slots = entry['slots']
         try:
             settings = _attenuation(entry, world_scale)
-            waves = []
-            for slot in source_slots:
-                key = (str(slot['wave']), looping)
-                if key not in imported:
-                    imported[key] = _load_wave(tools, root, destination, wave_table[key[0]], looping)
-                waves.append(imported[key])
+            waves = [wave_for(slot, looping) for slot in source_slots]
         except (KeyError, ValueError, RuntimeError) as error:
             counts['ambient_unresolved'] += 1
             unreal.log_warning(f'Could not restore ambient sound {entry["name"]}: {error}')
@@ -141,6 +142,58 @@ def import_ambient(editor, root, destination, ambient, world_scale):
             counts['ambient_intermittent'] += 1
 
     counts['ambient_waves'] = len(imported)
+    counts.update(_import_mover_audio(editor, ambient, world_scale, lifts or {}, wave_for))
+    return counts
+
+
+def _import_mover_audio(editor, ambient, scale, lifts, wave_for):
+    movers = ambient.get('movers', {})
+    unresolved = ambient.get('unresolved_mover_cues', [])
+    counts = {'movers_with_audio': 0, 'unresolved_mover_cues': len(unresolved)}
+    if unresolved:
+        unreal.log_warning(f'Unresolved UE3 mover sound phases {unresolved}')
+    actor_class = getattr(unreal, 'UnrealizerMoverAudio', None)
+    if movers and actor_class is None:
+        unreal.log_warning('Build UnrealizerKismet with mover audio support to import UE3 mover sounds')
+        counts['unresolved_mover_cues'] += sum(len(phases) for phases in movers.values())
+        return counts
+
+    for source_id, phases in movers.items():
+        lift = lifts.get(int(source_id))
+        if lift is None:
+            counts['unresolved_mover_cues'] += len(phases)
+            unreal.log_warning(f'No imported UE3 lift for mover sound source {source_id}')
+            continue
+        cues = {}
+        for phase, entry in phases.items():
+            try:
+                cue = unreal.UnrealizerMoverCue()
+                cue.set_editor_properties({
+                    'wave': wave_for(entry, entry['looping']),
+                    'attenuation': _attenuation(entry, scale),
+                    'volume': unreal.Vector2D(*entry['volume']),
+                    'pitch': unreal.Vector2D(*entry['pitch']),
+                })
+                cues[phase] = cue
+            except (KeyError, ValueError, RuntimeError) as error:
+                counts['unresolved_mover_cues'] += 1
+                unreal.log_warning(f'Could not restore mover sound {source_id}/{phase}. {error}')
+        if not cues:
+            continue
+        actor = editor.spawn_actor_from_class(actor_class, lift.get_actor_location())
+        if actor is None:
+            raise RuntimeError(f'Could not place audio for UE3 lift {source_id}')
+        actor.set_actor_label(f'UT3 Lift Audio {source_id}')
+        actor.set_editor_properties({
+            'mover': lift,
+            'travel_direction': lift.get_editor_property('travel_offset'),
+            'cues': cues,
+            'tags': [f'UnrealizerMoverAudio_{source_id}'],
+        })
+        keep = unreal.AttachmentRule.KEEP_WORLD
+        if not actor.attach_to_actor(lift, '', keep, keep, keep, False):
+            raise RuntimeError(f'Could not attach audio to UE3 lift {source_id}')
+        counts['movers_with_audio'] += 1
     return counts
 
 

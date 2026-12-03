@@ -286,6 +286,12 @@ With the UnrealizerKismet plugin enabled, intermittent emitters keep their
 pause ranges, weighted clips, and per-clip volume and pitch. The ambient
 import summary reports unresolved sources.
 
+With the UnrealizerKismet plugin and the destination project's imported lift
+class enabled, two-stop lifts restore their authored start, travel and arrival
+sounds for each direction. The audio follows the lift and its travel loop stops
+when the platform comes to rest. The exporter supports single-wave cues with
+attenuation, volume and pitch modulation, and indefinite looping.
+
 UT3 reverb brushes become native Audio Volumes with the source shape, priority,
 wet level and transition time. The importer resolves named presets to their
 corresponding Unreal Engine reverb assets and restores an authored default

@@ -737,7 +737,7 @@ def import_map(gltf_path, destination, *, save=False, baked_lighting=True,
     audio_counts = {}
     if ambient := sidecar.get('ambient'):
         helper = runpy.run_path(str(gltf_path.with_name('import_ue_ambient.py')))
-        audio_counts = helper['import_ambient'](editor, gltf_path.parent, destination, ambient, world_scale)
+        audio_counts = helper['import_ambient'](editor, gltf_path.parent, destination, ambient, world_scale, lifts)
 
     reverb_counts = {}
     reverbs = [actor for actor in map_actors if actor.get('reverb')]
