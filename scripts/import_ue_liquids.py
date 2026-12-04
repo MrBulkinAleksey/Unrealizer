@@ -8,25 +8,31 @@ import unreal
 
 POOL_COLOR = """
 float2 wave = Wave.xy * 0.76 + Detail.xy * 0.56;
-float sheen = pow(saturate(1.0 - length(wave - float2(0.19, -0.18)) * 1.65), 6.0);
+float sheen = pow(saturate(1.0 - length(wave - float2(0.19, -0.18)) * 1.65), 8.0);
 float ripples = smoothstep(0.10, 0.58, abs(Wave.x - Detail.y));
-float3 base = lerp(float3(0.036, 0.075, 0.014), float3(0.13, 0.28, 0.043), Grain.r);
-return base + float3(0.73, 0.90, 0.34) * sheen + float3(0.10, 0.17, 0.032) * ripples;
+float3 base = lerp(float3(0.015, 0.036, 0.006), float3(0.075, 0.16, 0.024), Grain.r);
+return base + float3(0.73, 0.90, 0.34) * sheen + float3(0.044, 0.074, 0.012) * ripples;
 """
 FALL_COLOR = """
 float ridges = smoothstep(0.12, 0.86, Flow.r);
 float streak = pow(saturate(0.5 + Wave.x * 0.7 - Detail.y * 0.48), 3);
-return float3(0.10, 0.17, 0.062) + float3(0.54, 0.65, 0.34) * (ridges * 0.48 + streak * 0.6);
+float source = smoothstep(0.12, 0.78, Coverage.b);
+return float3(0.055, 0.085, 0.04)
+     + lerp(float3(0.22, 0.28, 0.17), float3(0.40, 0.64, 0.14), source)
+       * (ridges * 0.42 + streak * 0.55);
 """
 FALL_ALPHA = """
-return smoothstep(0.03, 0.66, Coverage.r) * (0.28 + 0.48 * saturate(Flow.r));
+float shape = pow(saturate(Coverage.r), 2.5);
+float stream = smoothstep(0.18, 0.77, Flow.r);
+return shape * (0.14 + 0.60 * stream) * (0.44 + 0.56 * Coverage.b);
 """
 MIST_COLOR = """
-return float3(0.21, 0.46, 0.048) * (0.22 + 1.05 * Dust.r * Energy.r);
+float detail = saturate(Dust.r * (0.45 + Energy.r));
+return lerp(float3(0.14, 0.20, 0.115), float3(0.28, 0.36, 0.25), detail);
 """
 MIST_ALPHA = """
 float radial = saturate(1 - length((UV - 0.5) * 2));
-return radial * radial * Dust.r * 0.36;
+return radial * radial * Dust.r * 0.56;
 """
 
 
@@ -85,13 +91,14 @@ class _Material:
         if not self.library.connect_material_property(source, '', prop):
             raise RuntimeError(f'Could not connect liquid output {name}')
 
-    def sample(self, role, rate, tiling=(1.0, 1.0)):
+    def sample(self, role, rate, tiling=(1.0, 1.0), *, uv_index=0):
         tex = self.textures[role]
         sampler = unreal.MaterialSamplerType
         typ = (sampler.SAMPLERTYPE_NORMAL if role.startswith('normal')
                else sampler.SAMPLERTYPE_COLOR if tex.get_editor_property('srgb')
                else sampler.SAMPLERTYPE_LINEAR_COLOR)
-        uv = self.node(unreal.MaterialExpressionTextureCoordinate, u_tiling=tiling[0], v_tiling=tiling[1])
+        uv = self.node(unreal.MaterialExpressionTextureCoordinate, u_tiling=tiling[0], v_tiling=tiling[1],
+                       coordinate_index=uv_index)
         pan = self.node(unreal.MaterialExpressionPanner, speed_x=rate[0], speed_y=rate[1])
         self.connect(uv, pan, 'Coordinate')
         sample = self.node(unreal.MaterialExpressionTextureSample, texture=tex, sampler_type=typ)
@@ -118,9 +125,16 @@ class _Material:
             self.library.recompile_material(self.mat)
 
 
-def _surface_material(tools, destination, root, profile, sources):
+def _surface_material(tools, destination, root, profile, sources, *, mask_uv=0, world_scale=1.0,
+                      source_graph=None, source_normal=None):
     pool = profile == 'acid_pool'
     name = {'acid_pool': 'M_AcidPool', 'acid_waterfall': 'M_AcidWaterfall', 'acid_fog': 'M_AcidFog'}[profile]
+    if mask_uv:
+        name += f'_UV{mask_uv}'
+    if source_graph is not None:
+        name += f'_Source_{source_graph[0]}'
+    if source_normal is not None:
+        name += f'_Normal_{source_normal[0]}'
     mat = _asset(tools, destination, name, unreal.Material, unreal.MaterialFactoryNew)
     textures = {role: _texture(tools, root, destination, role, row) for role, row in sources.items()}
     graph = _Material(mat, textures)
@@ -152,17 +166,38 @@ def _surface_material(tools, destination, root, profile, sources):
         wave = graph.sample('normal', (0.0, -0.5))
         detail = graph.sample('normal_detail', (0.25, -1.5), (2.0, 1.6))
         flow = graph.sample('surface', (0.0, -0.5))
-        mask = graph.sample('mask', (0.0, 0.0))
-        color = graph.calculation(FALL_COLOR, 3, Wave=wave, Detail=detail, Flow=flow)
+        mask = graph.sample('mask', (0.0, 0.0), uv_index=mask_uv)
+        color = graph.calculation(FALL_COLOR, 3, Wave=wave, Detail=detail, Flow=flow, Coverage=mask)
         opacity = graph.calculation(FALL_ALPHA, 1, Coverage=mask, Flow=flow)
+        fade = graph.node(unreal.MaterialExpressionDepthFade, fade_distance_default=80.0 * world_scale)
+        graph.connect(opacity, fade, 'Opacity')
+        opacity = fade
+        if source_graph is not None:
+            slot, build = source_graph
+            authored_color, authored_opacity = build(slot, mat, destination, offset_y=1260)
+            # Composite the source layer over the UE5 flow layer. The source opacity
+            # can be very low away from the specular highlights in the modern lighting.
+            coverage = graph.calculation(
+                'return Authored + Flow * (1.0 - Authored);', 1,
+                Authored=authored_opacity, Flow=opacity)
+            color = graph.calculation(
+                'return (Source * Authored + FlowColor * Flow * (1.0 - Authored)) / max(Coverage, 1e-4);', 3,
+                Source=authored_color, Authored=authored_opacity,
+                FlowColor=color, Flow=opacity, Coverage=coverage)
+            opacity = coverage
     normal = graph.calculation('return normalize(float3(Wave.xy + Detail.xy * 0.52, 1.0));',
                                3, Wave=wave, Detail=detail)
+    if source_normal is not None:
+        slot, build = source_normal
+        authored_normal = build(slot, mat, destination)['normal']
+        normal = graph.calculation('return normalize(SourceNormal);', 3, SourceNormal=authored_normal)
     graph.output(normal, 'NORMAL')
     graph.output(graph.calculation('return Surface * 0.35;', 3, Surface=color), 'BASE_COLOR')
     graph.output(color, 'EMISSIVE_COLOR')
     graph.output(opacity, 'OPACITY')
     graph.output(graph.constant(0.21 if pool else 0.29), 'ROUGHNESS')
-    graph.output(graph.constant(1.07 if pool else 1.045), 'REFRACTION')
+    if source_graph is None:
+        graph.output(graph.constant(1.07 if pool else 1.045), 'REFRACTION')
     graph.finish()
     return mat
 
@@ -177,37 +212,43 @@ def _source_slot(material):
     return int(match.group(1)) if match else None
 
 
-def _apply_surfaces(tools, destination, root, sources, gltf, components):
+def _apply_surfaces(tools, destination, root, sources, gltf, components, *, world_scale=1.0,
+                    surface_layers=None, build_emission=None, material_channels=None, build_channels=None):
     materials = {}
-    replacements = {}
-    for entry in sources:
-        profile = entry['profile']
-        if profile not in materials:
-            materials[profile] = _surface_material(tools, destination, root, profile, entry['textures'])
-        replacements[entry['slot']] = (profile, materials[profile])
-    counts = {profile: 0 for profile in materials}
+    replacements = {entry['slot']: entry for entry in sources}
+    counts = {}
     for node, component in components.items():
         mesh = gltf['meshes'][gltf['nodes'][node]['mesh']]
-        if not any(primitive.get('material') in replacements for primitive in mesh['primitives']):
+        surfaces = {p['material']: p for p in mesh['primitives'] if p.get('material') in replacements}
+        if not surfaces:
             continue
         slots = component.get_editor_property('static_mesh').get_editor_property('static_materials')
         for index, slot in enumerate(slots):
             source_id = _source_slot(slot.get_editor_property('material_interface'))
-            if source_id in replacements:
-                profile, material = replacements[source_id]
-                component.set_material(index, material)
-                counts[profile] += 1
+            if source_id not in surfaces:
+                continue
+            entry = replacements[source_id]
+            profile = entry['profile']
+            # The waterfall uses its tiled UVs for flow and unwrapped UVs for coverage.
+            mask_uv = int(profile == 'acid_waterfall' and 'TEXCOORD_1' in surfaces[source_id]['attributes'])
+            source_graph = None
+            if (build_emission is not None and profile == 'acid_waterfall'
+                    and (surface_layers or {}).get(str(source_id), {}).get('kind') == 'translucent_graph'):
+                source_graph = source_id, build_emission
+            source_normal = ((source_id, build_channels) if build_channels is not None
+                             and 'normal' in (material_channels or {}).get(str(source_id), {}) else None)
+            key = (profile, mask_uv, source_id if source_graph is not None else None,
+                   source_id if source_normal is not None else None)
+            if key not in materials:
+                materials[key] = _surface_material(tools, destination, root, profile, entry['textures'],
+                                                   mask_uv=mask_uv, world_scale=world_scale,
+                    source_graph=source_graph, source_normal=source_normal)
+            component.set_material(index, materials[key])
+            counts[profile] = counts.get(profile, 0) + 1
     return counts
 
 
-def _apply_mist(tools, editor, destination, root, sources, actors):
-    templates = [source for source in actors if source.get('particle_system') == 'P_UN_Liquid_GooFalls']
-    if not sources or not templates:
-        return 0
-    mixer = getattr(unreal, 'UTParticleImportTools', None)
-    if mixer is None:
-        unreal.log_warning('Goo mist needs the Unreal Tournament particle import library')
-        return 0
+def _mist_material(tools, destination, root, sources):
     textures = {role: _texture(tools, root, destination, role, row) for role, row in sources.items()}
     material = _asset(tools, destination, 'M_AcidMist', unreal.Material, unreal.MaterialFactoryNew)
     graph = _Material(material, textures)
@@ -223,7 +264,19 @@ def _apply_mist(tools, editor, destination, root, sources, actors):
     graph.output(graph.calculation(MIST_COLOR, 3, Dust=dust, Energy=energy), 'EMISSIVE_COLOR')
     graph.output(graph.calculation(MIST_ALPHA, 1, UV=uv, Dust=dust), 'OPACITY')
     graph.finish()
+    return material
 
+
+def _apply_mist(tools, editor, destination, root, sources, actors, imported_particle_ids=()):
+    templates = [source for source in actors if source.get('particle_system') == 'P_UN_Liquid_GooFalls'
+                 and source['id'] not in imported_particle_ids]
+    if not sources or not templates:
+        return 0
+    mixer = getattr(unreal, 'UTParticleImportTools', None)
+    if mixer is None:
+        unreal.log_warning('Goo mist needs the Unreal Tournament particle import library')
+        return 0
+    material = _mist_material(tools, destination, root, sources)
     system = _asset(tools, destination, 'P_AcidMist', unreal.ParticleSystem, unreal.ParticleSystemFactoryNew)
     settings = unreal.UTImportedParticleSettings()
     settings.rate = 3.5
@@ -251,6 +304,10 @@ def _apply_mist(tools, editor, destination, root, sources, actors):
 def _slime_volumes(editor, actors, defaults):
     if not defaults:
         return 0
+    volume_type = getattr(unreal, 'UnrealizerContactPainVolume', None)
+    if volume_type is None:
+        unreal.log_warning('Enable Unrealizer Kismet for UE3 slime damage on brush contact')
+        volume_type = unreal.PainCausingVolume
     installed = 0
     for source in actors:
         if source['class'] != 'UTSlimeVolume':
@@ -262,7 +319,7 @@ def _slime_volumes(editor, actors, defaults):
             unreal.log_warning(f'UE3 slime volume {source["id"]} needs a non-box brush importer')
             continue
         center = unreal.Vector(*[(a + b) / 2 for a, b in axes])
-        volume = editor.spawn_actor_from_class(unreal.PainCausingVolume, center)
+        volume = editor.spawn_actor_from_class(volume_type, center)
         if volume is None:
             raise RuntimeError(f'Could not spawn UE3 slime volume {source["id"]}')
         _, extent = volume.get_actor_bounds(False)
@@ -283,12 +340,17 @@ def _slime_volumes(editor, actors, defaults):
     return installed
 
 
-def import_liquids(editor, folder, destination, manifest, actors, gltf, components):
+def import_liquids(editor, folder, destination, manifest, actors, gltf, components, *, world_scale=1.0,
+                   surface_layers=None, build_emission=None, material_channels=None, build_channels=None,
+                   imported_particle_ids=()):
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     root = Path(folder) / 'liquids'
     destination += '/Liquids'
-    surfaces = _apply_surfaces(tools, destination, root, manifest['surfaces'], gltf, components)
-    mist = _apply_mist(tools, editor, destination, root, manifest.get('mist'), actors)
+    surfaces = _apply_surfaces(tools, destination, root, manifest['surfaces'], gltf, components,
+                               world_scale=world_scale, surface_layers=surface_layers,
+                               build_emission=build_emission, material_channels=material_channels,
+                               build_channels=build_channels)
+    mist = _apply_mist(tools, editor, destination, root, manifest.get('mist'), actors, imported_particle_ids)
     slime = _slime_volumes(editor, actors, manifest.get('slime'))
     return {'acid_pool_surfaces': surfaces.get('acid_pool', 0),
             'acid_waterfall_surfaces': surfaces.get('acid_waterfall', 0),

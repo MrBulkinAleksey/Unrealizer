@@ -7,6 +7,12 @@
     "Category": "Gameplay",
     "EnabledByDefault": true,
     "CanContainContent": false,
+    "Plugins": [
+        {
+            "Name": "Cascade",
+            "Enabled": true
+        }
+    ],
     "Modules": [
         {
             "Name": "UnrealizerKismet",

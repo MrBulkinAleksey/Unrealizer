@@ -147,7 +147,30 @@ def _track_scalar(section, name, keys, length, track_time, disable_preview_shade
         section.add_scalar_parameter_key(weight, unreal.FrameNumber(0), 0.0, '', '', interpolation)
 
 
-def _material_placements(placements, wanted):
+def _track_vector(section, name, keys, length, track_time):
+    parameter = _struct(unreal.MaterialParameterInfo, name=name)
+    samples = zip(*(_samples(keys, length, track_time, axis) for axis in range(3)))
+    for frame, value in _keyframes(list(samples)):
+        tick = unreal.FrameNumber(round(frame * _TICK_RATE / _DISPLAY_RATE))
+        section.add_color_parameter_key(parameter, tick, unreal.LinearColor(*value, 1.0), '', '',
+                                        unreal.ParameterChannelNames(), unreal.MovieSceneKeyInterpolation.LINEAR)
+
+
+def _track_particle(sequence, actor, keys, length):
+    binding = sequence.add_possessable(actor)
+    section = binding.add_track(unreal.MovieSceneParticleTrack).add_section()
+    section.set_range(0, math.ceil(length * _DISPLAY_RATE))
+    channels = [channel for channel in section.get_all_channels()
+                if isinstance(channel, unreal.MovieSceneScriptingParticleChannel)]
+    if len(channels) != 1:
+        raise RuntimeError(f'Could not create Matinee particle channel for {actor.get_name()}')
+    for key in keys:
+        tick = unreal.FrameNumber(round(key['time'] * _TICK_RATE))
+        value = getattr(unreal.ParticleKey, key['action'].upper())
+        channels[0].add_key(tick, value, time_unit=unreal.MovieSceneTimeUnit.TICK_RESOLUTION)
+
+
+def _material_placements(placements, wanted, *, vector=False):
     result = {}
     library = unreal.MaterialEditingLibrary
     for component in placements.values():
@@ -163,10 +186,12 @@ def _material_placements(placements, wanted):
             if match is None or int(match[1]) not in wanted:
                 continue
             material = component.get_material(slot)
-            names = {str(name) for name in library.get_scalar_parameter_names(material)}
+            parameters = (library.get_vector_parameter_names(material) if vector
+                          else library.get_scalar_parameter_names(material))
+            names = {str(name) for name in parameters}
             for name in wanted[int(match[1])].intersection(names):
                 result.setdefault((int(match[1]), name), []).append(
-                    (component, slot, f'Animate {name}' in names))
+                    (component, slot, not vector and f'Animate {name}' in names))
     return result
 
 
@@ -224,10 +249,19 @@ def _disable_runtime_material_previews(destination, prepared, driven, tools, ass
             library.update_material_instance(material)
 
 
-def _place_kismet(editor, graph, clips, sequences):
+def _place_kismet(editor, graph, clips, sequences, flare_bindings=None):
     source_nodes = graph['nodes']
     indices = {node['id']: i for i, node in enumerate(source_nodes)}
     kinds = unreal.UnrealizerKismetKind
+    flare_ids = sorted({target for source in source_nodes for target in source.get('flare_targets', [])})
+    flare_indices = {source: index for index, source in enumerate(flare_ids)}
+    flare_bindings = flare_bindings or {}
+    flares = []
+    for source in flare_ids:
+        effect, actors = flare_bindings[source]
+        flares.append(_struct(unreal.UnrealizerKismetFlare, actors=actors,
+                              initially_active=effect.get('initially_active', True),
+                              initially_hidden=effect.get('initially_hidden', False)))
     nodes = []
     for source in source_nodes:
         outputs = []
@@ -248,6 +282,16 @@ def _place_kismet(editor, graph, clips, sequences):
         markers = [_struct(unreal.UnrealizerKismetMarker, name=event['name'], seconds=event['time'],
                            forwards=event['forwards'], backwards=event['backwards'])
                    for event in clip.get('events', [])]
+        targets = source.get('flare_targets', [])
+        effect_options = {'flare_targets': [flare_indices[target] for target in targets]} if targets else {}
+        float_input = source.get('float_input')
+        variable_options = ({
+            'has_float_input': True,
+            'float_input': _struct(unreal.UnrealizerKismetFloatInput, **float_input),
+            'float_targets': source.get('float_targets', []),
+        } if float_input is not None else {})
+        if switch := source.get('switch'):
+            variable_options.update({'switch_' + key: value for key, value in switch.items()})
         nodes.append(_struct(unreal.UnrealizerKismetNode, source_id=source['id'],
                              kind=getattr(kinds, source['kind'].upper()), outputs=outputs,
                              markers=markers, sequence=sequences.get(source['id']),
@@ -255,49 +299,70 @@ def _place_kismet(editor, graph, clips, sequences):
                              loop=clip.get('looping', False), initially_open=source['initially_open'],
                              auto_close_count=source['auto_close_count'], restart_delay=source.get('restart_delay', False),
                              rewind_on_play=source['rewind_on_play'],
-                             rewind_while_playing=source['rewind_while_playing']))
+                             rewind_while_playing=source['rewind_while_playing'],
+                             **effect_options, **variable_options))
     player = editor.spawn_actor_from_class(unreal.UnrealizerKismetPlayer, unreal.Vector())
     if player is None:
         raise RuntimeError('Could not place the imported Kismet player')
     player.set_actor_label('UE3 Kismet Startup')
     player.set_editor_property('nodes', nodes)
+    if flares:
+        player.set_editor_property('flares', flares)
     return len(nodes)
 
 
 def import_matinee(editor, destination, clips, placements, world_scale, preview_delayed, *,
-                   graph=None, actors=()):
-    if not hasattr(unreal.MovieSceneSequence, 'add_possessable'):
+                   graph=None, actors=(), flare_bindings=None, particle_placements=None):
+    if clips and not hasattr(unreal.MovieSceneSequence, 'add_possessable'):
         unreal.log_warning('Enable Sequencer Scripting to import UE3 Matinee tracks')
         return 0, 0, 0
-    wanted = {}
-    for clip in clips:
-        for scalar in clip['scalars']:
-            wanted.setdefault(scalar['material_slot'], set()).add(scalar['parameter'])
-    materials = _material_placements(placements, wanted) if wanted else {}
+    def material_targets(key, vector=False):
+        wanted = {}
+        for clip in clips:
+            for entry in clip.get(key, []):
+                wanted.setdefault(entry['material_slot'], set()).add(entry['parameter'])
+        return _material_placements(placements, wanted, vector=vector) if wanted else {}
+
+    materials = material_targets('scalars')
+    vectors_by_parameter = material_targets('vectors', vector=True)
     tools = unreal.AssetToolsHelpers.get_asset_tools()
     assets = unreal.EditorAssetLibrary
+    particle_placements = particle_placements or {}
     prepared = {}
     for clip in clips:
         moves = {move['actor']: move for move in clip['moves'] if move['actor'] in placements}
         scales = {scale['actor']: scale for scale in clip.get('scales', []) if scale['actor'] in placements}
         scalars = [(scalar, target) for scalar in clip['scalars']
                    for target in materials.get((scalar['material_slot'], scalar['parameter']), [])]
-        if moves or scales or scalars:
-            prepared[clip['id']] = (clip, moves, scales, scalars)
+        toggles = [track for track in clip.get('particle_toggles', [])
+                   if track['actor'] in particle_placements]
+        vectors = [(vector, target) for vector in clip.get('vectors', [])
+                   for target in vectors_by_parameter.get((vector['material_slot'], vector['parameter']), [])]
+        if moves or scales or scalars or toggles or vectors or clip.get('events'):
+            prepared[clip['id']] = (clip, moves, scales, scalars, toggles, vectors)
     driven = {node['id'] for node in graph['nodes'] if node['kind'] == 'matinee'} if graph else set()
-    if driven and (not hasattr(unreal, 'UnrealizerKismetPlayer') or not driven.issubset(prepared)):
-        unreal.log_warning('UE3 Kismet needs the Unrealizer Kismet plugin and all linked Matinee clips')
+    required_flares = {target for node in graph['nodes'] for target in node.get('flare_targets', [])} if graph else set()
+    if graph and (not hasattr(unreal, 'UnrealizerKismetPlayer') or not driven.issubset(prepared)
+                  or any(len(prepared[id][4]) != len(prepared[id][0].get('particle_toggles', []))
+                         for id in driven)
+                  or (required_flares and (not hasattr(unreal, 'UnrealizerKismetFlare')
+                                          or not required_flares.issubset(flare_bindings or {})))):
+        unreal.log_warning('UE3 Kismet needs the Unrealizer Kismet plugin and all linked actors and Matinee clips')
+        graph = None
         driven.clear()
 
     _restore_bases((entry[0] for entry in prepared.values()), actors, placements)
     sequences = {}
     active = 0
-    for clip, moves, scales, scalars in prepared.values():
+    for clip, moves, scales, scalars, toggles, vectors in prepared.values():
         complete = (clip['unsupported_tracks'] == 0 and len(moves) == len(clip['moves'])
                     and len(scales) == len(clip.get('scales', []))
-                    and all(materials.get((s['material_slot'], s['parameter'])) for s in clip['scalars']))
+                    and len(toggles) == len(clip.get('particle_toggles', []))
+                    and all(materials.get((s['material_slot'], s['parameter'])) for s in clip['scalars'])
+                    and all(vectors_by_parameter.get((v['material_slot'], v['parameter']))
+                            for v in clip.get('vectors', [])))
         native = clip['id'] in driven
-        preview = bool(not native and complete and preview_delayed and clip.get('preview_delays'))
+        preview = bool(not native and complete and not toggles and preview_delayed and clip.get('preview_delays'))
         auto = not native and complete and (clip['start_on_load'] or preview)
         length, track_time = _timeline(clip, preview)
         title = re.sub(r'[^a-zA-Z0-9_]', '_', clip['title'])[:64].strip('_') or 'Matinee'
@@ -319,6 +384,8 @@ def import_matinee(editor, destination, clips, placements, world_scale, preview_
             marker = _struct(unreal.MovieSceneMarkedFrame, label=event['name'],
                              frame_number=unreal.FrameNumber(round(event['time'] * _DISPLAY_RATE)))
             sequence.add_marked_frame_to_sequence(marker)
+        for track in toggles:
+            _track_particle(sequence, particle_placements[track['actor']], track['keys'], length)
         for export in sorted(moves.keys() | scales.keys()):
             component = placements[export]
             component.set_editor_property('mobility', unreal.ComponentMobility.MOVABLE)
@@ -326,7 +393,9 @@ def import_matinee(editor, destination, clips, placements, world_scale, preview_
                              length, track_time, world_scale)
         component_bindings = {}
         material_sections = {}
-        for scalar, (component, slot, weight) in scalars:
+        for entry, (component, slot, weight), vector in (
+                [(entry, target, False) for entry, target in scalars]
+                + [(entry, target, True) for entry, target in vectors]):
             binding = component_bindings.get(component)
             if binding is None:
                 binding = sequence.add_possessable(component)
@@ -335,7 +404,10 @@ def import_matinee(editor, destination, clips, placements, world_scale, preview_
             if section is None:
                 section = _material_section(binding, slot, length)
                 material_sections[component, slot] = section
-            _track_scalar(section, scalar['parameter'], scalar['keys'], length, track_time, weight)
+            if vector:
+                _track_vector(section, entry['parameter'], entry['keys'], length, track_time)
+            else:
+                _track_scalar(section, entry['parameter'], entry['keys'], length, track_time, weight)
         actor = editor.spawn_actor_from_class(unreal.LevelSequenceActor, unreal.Vector())
         if actor is None:
             raise RuntimeError(f'Could not place {name}')
@@ -349,8 +421,8 @@ def import_matinee(editor, destination, clips, placements, world_scale, preview_
         actor.set_editor_property('playback_settings', settings)
         sequences[clip['id']] = actor
         active += int(auto)
-    if not driven:
+    if graph is None:
         return len(sequences), active, 0
-    kismet_nodes = _place_kismet(editor, graph, {c['id']: c for c in clips}, sequences)
+    kismet_nodes = _place_kismet(editor, graph, {c['id']: c for c in clips}, sequences, flare_bindings)
     _disable_runtime_material_previews(destination, prepared, driven, tools, assets)
     return len(sequences), active, kismet_nodes

@@ -1,24 +1,27 @@
 //! Static material-expression graphs that can be baked into a repeating tile.
+use super::static_parameters::StaticParameters;
 use super::{
     export_bytes, expression, finite_float, input_expression, instance_parameter, linear_color,
     object_value, parameter_name, property, tagged, Tagged,
 };
+use crate::assets::common::PkgReader;
 use crate::package::Package;
 
 pub(crate) struct Layers {
-    pub color: Program,
+    pub color: Option<Program>,
     pub normal: Option<Program>,
 }
 
 pub(crate) struct Program {
     pub root: Expr,
     pub opacity: Option<Expr>,
+    pub distortion: Option<Expr>,
+    pub diffuse: bool,
     pub samples: Vec<Sample>,
     params: Vec<Parameter>,
     pub mixes: usize,
     pub view_offset: bool,
     pub uses_vertex_color: bool,
-    pub uses_static_switch: bool,
 }
 
 impl Program {
@@ -98,12 +101,21 @@ pub(crate) struct Sample {
     pub normal: bool,
     pub name: Option<String>,
     pub coordinates: Option<Coordinates>,
+    pub particle_sub_uv: bool,
 }
 
 #[derive(PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Coordinates {
     Affine([f32; 2], [f32; 2]),
+    Channel(usize, [f32; 2]),
+    Unmirrored(usize, [f32; 2], [bool; 2]),
+    Scale(Box<Self>, Expr),
+    Add(Box<Self>, Expr),
+    Subtract(Box<Self>, Expr),
+    FromVector(Expr),
+    BumpOffset(Box<Self>, Expr, f32, f32),
+    Vector(Box<Expr>),
     Pan(Box<Self>, [f32; 2], Option<Expr>),
     Rotate(Box<Self>, [f32; 2], f32, Option<Expr>),
 }
@@ -112,11 +124,38 @@ pub(crate) enum Coordinates {
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Expr {
     Constant([f32; 4]),
+    Vector([f32; 4], usize),
     Parameter(usize),
     Sample(usize),
     VertexColor,
+    ParticleColor,
     Time,
-    Fresnel(f32),
+    RealTime,
+    LightVector,
+    LensFlare(&'static str),
+    TangentView,
+    Reflection,
+    ScreenPosition,
+    PixelDepth,
+    SceneDepth(Option<Box<Expr>>, bool),
+    SceneColor(Option<Box<Expr>>),
+    TextureCoordinates(usize, [f32; 2]),
+    UnmirroredCoordinates(usize, [f32; 2], [bool; 2]),
+    Transform(Box<Expr>, &'static str),
+    Unproject(Box<Expr>),
+    Dot(Box<Expr>, Box<Expr>),
+    Abs(Box<Expr>),
+    Ceil(Box<Expr>),
+    Floor(Box<Expr>),
+    Normalize(Box<Expr>, usize),
+    Sqrt(Box<Expr>),
+    Divide(Box<Expr>, Box<Expr>),
+    Append(Box<Expr>, usize, Box<Expr>, usize),
+    DepthBiasedAlpha(Box<Expr>, Box<Expr>, f32),
+    DepthBiasedBlend(Box<Expr>, Box<Expr>, Box<Expr>, f32, bool),
+    Sine(Box<Expr>, f32),
+    Cosine(Box<Expr>, f32),
+    Fresnel(f32, Option<Box<Expr>>),
     OneMinus(Box<Expr>),
     Power(Box<Expr>, Box<Expr>),
     Swizzle(Box<Expr>, [usize; 4]),
@@ -128,13 +167,86 @@ pub(crate) enum Expr {
     Desaturate(Box<Expr>, Box<Expr>, [f32; 3]),
 }
 
-pub(super) fn read(pkg: &Package, data: &[u8], fields: &Tagged<'_>) -> Option<Layers> {
-    let color = Parser::read(pkg, data, property(fields, "DiffuseColor")?, false)?;
-    if color.mixes == 0 || color.samples.len() < 2 {
-        return None;
+/// Shader channels supplied separately from the portable texture fallback.
+pub(super) fn read_native_channels(
+    pkg: &Package,
+    data: &[u8],
+    fields: &Tagged<'_>,
+    static_parameters: Option<&StaticParameters>,
+    include_diffuse: bool,
+    include_specular: bool,
+) -> Vec<(&'static str, Program)> {
+    let mut channels = Vec::new();
+    for (input, channel) in [
+        ("DiffuseColor", "diffuse"),
+        ("Normal", "normal"),
+        ("SpecularColor", "specular"),
+        ("SpecularPower", "specular_power"),
+    ] {
+        if (channel == "diffuse" && !include_diffuse)
+            || (channel.starts_with("specular") && !include_specular)
+        {
+            continue;
+        }
+        let mut parser = Parser::new(pkg, data, true, true, static_parameters);
+        let use_default_power =
+            channel == "specular_power" && channels.iter().any(|(name, _)| *name == "specular");
+        let root =
+            property(fields, input).and_then(|input| parser.input(input, channel == "normal", 24));
+        let Some(root) = root.or_else(|| use_default_power.then_some(Expr::Constant([15.0; 4])))
+        else {
+            continue;
+        };
+        let dynamic = parser.view_offset
+            || parser.uses_time
+            || parser.uses_vertex_color
+            || parser
+                .samples
+                .iter()
+                .any(|sample| sample.coordinates.is_some() || sample.particle_sub_uv);
+        let composed = !matches!(
+            root,
+            Expr::Constant(_) | Expr::Vector(_, _) | Expr::Sample(_)
+        ) && !matches!(&root, Expr::Swizzle(sample, [0, 1, 2, 2]) if matches!(sample.as_ref(), Expr::Sample(_)));
+        if dynamic || composed || use_default_power {
+            channels.push((channel, parser.finish(root, None)));
+        }
     }
-    let normal = property(fields, "Normal").and_then(|p| Parser::read(pkg, data, p, true));
-    Some(Layers { color, normal })
+    channels
+}
+
+pub(super) fn read_native_coverage(
+    pkg: &Package,
+    data: &[u8],
+    input: &[u8],
+    static_parameters: Option<&StaticParameters>,
+) -> Option<Program> {
+    let mut parser = Parser::new(pkg, data, true, true, static_parameters);
+    let root = parser.input(input, false, 24)?;
+    Some(parser.finish(root, None))
+}
+
+pub(super) fn read(
+    pkg: &Package,
+    data: &[u8],
+    fields: &Tagged<'_>,
+    static_parameters: Option<&StaticParameters>,
+) -> Option<Layers> {
+    let color = property(fields, "DiffuseColor").and_then(|input| {
+        let mut parser = Parser::new(pkg, data, false, false, static_parameters);
+        let root = parser.input(input, false, 16)?;
+        ((parser.resolved_static_parameter && !parser.samples.is_empty())
+            || (parser.mixes > 0 && parser.samples.len() >= 2))
+            .then(|| parser.finish(root, None))
+    });
+    let normal = property(fields, "Normal").and_then(|input| {
+        let mut parser = Parser::new(pkg, data, false, false, static_parameters);
+        let root = parser.input(input, true, 16)?;
+        (parser.samples.len() >= 2
+            || (parser.resolved_static_parameter && !parser.samples.is_empty()))
+        .then(|| parser.finish(root, None))
+    });
+    (color.is_some() || normal.is_some()).then_some(Layers { color, normal })
 }
 
 /// Keep authored emissive color and blend coverage in separate channels.
@@ -143,11 +255,11 @@ pub(super) fn read_emissive(
     data: &[u8],
     fields: &Tagged<'_>,
     coverage: Option<&str>,
-    allow_single_sample: bool,
+    static_parameters: Option<&StaticParameters>,
 ) -> Option<Program> {
-    let mut parser = Parser::new(pkg, data, true, true);
+    let mut parser = Parser::new(pkg, data, true, true, static_parameters);
     let root = parser.input(property(fields, "EmissiveColor")?, false, 24)?;
-    if !allow_single_sample && parser.samples.len() < 2 {
+    if coverage.is_none() && parser.samples.is_empty() && !parser.uses_time && !parser.view_offset {
         return None;
     }
     let opacity = if let Some(coverage) = coverage {
@@ -172,6 +284,37 @@ pub(super) fn read_emissive(
     Some(parser.finish(root, opacity))
 }
 
+pub(super) fn read_animated_diffuse(
+    pkg: &Package,
+    data: &[u8],
+    fields: &Tagged<'_>,
+    static_parameters: Option<&StaticParameters>,
+) -> Option<Program> {
+    let mut parser = Parser::new(pkg, data, true, true, static_parameters);
+    let root = parser.input(property(fields, "DiffuseColor")?, false, 24)?;
+    if !parser.uses_time {
+        return None;
+    }
+    let mut program = parser.finish(root, None);
+    program.diffuse = true;
+    Some(program)
+}
+
+pub(super) fn read_distorted_translucency(
+    pkg: &Package,
+    data: &[u8],
+    fields: &Tagged<'_>,
+    static_parameters: Option<&StaticParameters>,
+) -> Option<Program> {
+    let mut parser = Parser::new(pkg, data, true, true, static_parameters);
+    let root = parser.input(property(fields, "EmissiveColor")?, false, 24)?;
+    let opacity = parser.input(property(fields, "Opacity")?, false, 24)?;
+    let distortion = parser.input(property(fields, "Distortion")?, false, 24)?;
+    let mut program = parser.finish(root, Some(opacity));
+    program.distortion = Some(distortion);
+    Some(program)
+}
+
 struct Parser<'a> {
     pkg: &'a Package,
     data: &'a [u8],
@@ -183,17 +326,19 @@ struct Parser<'a> {
     affine_coordinates: bool,
     native_graph: bool,
     uses_vertex_color: bool,
-    uses_static_switch: bool,
+    static_parameters: Option<&'a StaticParameters>,
+    resolved_static_parameter: bool,
+    uses_time: bool,
 }
 
 impl<'a> Parser<'a> {
-    fn read(pkg: &'a Package, data: &'a [u8], input: &[u8], normal: bool) -> Option<Program> {
-        let mut parser = Self::new(pkg, data, false, false);
-        let root = parser.input(input, normal, 16)?;
-        Some(parser.finish(root, None))
-    }
-
-    fn new(pkg: &'a Package, data: &'a [u8], affine_coordinates: bool, native_graph: bool) -> Self {
+    fn new(
+        pkg: &'a Package,
+        data: &'a [u8],
+        affine_coordinates: bool,
+        native_graph: bool,
+        static_parameters: Option<&'a StaticParameters>,
+    ) -> Self {
         Self {
             pkg,
             data,
@@ -205,7 +350,9 @@ impl<'a> Parser<'a> {
             affine_coordinates,
             native_graph,
             uses_vertex_color: false,
-            uses_static_switch: false,
+            static_parameters,
+            resolved_static_parameter: false,
+            uses_time: false,
         }
     }
 
@@ -213,12 +360,13 @@ impl<'a> Parser<'a> {
         Program {
             root,
             opacity,
+            distortion: None,
+            diffuse: false,
             samples: self.samples,
             params: self.params,
             mixes: self.mixes,
             view_offset: self.view_offset,
             uses_vertex_color: self.uses_vertex_color,
-            uses_static_switch: self.uses_static_switch,
         }
     }
 
@@ -252,19 +400,38 @@ impl<'a> Parser<'a> {
                 .map(Box::new)
         };
         Some(match class.as_str() {
-            "MaterialExpressionTextureSample" | "MaterialExpressionTextureSampleParameter2D" => {
+            "MaterialExpressionTextureSample"
+            | "MaterialExpressionTextureSampleParameter2D"
+            | "MaterialExpressionTextureSampleParameterCube"
+            | "MaterialExpressionParticleSubUV"
+            | "MaterialExpressionDepthBiasBlend" => {
+                let cube_parameter = class == "MaterialExpressionTextureSampleParameterCube";
+                let particle_sub_uv = class == "MaterialExpressionParticleSubUV";
+                let depth_blend = class == "MaterialExpressionDepthBiasBlend";
+                if (cube_parameter || particle_sub_uv || depth_blend) && !native_graph {
+                    return None;
+                }
                 let coordinates =
                     property(&fields, "Coordinates").and_then(|p| input_expression(self.pkg, p));
                 let mut animated_coordinates = None;
                 let (tiling, offset) = if self.affine_coordinates {
                     if let Some(reference) = coordinates {
-                        match self.coordinates(reference, 16)? {
+                        let coords = if cube_parameter {
+                            Coordinates::Vector(Box::new(self.node(reference, false, 16)?))
+                        } else {
+                            self.coordinates(reference, 16)?
+                        };
+                        match coords {
                             Coordinates::Affine(tiling, offset) => (tiling, offset),
                             program => {
                                 animated_coordinates = Some(program);
                                 ([1.0; 2], [0.0; 2])
                             }
                         }
+                    } else if cube_parameter {
+                        animated_coordinates =
+                            Some(Coordinates::Vector(Box::new(Expr::Reflection)));
+                        ([1.0; 2], [0.0; 2])
                     } else {
                         ([1.0; 2], [0.0; 2])
                     }
@@ -283,6 +450,7 @@ impl<'a> Parser<'a> {
                     normal,
                     name: parameter_name(self.pkg, &fields),
                     coordinates: animated_coordinates,
+                    particle_sub_uv,
                 };
                 let existing = self
                     .affine_coordinates
@@ -292,34 +460,242 @@ impl<'a> Parser<'a> {
                     self.samples.push(sample);
                     self.samples.len() - 1
                 });
-                Expr::Sample(index)
+                let sample = Expr::Sample(index);
+                if depth_blend {
+                    let bias = self.depth_blend_bias(&fields, depth)?;
+                    self.view_offset = true;
+                    Expr::DepthBiasedBlend(
+                        Box::new(Expr::Sample(index)),
+                        Box::new(Expr::Swizzle(Box::new(sample), [3; 4])),
+                        bias,
+                        property(&fields, "BiasScale")
+                            .map_or(Some(1.0), |value| finite_float(pkg, value))?,
+                        field_enabled(pkg, &fields, "bNormalize"),
+                    )
+                } else {
+                    sample
+                }
             }
             "MaterialExpressionConstant" => Expr::Constant([channel("R"); 4]),
-            "MaterialExpressionConstant3Vector" | "MaterialExpressionConstant4Vector" => {
-                Expr::Constant(["R", "G", "B", "A"].map(channel))
+            "MaterialExpressionConstant2Vector" => {
+                Expr::Vector([channel("R"), channel("G"), 0.0, 0.0], 2)
+            }
+            "MaterialExpressionConstant3Vector" => {
+                Expr::Vector(["R", "G", "B", "A"].map(channel), 3)
+            }
+            "MaterialExpressionConstant4Vector" => {
+                Expr::Vector(["R", "G", "B", "A"].map(channel), 4)
             }
             "MaterialExpressionVertexColor" if native_graph => {
                 self.uses_vertex_color = true;
                 Expr::VertexColor
             }
-            "MaterialExpressionTime"
-                if native_graph && !field_enabled(pkg, &fields, "bIgnorePause") =>
-            {
-                Expr::Time
+            "MaterialExpressionMeshEmitterVertexColor" if native_graph => Expr::ParticleColor,
+            "MaterialExpressionTime" if native_graph => {
+                self.uses_time = true;
+                if field_enabled(pkg, &fields, "bIgnorePause") {
+                    Expr::RealTime
+                } else {
+                    Expr::Time
+                }
             }
-            "MaterialExpressionFresnel"
-                if native_graph
-                    && property(&fields, "Normal")
-                        .and_then(|p| input_expression(pkg, p))
-                        .is_none() =>
+            "MaterialExpressionLightVector" if native_graph => {
+                self.view_offset = true;
+                Expr::LightVector
+            }
+            "MaterialExpressionLensFlareIntensity"
+            | "MaterialExpressionLensFlareOcclusion"
+            | "MaterialExpressionLensFlareRadialDistance"
+                if native_graph =>
             {
+                self.view_offset = true;
+                Expr::LensFlare(match class.as_str() {
+                    "MaterialExpressionLensFlareIntensity" => "intensity",
+                    "MaterialExpressionLensFlareOcclusion" => "occlusion",
+                    _ => "radial_distance",
+                })
+            }
+            "MaterialExpressionDestDepth" if native_graph => {
+                self.view_offset = true;
+                Expr::SceneDepth(None, field_enabled(pkg, &fields, "bNormalize"))
+            }
+            "MaterialExpressionCameraVector" if native_graph => {
+                self.view_offset = true;
+                Expr::TangentView
+            }
+            "MaterialExpressionReflectionVector" if native_graph => {
+                self.view_offset = true;
+                Expr::Reflection
+            }
+            "MaterialExpressionScreenPosition" if native_graph => {
+                self.view_offset = true;
+                Expr::ScreenPosition
+            }
+            "MaterialExpressionPixelDepth" if native_graph => {
+                self.view_offset = true;
+                Expr::PixelDepth
+            }
+            "MaterialExpressionSceneDepth" | "MaterialExpressionSceneTexture" if native_graph => {
+                let coordinates = property(&fields, "Coordinates")
+                    .filter(|input| input_expression(pkg, input).is_some())
+                    .map(|input| self.input(input, false, depth).map(Box::new))
+                    .map_or(Some(None), |input| input.map(Some))?;
+                self.view_offset = true;
+                if class == "MaterialExpressionSceneDepth" {
+                    Expr::SceneDepth(coordinates, field_enabled(pkg, &fields, "bNormalize"))
+                } else {
+                    Expr::SceneColor(coordinates)
+                }
+            }
+            "MaterialExpressionTextureCoordinate" if native_graph => {
+                let index = property(&fields, "CoordinateIndex")
+                    .and_then(|p| object_value(pkg, p))
+                    .unwrap_or(0);
+                let index = usize::try_from(index).ok().filter(|&value| value <= 7)?;
+                let tiling = [
+                    property(&fields, "UTiling").map_or(Some(1.0), |p| finite_float(pkg, p))?,
+                    property(&fields, "VTiling").map_or(Some(1.0), |p| finite_float(pkg, p))?,
+                ];
+                let unmirror =
+                    ["UnMirrorU", "UnMirrorV"].map(|name| field_enabled(pkg, &fields, name));
+                if unmirror == [false; 2] {
+                    Expr::TextureCoordinates(index, tiling)
+                } else {
+                    self.view_offset = true;
+                    Expr::UnmirroredCoordinates(index, tiling, unmirror)
+                }
+            }
+            "MaterialExpressionTransform" if native_graph => {
+                use super::props;
+                let destination = fields
+                    .iter()
+                    .find(|(t, _)| t.name == "TransformType")
+                    .map_or(Some("0".to_string()), |(tag, payload)| {
+                        props::read_enum_value(&mut PkgReader::new(payload, pkg), pkg, tag).ok()
+                    })?;
+                let destination = match destination.as_str() {
+                    "0" | "TRANSFORM_World" => "WORLD",
+                    "1" | "TRANSFORM_View" => "VIEW",
+                    "2" | "TRANSFORM_Local" => "LOCAL",
+                    _ => return None,
+                };
+                Expr::Transform(child("Input", normal)?, destination)
+            }
+            "MaterialExpressionTransformPosition" if native_graph => {
+                Expr::Unproject(child("Input", false)?)
+            }
+            "MaterialExpressionAbs" => Expr::Abs(child("Input", normal)?),
+            "MaterialExpressionCeil" => Expr::Ceil(child("Input", normal)?),
+            "MaterialExpressionFloor" => Expr::Floor(child("Input", normal)?),
+            "MaterialExpressionNormalize" => {
+                let input = child("VectorInput", normal)?;
+                let width = self.width(&input);
+                Expr::Normalize(input, width)
+            }
+            "MaterialExpressionConstantClamp" => Expr::Clamp(
+                child("Input", normal)?,
+                Box::new(Expr::Constant([channel("Min"); 4])),
+                Box::new(Expr::Constant(
+                    [property(&fields, "Max")
+                        .and_then(|p| finite_float(pkg, p))
+                        .unwrap_or(1.0); 4],
+                )),
+            ),
+            "MaterialExpressionSquareRoot" => Expr::Sqrt(child("Input", normal)?),
+            "MaterialExpressionDivide" => Expr::Divide(child("A", normal)?, child("B", false)?),
+            "MaterialExpressionAppendVector" => {
+                let a = child("A", normal)?;
+                let b = child("B", normal)?;
+                let na = self.width(&a);
+                let nb = self.width(&b);
+                if na + nb > 4 {
+                    return None;
+                }
+                Expr::Append(a, na, b, nb)
+            }
+            "MaterialExpressionDotProduct" if native_graph => {
+                Expr::Dot(child("A", normal)?, child("B", normal)?)
+            }
+            "MaterialExpressionDepthBiasedAlpha" if native_graph => {
+                let scale = property(&fields, "BiasScale")
+                    .map_or(Some(1.0), |value| finite_float(pkg, value))?;
+                let mut input = |name| {
+                    if property(&fields, name).is_some() {
+                        child(name, false)
+                    } else {
+                        Some(Box::new(Expr::Constant([1.0; 4])))
+                    }
+                };
+                Expr::DepthBiasedAlpha(input("Alpha")?, input("Bias")?, scale)
+            }
+            "MaterialExpressionDepthBiasedBlend" if native_graph => {
+                let scale = property(&fields, "BiasScale")
+                    .map_or(Some(1.0), |value| finite_float(pkg, value))?;
+                let rgb = child("RGB", false)?;
+                let mut optional = |name| {
+                    if property(&fields, name)
+                        .and_then(|p| input_expression(pkg, p))
+                        .is_some()
+                    {
+                        child(name, false)
+                    } else {
+                        Some(Box::new(Expr::Constant([1.0; 4])))
+                    }
+                };
+                let result = Expr::DepthBiasedBlend(
+                    rgb,
+                    optional("Alpha")?,
+                    optional("Bias")?,
+                    scale,
+                    field_enabled(pkg, &fields, "bNormalize"),
+                );
+                self.view_offset = true;
+                result
+            }
+            "MaterialExpressionSine" | "MaterialExpressionCosine" if native_graph => {
+                let period = property(&fields, "Period")
+                    .map_or(Some(1.0), |value| finite_float(pkg, value))?;
+                let input = child("Input", normal)?;
+                if class == "MaterialExpressionSine" {
+                    Expr::Sine(input, period)
+                } else {
+                    Expr::Cosine(input, period)
+                }
+            }
+            "MaterialExpressionStaticSwitchParameter" => {
+                let branch = self.static_branch(&fields)?;
+                return self.input(property(&fields, branch)?, normal, depth);
+            }
+            "MaterialExpressionStaticComponentMaskParameter" => {
+                let mask = self
+                    .static_parameters?
+                    .mask(pkg, &fields)
+                    .unwrap_or_else(|| {
+                        ["DefaultR", "DefaultG", "DefaultB", "DefaultA"]
+                            .map(|name| field_enabled(pkg, &fields, name))
+                    });
+                self.resolved_static_parameter = true;
+                let input = self.input(property(&fields, "Input")?, normal, depth)?;
+                return swizzle(input, mask);
+            }
+            "MaterialExpressionFresnel" if native_graph => {
+                let normal = if property(&fields, "Normal")
+                    .and_then(|p| input_expression(pkg, p))
+                    .is_some()
+                {
+                    Some(child("Normal", true)?)
+                } else {
+                    None
+                };
+                self.view_offset = true;
                 Expr::Fresnel(
                     property(&fields, "Exponent")
                         .map_or(Some(3.0), |value| finite_float(pkg, value))?,
+                    normal,
                 )
             }
-            "MaterialExpressionOneMinus" if native_graph => Expr::OneMinus(child("Input", normal)?),
-            "MaterialExpressionPower" if native_graph => {
+            "MaterialExpressionOneMinus" => Expr::OneMinus(child("Input", normal)?),
+            "MaterialExpressionPower" => {
                 Expr::Power(child("Base", normal)?, child("Exponent", false)?)
             }
             "MaterialExpressionScalarParameter" | "MaterialExpressionVectorParameter" => {
@@ -388,28 +764,170 @@ impl<'a> Parser<'a> {
                 };
                 Expr::Desaturate(color, percent, factors)
             }
-            "MaterialExpressionClamp" => Expr::Clamp(
-                child("Input", normal)?,
-                child("Min", false)?,
-                child("Max", false)?,
-            ),
+            "MaterialExpressionClamp" => {
+                let min = if property(&fields, "Min").is_some() {
+                    child("Min", false)?
+                } else {
+                    Box::new(Expr::Constant([0.0; 4]))
+                };
+                let max = if property(&fields, "Max").is_some() {
+                    child("Max", false)?
+                } else {
+                    Box::new(Expr::Constant([1.0; 4]))
+                };
+                Expr::Clamp(child("Input", normal)?, min, max)
+            }
             _ => return None,
         })
+    }
+
+    fn depth_blend_bias(&mut self, fields: &Tagged<'_>, depth: usize) -> Option<Box<Expr>> {
+        match property(fields, "Bias").filter(|input| input_expression(self.pkg, input).is_some()) {
+            Some(input) => self.input(input, false, depth).map(Box::new),
+            None => Some(Box::new(Expr::Constant([1.0; 4]))),
+        }
+    }
+
+    fn width(&self, expr: &Expr) -> usize {
+        match expr {
+            Expr::Vector(_, width) => *width,
+            Expr::Parameter(i) => {
+                if self.params[*i].vector {
+                    4
+                } else {
+                    1
+                }
+            }
+            Expr::Sample(_)
+            | Expr::VertexColor
+            | Expr::ParticleColor
+            | Expr::ScreenPosition
+            | Expr::SceneColor(_)
+            | Expr::DepthBiasedBlend(_, _, _, _, _) => 4,
+            Expr::Reflection
+            | Expr::TangentView
+            | Expr::LightVector
+            | Expr::Transform(_, _)
+            | Expr::Unproject(_) => 3,
+            Expr::TextureCoordinates(_, _) | Expr::UnmirroredCoordinates(_, _, _) => 2,
+            Expr::Normalize(_, width) => *width,
+            Expr::Swizzle(_, channels) => {
+                channels.windows(2).take_while(|c| c[0] != c[1]).count() + 1
+            }
+            Expr::Append(_, a, _, b) => a + b,
+            Expr::Add(a, b)
+            | Expr::Subtract(a, b)
+            | Expr::Multiply(a, b)
+            | Expr::Divide(a, b)
+            | Expr::Mix(a, b, _) => self.width(a).max(self.width(b)),
+            Expr::OneMinus(a)
+            | Expr::Ceil(a)
+            | Expr::Floor(a)
+            | Expr::Abs(a)
+            | Expr::Sqrt(a)
+            | Expr::Power(a, _)
+            | Expr::Clamp(a, _, _)
+            | Expr::Sine(a, _)
+            | Expr::Cosine(a, _)
+            | Expr::Desaturate(a, _, _) => self.width(a),
+            _ => 1,
+        }
     }
 
     fn coordinates(&mut self, reference: i32, depth: usize) -> Option<Coordinates> {
         let depth = depth.checked_sub(1)?;
         let (class, fields) = expression(self.pkg, self.data, reference)?;
+        let value = |name, default| {
+            property(&fields, name).map_or(Some(default), |p| finite_float(self.pkg, p))
+        };
+        let input_ref = |name| property(&fields, name).and_then(|p| input_expression(self.pkg, p));
+        if class == "MaterialExpressionStaticSwitchParameter" {
+            let branch = self.static_branch(&fields)?;
+            return self.coordinates(input_ref(branch)?, depth);
+        }
+        if class == "MaterialExpressionTextureCoordinate" {
+            let index = property(&fields, "CoordinateIndex")
+                .and_then(|payload| object_value(self.pkg, payload))
+                .unwrap_or(0);
+            if !(0..=7).contains(&index) {
+                return None;
+            }
+            let unmirror =
+                ["UnMirrorU", "UnMirrorV"].map(|name| field_enabled(self.pkg, &fields, name));
+            if unmirror != [false; 2] {
+                return self.native_graph.then_some(Coordinates::Unmirrored(
+                    index as usize,
+                    [value("UTiling", 1.0)?, value("VTiling", 1.0)?],
+                    unmirror,
+                ));
+            }
+            if index != 0 {
+                return Some(Coordinates::Channel(
+                    index as usize,
+                    [value("UTiling", 1.0)?, value("VTiling", 1.0)?],
+                ));
+            }
+        }
+        if class == "MaterialExpressionBumpOffset" {
+            let input = match input_ref("Coordinate") {
+                Some(input) => self.coordinates(input, depth)?,
+                None => Coordinates::Affine([1.0; 2], [0.0; 2]),
+            };
+            let height = self.input(property(&fields, "Height")?, false, depth)?;
+            self.view_offset = true;
+            return Some(Coordinates::BumpOffset(
+                Box::new(input),
+                height,
+                value("HeightRatio", 0.05)?,
+                value("ReferencePlane", 0.5)?,
+            ));
+        }
+        if matches!(
+            class.as_str(),
+            "MaterialExpressionReflectionVector"
+                | "MaterialExpressionComponentMask"
+                | "MaterialExpressionStaticComponentMaskParameter"
+        ) {
+            return Some(Coordinates::Vector(Box::new(
+                self.node(reference, false, depth)?,
+            )));
+        }
         if !matches!(
             class.as_str(),
             "MaterialExpressionPanner" | "MaterialExpressionRotator"
         ) {
-            let (tiling, offset) = self.affine_uv(reference, depth)?;
-            return Some(Coordinates::Affine(tiling, offset));
+            if let Some((tiling, offset)) = self.affine_uv(reference, depth) {
+                return Some(Coordinates::Affine(tiling, offset));
+            }
+            if matches!(
+                class.as_str(),
+                "MaterialExpressionAdd" | "MaterialExpressionSubtract"
+            ) {
+                let input = self.input(property(&fields, "A")?, false, depth)?;
+                let offset = self.input(property(&fields, "B")?, false, depth)?;
+                return Some(if class == "MaterialExpressionAdd" {
+                    Coordinates::Add(Box::new(Coordinates::FromVector(input)), offset)
+                } else {
+                    Coordinates::Subtract(Box::new(Coordinates::FromVector(input)), offset)
+                });
+            }
+            if class == "MaterialExpressionMultiply" {
+                for (coord, scale) in [("A", "B"), ("B", "A")] {
+                    let scale_ref = input_ref(scale)?;
+                    if matches!(
+                        expression(self.pkg, self.data, scale_ref)?.0.as_str(),
+                        "MaterialExpressionConstant" | "MaterialExpressionScalarParameter"
+                    ) {
+                        let coord = self.coordinates(input_ref(coord)?, depth)?;
+                        let scale = self.input(property(&fields, scale)?, false, depth)?;
+                        return Some(Coordinates::Scale(Box::new(coord), scale));
+                    }
+                }
+            }
+            return self
+                .node(reference, false, depth)
+                .map(Coordinates::FromVector);
         }
-        let value = |name, default| {
-            property(&fields, name).map_or(Some(default), |p| finite_float(self.pkg, p))
-        };
         let speed = [value("SpeedX", 0.0)?, value("SpeedY", 0.0)?];
         let center = [value("CenterX", 0.5)?, value("CenterY", 0.5)?];
         let rotation_speed = value("Speed", 0.25)?;
@@ -421,7 +939,10 @@ impl<'a> Parser<'a> {
         let time = property(&fields, "Time").filter(|p| input_expression(self.pkg, p).is_some());
         let time = match time {
             Some(payload) => Some(self.input(payload, false, depth)?),
-            None => None,
+            None => {
+                self.uses_time = true;
+                None
+            }
         };
         Some(if class == "MaterialExpressionPanner" {
             Coordinates::Pan(Box::new(input), speed, time)
@@ -436,13 +957,8 @@ impl<'a> Parser<'a> {
         if class == "MaterialExpressionTextureCoordinate" {
             return self.uv(reference).map(|(tiling, _)| (tiling, [0.0; 2]));
         }
-        if self.native_graph && class == "MaterialExpressionStaticSwitchParameter" {
-            self.uses_static_switch = true;
-            let branch = if field_enabled(self.pkg, &fields, "DefaultValue") {
-                "A"
-            } else {
-                "B"
-            };
+        if class == "MaterialExpressionStaticSwitchParameter" {
+            let branch = self.static_branch(&fields)?;
             let input = property(&fields, branch)?;
             return self.affine_uv(input_expression(self.pkg, input)?, depth);
         }
@@ -493,6 +1009,15 @@ impl<'a> Parser<'a> {
         transform(a, b, false).or_else(|| transform(b, a, true))
     }
 
+    fn static_branch(&mut self, fields: &Tagged<'_>) -> Option<&'static str> {
+        let value = self
+            .static_parameters?
+            .switch(self.pkg, fields)
+            .unwrap_or_else(|| field_enabled(self.pkg, fields, "DefaultValue"));
+        self.resolved_static_parameter = true;
+        Some(if value { "A" } else { "B" })
+    }
+
     fn uv(&self, reference: i32) -> Option<([f32; 2], bool)> {
         let (class, fields) = expression(self.pkg, self.data, reference)?;
         let (class, fields, offset) = if class == "MaterialExpressionBumpOffset" {
@@ -535,6 +1060,7 @@ fn swizzle(expr: Expr, selected: [bool; 4]) -> Option<Expr> {
     let indices: Vec<_> = (0..4).filter(|&i| selected[i]).collect();
     let channels = match indices.as_slice() {
         &[i] => [i; 4],
+        &[a, b] => [a, b, b, b],
         &[a, b, c] => [a, b, c, c],
         &[0, 1, 2, 3] => return Some(expr),
         _ => return None,

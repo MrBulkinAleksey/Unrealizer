@@ -96,7 +96,8 @@ def _reflection_input(tools, folder, destination, manifest, slot, cache):
     return gain, channel, load(source['texture'], 'reflection'), load(desc, 'mask') if desc else None
 
 
-def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *, receive_decals, phong, color_uv, normal_uv, reflection, emission):
+def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atlas, *,
+                      receive_decals, phong, color_uv, normal_uv, reflection, emission, authored=None):
     materials = unreal.MaterialEditingLibrary
     name = f'M_Lightmap_{kind}_{channel}_{int(two_sided)}'
     if (color_uv, normal_uv) != ((1.0, 1.0), (1.0, 1.0)):
@@ -112,7 +113,9 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
     if receive_decals:
         name += '_Decals'
     if emission is not None:
-        name += f'_Emission_{emission[0]}'
+        name += f'_{"Diffuse" if emission[2] else "Emission"}_{emission[0]}'
+    if authored is not None:
+        name += f'_Material_{authored[0]}'
     existing = unreal.load_asset(f'{destination}/{name}') if unreal.EditorAssetLibrary.does_asset_exist(
         f'{destination}/{name}') else None
     if existing is not None:
@@ -213,6 +216,15 @@ def _preview_material(tools, destination, kind, channel, two_sided, diffuse, atl
         param.set_editor_property('default_value', value)
         return param
 
+    channels = authored[1](authored[0], mat, destination) if authored is not None else {}
+
+    def prefer(fallback, source, x, y):
+        blend = expression(unreal.MaterialExpressionLinearInterpolate, x, y)
+        blend.set_editor_property('const_alpha', 1.0)
+        connect(fallback, blend, 'A')
+        connect(source, blend, 'B')
+        return blend
+
     raw = sample('SourceAtlas', atlas, linear_color, -350, 240)
     connect(coordinates, raw, 'Coordinates')
     if kind not in ('bsp', 'bsp_directional'):
@@ -240,15 +252,16 @@ float3 weights = projected * projected;
 
         inputs = [
             ('Simple', irradiance),
-            ('NormalRGB', normal),
+            ('NormalRGB', prefer(normal, channels['normal'], -460, -700)
+             if 'normal' in channels else normal),
             ('HasNormal', scalar('BspHasNormal', 0.0, -690, -840)),
             ('DirectionalAmount', scalar('BspDirectionalAmount', 1.0, -440, -840)),
             *[(f'Coefficient{i}', entry) for i, entry in enumerate(coefficients)],
             *[(f'UV{i}', texcoords(i, -390, -545 + (i - 3) * 100)) for i in range(3, 8)],
         ]
-        code = """
-float3 tangentNormal = normalize(lerp(float3(0, 0, 1), NormalRGB * 2 - 1, HasNormal));
-""" + direction_weights + """
+        tangent_normal = ('NormalRGB' if 'normal' in channels
+                          else 'lerp(float3(0, 0, 1), NormalRGB * 2 - 1, HasNormal)')
+        code = f'float3 tangentNormal = normalize({tangent_normal});\n' + direction_weights + """
 float3 light0 = pow(Coefficient0, 2.2) * float3(UV3.y, UV4);
 float3 light1 = pow(Coefficient1, 2.2) * float3(UV5, UV6.x);
 float3 light2 = pow(Coefficient2, 2.2) * float3(UV6.y, UV7);
@@ -266,7 +279,9 @@ float3 light2 = pow(Coefficient2, 2.2) * float3(UV6.y, UV7);
         direction_uv = binary(unreal.MaterialExpressionAdd, scaled, direction_bias, -720, -180)
         if is_vertex:
             direction_uv = binary(unreal.MaterialExpressionAdd, lookup_uv, direction_bias, -500, -180)
-        inputs = [('Simple', irradiance), ('SourceNormal', normal),
+        inputs = [('Simple', irradiance),
+                  ('SourceNormal', prefer(normal, channels['normal'], -460, -700)
+                   if 'normal' in channels else normal),
                   ('DirectionalAmount', scalar('MeshDirectionalAmount', 1.0, -440, -840))]
         for i in range(3):
             row = -525 + i * 120
@@ -285,6 +300,13 @@ float3 light2 = Light2;
     color = sample('DiffuseTexture', diffuse, unreal.MaterialSamplerType.SAMPLERTYPE_COLOR, -420, -180)
     if diffuse_uv is not None:
         connect(diffuse_uv, color, 'Coordinates')
+    if emission is not None and emission[2]:
+        slot, builder, _ = emission
+        authored, _ = builder(slot, mat, destination, offset_y=1260)
+        # Retain the texture parameter used by baked material instances.
+        color = prefer(color, authored, -150, -190)
+    elif 'diffuse' in channels:
+        color = prefer(color, channels['diffuse'], -150, -190)
     tint = vector_param('DiffuseTint', _vector(1, 1, 1, 1), -420, 20)
     base = binary(unreal.MaterialExpressionMultiply, color, tint, 80, -110)
     if reflection is not None:
@@ -338,19 +360,24 @@ float3 result = BaseColor * lerp(Simple, bakedDiffuse, DirectionalAmount);
             white = unreal.load_asset('/Engine/EngineResources/WhiteSquareTexture.WhiteSquareTexture')
             spec = sample('SourceSpecularTexture', white, unreal.MaterialSamplerType.SAMPLERTYPE_COLOR,
                           -810, -1210)
+            spec_gain = scalar('SourceSpecularGain', 0.0, -570, -1210)
+            spec_power = scalar('SourceSpecularPower', 1.0, -570, -1080)
             inputs.extend([
                 ('ViewTS', ts),
-                ('SpecColor', spec),
-                ('SpecGain', scalar('SourceSpecularGain', 0.0, -570, -1210)),
-                ('SpecPower', scalar('SourceSpecularPower', 1.0, -570, -1080)),
+                ('SpecColor', prefer(spec, channels['specular'], -350, -1210)
+                 if 'specular' in channels else spec),
+                ('SpecGain', spec_gain),
+                ('SpecPower', prefer(spec_power, channels['specular_power'], -350, -1080)
+                 if 'specular_power' in channels else spec_power),
             ])
             code += """
 float3 reflection = reflect(-normalize(ViewTS), tangentNormal);
 float3 specDots = saturate(float3(dot(reflection, L0), dot(reflection, L1), dot(reflection, L2)));
 float3 specWeights = pow(specDots, SpecPower + 1.0);
 float3 bakedSpecular = specWeights.x * light0 + specWeights.y * light1 + specWeights.z * light2;
-result += bakedSpecular * SpecColor * SpecGain * DirectionalAmount;
 """
+            gain = '1.0' if 'specular' in channels else 'SpecGain'
+            code += f'result += bakedSpecular * SpecColor * {gain} * DirectionalAmount;\n'
         out = expression(unreal.MaterialExpressionCustom, 520, -480)
         out.set_editor_property('description', 'UT3 directional lightmap')
         out.set_editor_property('output_type', unreal.CustomMaterialOutputType.CMOT_FLOAT3)
@@ -365,8 +392,8 @@ result += bakedSpecular * SpecColor * SpecGain * DirectionalAmount;
             connect(value, out, name)
     else:
         out = binary(unreal.MaterialExpressionMultiply, base, irradiance, 505, 50)
-    if emission is not None:
-        slot, builder = emission
+    if emission is not None and not emission[2]:
+        slot, builder, _ = emission
         glow, _ = builder(slot, mat, destination, offset_y=1260)
         out = binary(unreal.MaterialExpressionAdd, out, glow, 880, 120)
     if not materials.connect_material_property(out, '', unreal.MaterialProperty.MP_EMISSIVE_COLOR):
@@ -404,7 +431,7 @@ def _opaque_lit(source):
 
 def _instance(tools, destination, name, master_key, original, source, atlas, *,
               directional_atlases=(), normal=None, specular=None, reflection=None, receive_decals=False,
-              emission=None):
+              emission=None, authored=None):
     materials = unreal.MaterialEditingLibrary
     diffuse = materials.get_material_instance_texture_parameter_value(original, 'BaseColorTexture')
     if diffuse is None:
@@ -416,11 +443,14 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
         transform = texture.get('extensions', {}).get('KHR_texture_transform', {})
         return tuple(transform.get('scale', [1.0, 1.0]))
 
+    channels = authored[2] if authored else ()
     parent = _preview_material(tools, destination, *master_key, diffuse, atlas,
-                               receive_decals=receive_decals, phong=specular is not None,
+                               receive_decals=receive_decals,
+                               phong=specular is not None or (directional_atlases and 'specular' in channels),
                                color_uv=uv_scale(pbr.get('baseColorTexture', {})),
-                               normal_uv=uv_scale(source.get('normalTexture', {})), reflection=reflection,
-                               emission=emission)
+                               normal_uv=uv_scale(source.get('normalTexture', {})),
+                               reflection=None if 'diffuse' in channels else reflection,
+                               emission=emission, authored=authored)
     path = f'{destination}/{name}'
     instance = (unreal.load_asset(path) if unreal.EditorAssetLibrary.does_asset_exist(path)
                 else tools.create_asset(name, destination, unreal.MaterialInstanceConstant,
@@ -460,7 +490,7 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
         if texture is not None and not materials.set_material_instance_texture_parameter_value(
                 instance, 'SourceSpecularTexture', texture):
             raise RuntimeError(f'Could not configure UE3 specular texture on {path}')
-    if reflection is not None:
+    if reflection is not None and 'diffuse' not in channels:
         strength, _, texture, separate_mask = reflection
         if not (materials.set_material_instance_scalar_parameter_value(instance, 'SourceReflectionStrength', strength)
                 and materials.set_material_instance_texture_parameter_value(instance, 'SourceReflection', texture)):
@@ -474,13 +504,20 @@ def _instance(tools, destination, name, master_key, original, source, atlas, *,
 
 def _authored_emission(surface_layers, index, build_emission):
     profile = (surface_layers or {}).get(str(index), {})
-    if build_emission is not None and profile.get('kind') == 'emissive' and profile.get('unlit') is False:
-        return index, build_emission
+    kind = profile.get('kind')
+    if build_emission is not None and kind in ('animated_diffuse', 'emissive') and profile.get('unlit') is False:
+        return index, build_emission, kind == 'animated_diffuse'
     return None
 
 
+def _authored_channels(material_channels, index, build_channels):
+    channels = (material_channels or {}).get(str(index))
+    return (index, build_channels, channels) if channels and build_channels is not None else None
+
+
 def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atlas_assets=None,
-                         directional=True, receive_decals=False, surface_layers=None, build_emission=None):
+                         directional=True, receive_decals=False, surface_layers=None, build_emission=None,
+                         material_channels=None, build_channels=None):
     """Apply per-instance lightmaps and return the number of updated placements."""
     if manifest.get('version') != 1:
         raise ValueError('Unsupported Unrealizer baked lighting manifest')
@@ -549,7 +586,8 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
                                            atlas_assets[filename],
                                            directional_atlases=[atlas_assets[file] for file in coefficient_files],
                                            specular=specular, reflection=reflection, receive_decals=receive_decals,
-                                           emission=_authored_emission(surface_layers, source_index, build_emission))
+                                           emission=_authored_emission(surface_layers, source_index, build_emission),
+                                           authored=_authored_channels(material_channels, source_index, build_channels))
             overrides.append((slot, instances[key]))
         if overrides:
             component.modify()
@@ -561,7 +599,8 @@ def apply_baked_lighting(folder, destination, gltf, manifest, components, *, atl
 
 
 def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_assets, *,
-                       specular_manifest=None, receive_decals=False, surface_layers=None, build_emission=None):
+                       specular_manifest=None, receive_decals=False, surface_layers=None, build_emission=None,
+                       material_channels=None, build_channels=None):
     """Render the BSP atlas sections while retaining the original collision body."""
     original = components.get(bsp['source_node'])
     filename = bsp['gltf']
@@ -623,7 +662,8 @@ def apply_bsp_lighting(gltf_path, destination, gltf, bsp, components, atlas_asse
                                  (kind, 1, source.get('doubleSided', False)), material, source,
                                  atlas_assets[atlas_name], directional_atlases=coefficients, normal=normal,
                                  specular=specular, reflection=reflection, receive_decals=receive_decals,
-                                 emission=_authored_emission(surface_layers, source_id, build_emission))
+                                 emission=_authored_emission(surface_layers, source_id, build_emission),
+                                 authored=_authored_channels(material_channels, source_id, build_channels))
             count += 1
         replacement.append(material)
 

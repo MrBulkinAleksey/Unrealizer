@@ -8,6 +8,16 @@
 
 DEFINE_LOG_CATEGORY_STATIC(LogUnrealizerKismet, Log, All);
 
+static void FinishMatineeEvaluation(ALevelSequenceActor* Sequence)
+{
+    if (ULevelSequencePlayer* Player = IsValid(Sequence) ? Sequence->GetSequencePlayer() : nullptr)
+    {
+        // Matinee keeps the last value but stops writing it, allowing another clip to animate the same property.
+        Player->SetCompletionModeOverride(EMovieSceneCompletionModeOverride::ForceKeepState);
+        Player->StopAtCurrentTime();
+    }
+}
+
 AUnrealizerKismetPlayer::AUnrealizerKismetPlayer()
 {
     PrimaryActorTick.bCanEverTick = true;
@@ -22,16 +32,58 @@ void AUnrealizerKismetPlayer::BeginPlay()
         return;
     }
 
+    FlareStates.Reserve(Flares.Num());
+    for (const FUnrealizerKismetFlare& Flare : Flares)
+    {
+        const int32 Index = FlareStates.Add({Flare.bInitiallyActive, Flare.bInitiallyHidden});
+        UpdateFlare(Index);
+    }
+
     Random.GenerateNewSeed();
     State.SetNum(Nodes.Num());
     for (int32 Index = 0; Index < Nodes.Num(); ++Index)
     {
         const FUnrealizerKismetNode& Node = Nodes[Index];
         State[Index].bOpen = Node.bInitiallyOpen;
+        State[Index].SwitchIndices = Node.SwitchIndices;
         if (Node.Kind == EUnrealizerKismetKind::Startup)
         {
             Enqueue({0, Index, TEXT("Out"), ETask::Output});
         }
+    }
+    SetActorTickEnabled(!Pending.IsEmpty());
+}
+
+void AUnrealizerKismetPlayer::Reset()
+{
+    Super::Reset();
+    if (State.IsEmpty() || State.Num() != Nodes.Num()
+        || !Nodes.ContainsByPredicate([](const FUnrealizerKismetNode& Node)
+        {
+            return Node.Kind == EUnrealizerKismetKind::LevelReset;
+        }))
+    {
+        return;
+    }
+
+    Pending.Reset();
+    Floats.Reset();
+    for (int32 Index = 0; Index < Nodes.Num(); ++Index)
+    {
+        const FUnrealizerKismetNode& Node = Nodes[Index];
+        FinishMatineeEvaluation(Node.Sequence);
+        State[Index] = FState{};
+        State[Index].bOpen = Node.bInitiallyOpen;
+        State[Index].SwitchIndices = Node.SwitchIndices;
+        if (Node.Kind == EUnrealizerKismetKind::LevelReset)
+        {
+            Enqueue({Clock, Index, TEXT("Out"), ETask::Output});
+        }
+    }
+    for (int32 Index = 0; Index < Flares.Num(); ++Index)
+    {
+        FlareStates[Index] = {Flares[Index].bInitiallyActive, Flares[Index].bInitiallyHidden};
+        UpdateFlare(Index);
     }
     SetActorTickEnabled(!Pending.IsEmpty());
 }
@@ -79,11 +131,31 @@ void AUnrealizerKismetPlayer::Activate(int32 Index, FName Pin, double At)
             Transport(Index, Pin, At);
             break;
         case EUnrealizerKismetKind::Delay:
-            if (Pin == TEXT("Start") && (!Runtime.bWaiting || Node.bRestartDelay)
-                && FMath::IsFinite(Node.Duration) && Node.Duration >= 0)
+            if (Pin == TEXT("Start") && (!Runtime.bWaiting || Node.bRestartDelay))
             {
-                Runtime.bWaiting = true;
-                Enqueue({At + Node.Duration, Index, TEXT("Finished"), ETask::Output, ++Runtime.Revision});
+                const float Duration = Node.bHasFloatInput ? ReadFloat(Node.FloatInput) : Node.Duration;
+                if (FMath::IsFinite(Duration) && Duration >= 0)
+                {
+                    Runtime.bWaiting = true;
+                    Enqueue({At + Duration, Index, TEXT("Finished"), ETask::Output, ++Runtime.Revision});
+                }
+            }
+            break;
+        case EUnrealizerKismetKind::SetFloat:
+            if (Pin == TEXT("In") && Node.bHasFloatInput)
+            {
+                const float Value = ReadFloat(Node.FloatInput);
+                for (int32 Target : Node.FloatTargets)
+                {
+                    Floats.Add(Target, Value);
+                }
+                Emit(Index, TEXT("Out"), At);
+            }
+            break;
+        case EUnrealizerKismetKind::Switch:
+            if (Pin == TEXT("In"))
+            {
+                ActivateSwitch(Index, At);
             }
             break;
         case EUnrealizerKismetKind::Gate:
@@ -118,9 +190,99 @@ void AUnrealizerKismetPlayer::Activate(int32 Index, FName Pin, double At)
                 }
             }
             break;
+        case EUnrealizerKismetKind::ToggleFlare:
+        case EUnrealizerKismetKind::HideFlare:
+            SetFlareState(Index, Pin, At);
+            break;
         case EUnrealizerKismetKind::Startup:
+        case EUnrealizerKismetKind::LevelReset:
             break;
     }
+}
+
+float AUnrealizerKismetPlayer::ReadFloat(const FUnrealizerKismetFloatInput& Input)
+{
+    if (Input.Variable > 0)
+    {
+        const float* Value = Floats.Find(Input.Variable);
+        return Value ? *Value : Input.Min;
+    }
+    return Input.Min == Input.Max ? Input.Min : Random.FRandRange(Input.Min, Input.Max);
+}
+
+void AUnrealizerKismetPlayer::ActivateSwitch(int32 Index, double At)
+{
+    const FUnrealizerKismetNode& Node = Nodes[Index];
+    FState& Runtime = State[Index];
+    const int32 Count = Node.Outputs.Num();
+    if (Count == 0)
+    {
+        return;
+    }
+    TSet<int32> Selected;
+    for (int32& Entry : Runtime.SwitchIndices)
+    {
+        if (Entry > 0 && Entry <= Count && Node.Outputs[Entry - 1].bEnabled
+            && !Runtime.DisabledOutputs.Contains(Entry - 1))
+        {
+            Selected.Add(Entry - 1);
+        }
+        if (Node.SwitchIncrement != 0)
+        {
+            const int64 Next = static_cast<int64>(Entry) + Node.SwitchIncrement;
+            Entry = Node.bSwitchLooping
+                ? static_cast<int32>(1 + (Next - 1) % Count)
+                : static_cast<int32>(FMath::Clamp<int64>(Next, MIN_int32, MAX_int32));
+        }
+    }
+    for (int32 Slot = 0; Slot < Count; ++Slot)
+    {
+        if (Selected.Contains(Slot))
+        {
+            Emit(Index, Node.Outputs[Slot], At);
+            if (Node.bSwitchDisableAfterUse)
+            {
+                Runtime.DisabledOutputs.Add(Slot);
+            }
+        }
+    }
+}
+
+void AUnrealizerKismetPlayer::UpdateFlare(int32 Index)
+{
+    const FFlareState& StateForFlare = FlareStates[Index];
+    const bool bHidden = StateForFlare.bHidden || !StateForFlare.bActive;
+    for (AActor* Element : Flares[Index].Actors)
+    {
+        if (IsValid(Element))
+        {
+            Element->SetActorHiddenInGame(bHidden);
+        }
+    }
+}
+
+void AUnrealizerKismetPlayer::SetFlareState(int32 NodeIndex, FName Pin, double At)
+{
+    const FUnrealizerKismetNode& Node = Nodes[NodeIndex];
+    const bool bChangeHidden = Node.Kind == EUnrealizerKismetKind::HideFlare;
+    const bool bToggle = Pin == TEXT("Toggle");
+    const bool bSet = Pin == (bChangeHidden ? TEXT("Hide") : TEXT("Turn On"));
+    const bool bReset = Pin == (bChangeHidden ? TEXT("UnHide") : TEXT("Turn Off"));
+    if (!bToggle && !bSet && !bReset)
+    {
+        return;
+    }
+    for (const int32 Index : Node.FlareTargets)
+    {
+        if (FlareStates.IsValidIndex(Index))
+        {
+            FFlareState& Flare = FlareStates[Index];
+            bool& Flag = bChangeHidden ? Flare.bHidden : Flare.bActive;
+            Flag = bToggle ? !Flag : bSet;
+            UpdateFlare(Index);
+        }
+    }
+    Emit(NodeIndex, TEXT("Out"), At);
 }
 
 void AUnrealizerKismetPlayer::Evaluate(int32 Index, double At)
@@ -195,6 +357,10 @@ void AUnrealizerKismetPlayer::Transport(int32 Index, FName Pin, double At)
         Evaluate(Index, At);
         SchedulePlayback(Index, At, Pin == TEXT("Play") && Runtime.Position == 0);
     }
+    else
+    {
+        FinishMatineeEvaluation(Node.Sequence);
+    }
 }
 
 void AUnrealizerKismetPlayer::SchedulePlayback(int32 Index, double At, bool bIncludeCurrent)
@@ -250,6 +416,7 @@ void AUnrealizerKismetPlayer::Tick(float DeltaSeconds)
                 else
                 {
                     Runtime.Direction = 0;
+                    FinishMatineeEvaluation(Nodes[Task.Node].Sequence);
                 }
             }
         }

@@ -94,15 +94,57 @@ fn period(program: &Program, axis: usize) -> Option<f32> {
 fn eval(expr: &Expr, samples: &[[f32; 4]], constants: &[[f32; 4]]) -> [f32; 4] {
     let both = |a, b| (eval(a, samples, constants), eval(b, samples, constants));
     match expr {
-        Expr::Constant(value) => *value,
+        Expr::Constant(value) | Expr::Vector(value, _) => *value,
         Expr::Parameter(i) => constants[*i],
         Expr::Sample(i) => samples[*i],
         Expr::VertexColor
+        | Expr::ParticleColor
         | Expr::Time
-        | Expr::Fresnel(_)
-        | Expr::OneMinus(_)
-        | Expr::Power(_, _) => {
+        | Expr::RealTime
+        | Expr::LightVector
+        | Expr::LensFlare(_)
+        | Expr::TangentView
+        | Expr::Reflection
+        | Expr::ScreenPosition
+        | Expr::PixelDepth
+        | Expr::SceneDepth(_, _)
+        | Expr::SceneColor(_)
+        | Expr::TextureCoordinates(_, _)
+        | Expr::UnmirroredCoordinates(_, _, _)
+        | Expr::Transform(_, _)
+        | Expr::Unproject(_)
+        | Expr::Dot(_, _)
+        | Expr::DepthBiasedAlpha(_, _, _)
+        | Expr::DepthBiasedBlend(_, _, _, _, _)
+        | Expr::Sine(_, _)
+        | Expr::Cosine(_, _)
+        | Expr::Fresnel(_, _) => {
             unreachable!("native material operation in a static layer")
+        }
+        Expr::Abs(a) => eval(a, samples, constants).map(f32::abs),
+        Expr::Ceil(a) => eval(a, samples, constants).map(f32::ceil),
+        Expr::Floor(a) => eval(a, samples, constants).map(f32::floor),
+        Expr::Normalize(a, width) => {
+            let value = eval(a, samples, constants);
+            let length = value[..*width].iter().map(|v| v * v).sum::<f32>().sqrt();
+            value.map(|v| if length > 0.000001 { v / length } else { 0.0 })
+        }
+        Expr::Sqrt(a) => eval(a, samples, constants).map(|v| v.max(0.0).sqrt()),
+        Expr::OneMinus(a) => eval(a, samples, constants).map(|v| 1.0 - v),
+        Expr::Power(a, b) => {
+            let (a, b) = both(a, b);
+            std::array::from_fn(|i| a[i].abs().max(1.0e-8).powf(b[i]))
+        }
+        Expr::Divide(a, b) => {
+            let (a, b) = both(a, b);
+            std::array::from_fn(|i| if b[i] == 0.0 { 0.0 } else { a[i] / b[i] })
+        }
+        Expr::Append(a, na, b, nb) => {
+            let (a, b) = both(a, b);
+            let mut out = [0.0; 4];
+            out[..*na].copy_from_slice(&a[..*na]);
+            out[*na..*na + *nb].copy_from_slice(&b[..*nb]);
+            out
         }
         Expr::Swizzle(expr, channels) => {
             let value = eval(expr, samples, constants);

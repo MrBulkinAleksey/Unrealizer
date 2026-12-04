@@ -17,7 +17,7 @@ use crate::assets::{level, ue1};
 use crate::error::{ParseError, Result};
 use crate::ir::fidelity::FidelityReport;
 use crate::ir::level::poly_flags;
-use crate::ir::material::{translate_legacy_to_pbr, IrMaterial};
+use crate::ir::material::{translate_legacy_to_pbr, BlendMode, IrMaterial};
 use crate::ir::{IrActor, IrBspPoly, IrLevel, IrMeshSection, IrSkeletalMesh, IrTexture, IrVertex};
 use crate::package::{EngineGeneration, ObjectRef, Package};
 
@@ -129,6 +129,7 @@ pub struct MapClosure {
     /// Meshes drawn by actors (frame 0 / bind pose), sections indexing the
     /// shared slot lists.
     pub placed_meshes: Vec<IrSkeletalMesh>,
+    pub particle_meshes: Vec<IrSkeletalMesh>,
     /// UE3 collision per placed mesh, in mesh space.
     pub placed_collision: Option<Vec<PlacedMeshCollision>>,
     pub baked_lighting: Option<MapBakedLighting>,
@@ -137,6 +138,7 @@ pub struct MapClosure {
     pub light_beams: HashMap<usize, MapLightBeam>,
     pub fog_sheets: HashMap<usize, MapFogSheet>,
     pub surface_layers: HashMap<usize, MapSurfaceLayer>,
+    pub material_channels: HashMap<usize, Vec<(&'static str, MapEmissiveGraph)>>,
     pub liquids: MapLiquids,
     /// Actors with the index of the placed mesh each one draws.
     pub actors: Vec<(IrActor, Option<usize>)>,
@@ -157,7 +159,7 @@ pub struct LayeredUvs {
 }
 
 struct LayeredMaterial {
-    color: IrTexture,
+    color: Option<IrTexture>,
     normal: Option<IrTexture>,
     uvs: LayeredUvs,
     view_offset: bool,
@@ -209,12 +211,16 @@ pub enum MapSurfaceLayer {
 
 pub struct MapEmissiveGraph {
     pub expression: serde_json::Value,
+    pub diffuse: bool,
     pub opacity: Option<serde_json::Value>,
+    pub distortion: Option<serde_json::Value>,
     pub uses_vertex_color: bool,
     pub parameters: Vec<MapEmissiveParameter>,
     pub samples: Vec<MapEmissiveSample>,
     pub two_sided: bool,
     pub unlit: bool,
+    pub blend: BlendMode,
+    pub alpha_cutoff: Option<f32>,
 }
 
 #[derive(serde::Serialize)]
@@ -227,12 +233,19 @@ pub struct MapEmissiveParameter {
 }
 
 pub struct MapEmissiveSample {
-    pub texture: IrTexture,
+    pub texture: MapGraphTexture,
     pub address: [&'static str; 2],
     pub tiling: [f32; 2],
     pub offset: [f32; 2],
     pub parameter: Option<String>,
     pub coordinates: Option<serde_json::Value>,
+    pub signed_rgb: bool,
+    pub particle_sub_uv: bool,
+}
+
+pub enum MapGraphTexture {
+    Image(IrTexture),
+    Cube(Box<MapGlassReflection>),
 }
 
 pub enum MapGlassDistortion {
@@ -1024,6 +1037,7 @@ pub fn load_map(
         world,
         terrains,
         placed_meshes,
+        particle_meshes: Vec::new(),
         placed_collision: None,
         baked_lighting: None,
         baked_specular: HashMap::new(),
@@ -1031,6 +1045,7 @@ pub fn load_map(
         light_beams: HashMap::new(),
         fog_sheets: HashMap::new(),
         surface_layers: HashMap::new(),
+        material_channels: HashMap::new(),
         liquids: MapLiquids::default(),
         actors,
         materials: slots.materials,
@@ -1073,6 +1088,7 @@ pub fn load_linear_map(
         world,
         terrains: Vec::new(),
         placed_meshes: Vec::new(),
+        particle_meshes: Vec::new(),
         placed_collision: None,
         baked_lighting: None,
         baked_specular: HashMap::new(),
@@ -1080,6 +1096,7 @@ pub fn load_linear_map(
         light_beams: HashMap::new(),
         fog_sheets: HashMap::new(),
         surface_layers: HashMap::new(),
+        material_channels: HashMap::new(),
         liquids: MapLiquids::default(),
         actors: Vec::new(),
         materials: slots.materials,
@@ -1104,6 +1121,7 @@ struct Ue3SlotTable {
     light_beams: HashMap<usize, MapLightBeam>,
     fog_sheets: HashMap<usize, MapFogSheet>,
     surface_layers: HashMap<usize, MapSurfaceLayer>,
+    material_channels: HashMap<usize, Vec<(&'static str, MapEmissiveGraph)>>,
     status: Vec<(String, bool)>,
 }
 
@@ -1153,12 +1171,32 @@ impl Ue3SlotTable {
             .map(|(p, _)| p)
             .unwrap_or(map.0);
         let fallback_name = crate::assets::common::object_name(ctx_pkg, mat_ref);
+        let slot = self.materials.len();
+        if let ObjectRef::Import(index) = mat_ref {
+            if import_path(ctx_pkg, index).is_some_and(|(package, name)| {
+                package.eq_ignore_ascii_case("EngineMaterials")
+                    && name.eq_ignore_ascii_case("RemoveSurfaceMaterial")
+            }) {
+                // Preserve the triangles for imports that use the mesh for
+                // collision, but make this source editor marker invisible.
+                let mut material = IrMaterial::new(format!("RemoveSurfaceMaterial_{slot}"));
+                material.source_name = fallback_name;
+                material.blend_mode = BlendMode::Masked;
+                material.base_color_tint[3] = 0.0;
+                material.opacity_mask = true;
+                material.note("source removes the surface from rendering");
+                self.materials.push(Some(material));
+                self.textures.push(None);
+                self.normal_textures.push(None);
+                self.index.insert(key, slot);
+                return slot;
+            }
+        }
         let Ue3TextureLookup {
             name: tex_name,
             texture: mut resolved,
             ..
         } = ue3_texture_in(ctx, mat_ref, map, search, Channel::Diffuse);
-        let slot = self.materials.len();
         if let Some(tex) = resolved.as_mut() {
             tex.name = self.unique_name(&tex.name, slot);
         }
@@ -1180,8 +1218,13 @@ impl Ue3SlotTable {
             glass_reflection,
             light_beam,
             emissive,
+            native_channels,
         }) = ue3_material_surface(ctx, mat_ref, map, search, slot)
         {
+            if !native_channels.is_empty() {
+                self.material_channels.insert(slot, native_channels);
+                mat.note("source material inputs supplied as UE editor graphs");
+            }
             if let Some(specular) = specular.as_mut() {
                 if let Some(texture) = specular.texture.as_mut() {
                     let name = format!("ue3_spec_{slot}_{}", texture.name);
@@ -1202,7 +1245,9 @@ impl Ue3SlotTable {
                 self.baked_specular.insert(slot, specular);
             }
             if let Some(layered) = layered {
-                resolved = Some(layered.color);
+                if let Some(color) = layered.color {
+                    resolved = Some(color);
+                }
                 if let Some(normal) = layered.normal {
                     self.layered_normals.insert(slot, normal);
                 }
@@ -1221,9 +1266,14 @@ impl Ue3SlotTable {
             }
             if let Some(graph) = emissive {
                 mat.uses_vertex_color = graph.uses_vertex_color;
+                let note = if graph.diffuse {
+                    "source animated diffuse graph supplied to the UE importer"
+                } else {
+                    "source HDR emissive graph supplied to the UE importer"
+                };
                 self.surface_layers
                     .insert(slot, MapSurfaceLayer::Emissive(Box::new(graph)));
-                mat.note("source HDR emissive graph supplied to the UE importer");
+                mat.note(note);
             }
             let mut decode =
                 |r| decode_ue3_texture_ref(owner.as_deref(), ObjectRef::from_raw(r), map, search).1;
@@ -1365,8 +1415,6 @@ fn read_glass_reflection(
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
 ) -> Option<MapGlassReflection> {
-    use crate::assets::ue3::texture::cube_faces;
-
     let (context, reference) = resolve_texture_parameter(
         owner,
         source.reference,
@@ -1375,10 +1423,22 @@ fn read_glass_reflection(
         map,
         search,
     );
+    let mut cube = read_texture_cube(context, reference, map, search)?;
+    cube.direction_scale = source.direction_scale;
+    cube.gain = source.gain;
+    Some(cube)
+}
+
+fn read_texture_cube(
+    context: Option<&str>,
+    reference: i32,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<MapGlassReflection> {
     let asset_key = locate(context, ObjectRef::from_raw(reference), map, search)?;
     let (owner, index) = &asset_key;
     let (pkg, data) = package_in(owner.as_deref(), map, search)?;
-    let textures = cube_faces(data, pkg, *index)?
+    let textures = crate::assets::ue3::texture::cube_faces(data, pkg, *index)?
         .into_iter()
         .map(|r| decode_ue3_texture_ref(owner.as_deref(), r, map, search).1)
         .collect::<Option<Vec<_>>>()?;
@@ -1409,8 +1469,8 @@ fn read_glass_reflection(
         asset_key,
         faces,
         srgb,
-        direction_scale: source.direction_scale,
-        gain: source.gain,
+        direction_scale: [1.0; 3],
+        gain: 1.0,
     })
 }
 
@@ -1454,30 +1514,57 @@ fn bind_layer_samples<'a>(
 
 fn read_emissive_graph(
     mut program: crate::assets::ue3::material::layers::Program,
-    two_sided: bool,
-    unlit: bool,
+    surface: &crate::assets::ue3::material::Surface,
     owner: Option<&str>,
     instances: &[(Option<String>, i32)],
     map: (&Package, &[u8]),
     search: &mut PackageSearch,
 ) -> Option<MapEmissiveGraph> {
-    // Instance static permutations are not resolved by the material graph parser.
-    if program.uses_static_switch && !instances.is_empty() {
-        return None;
-    }
     let bound = bind_layer_samples(&mut program, owner, instances, map, search);
     let samples = program
         .samples
         .iter()
         .zip(bound)
         .map(|(sample, (package, reference))| {
-            let (texture, address) = addressed_texture(package, reference, map, search)?;
+            let mut signed_rgb = false;
+            let (texture, address) = if let Some((image, address)) =
+                addressed_texture(package, reference, map, search)
+            {
+                let reference = ObjectRef::from_raw(reference);
+                signed_rgb = locate(package, reference, map, search)
+                    .and_then(|(owner, index)| {
+                        let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+                        crate::assets::ue3::texture::has_signed_rgb(data, pkg, index)
+                    })
+                    .unwrap_or(false);
+                let image = if signed_rgb {
+                    let mut converted = image.to_unreal_normal()?;
+                    for (dst, src) in converted
+                        .mips
+                        .first_mut()?
+                        .pixels
+                        .chunks_exact_mut(4)
+                        .zip(image.base()?.pixels.chunks_exact(4))
+                    {
+                        dst[3] = src[3];
+                    }
+                    converted
+                } else {
+                    image
+                };
+                (MapGraphTexture::Image(image), address)
+            } else {
+                let cube = read_texture_cube(package, reference, map, search)?;
+                (MapGraphTexture::Cube(Box::new(cube)), ["clamp"; 2])
+            };
             Some(MapEmissiveSample {
                 texture,
                 address,
                 tiling: sample.tiling,
                 offset: sample.offset,
                 parameter: sample.name.clone(),
+                signed_rgb,
+                particle_sub_uv: sample.particle_sub_uv,
                 coordinates: sample
                     .coordinates
                     .as_ref()
@@ -1514,8 +1601,15 @@ fn read_emissive_graph(
         .collect();
     Some(MapEmissiveGraph {
         expression,
+        diffuse: program.diffuse,
         opacity: program
             .opacity
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .ok()?,
+        distortion: program
+            .distortion
             .as_ref()
             .map(serde_json::to_value)
             .transpose()
@@ -1523,8 +1617,10 @@ fn read_emissive_graph(
         uses_vertex_color: program.uses_vertex_color,
         parameters,
         samples,
-        two_sided,
-        unlit,
+        two_sided: surface.two_sided,
+        unlit: surface.unlit,
+        blend: surface.blend,
+        alpha_cutoff: surface.alpha_cutoff,
     })
 }
 
@@ -1571,6 +1667,7 @@ struct ResolvedSurface {
     glass_reflection: Option<MapGlassReflection>,
     light_beam: Option<MapLightBeam>,
     emissive: Option<MapEmissiveGraph>,
+    native_channels: Vec<(&'static str, MapEmissiveGraph)>,
 }
 
 fn ue3_material_surface(
@@ -1580,14 +1677,18 @@ fn ue3_material_surface(
     search: &mut PackageSearch,
     slot: usize,
 ) -> Option<ResolvedSurface> {
-    use crate::assets::ue3::material::{apply_beam_overrides, surface_source, SurfaceSource};
+    use crate::assets::ue3::material::{
+        apply_beam_overrides, static_parameters, surface_source, SurfaceSource,
+    };
 
     let mut ctx = ctx.map(str::to_string);
     let mut instances: Vec<(Option<String>, i32)> = Vec::new();
+    let mut static_values = Some(static_parameters::StaticParameters::default());
     for _ in 0..8 {
         let (owner, index) = locate(ctx.as_deref(), reference, map, search)?;
         let (pkg, data) = package_in(owner.as_deref(), map, search)?;
-        match surface_source(pkg, data, index as i32 + 1)? {
+        let reference_index = index as i32 + 1;
+        match surface_source(pkg, data, reference_index, static_values.as_ref())? {
             SurfaceSource::Material(mut surface) => {
                 let light_beam = surface.beam.as_mut().and_then(|beam| {
                     for (package, index) in instances.iter().rev() {
@@ -1617,23 +1718,39 @@ fn ue3_material_surface(
                         );
                         let textures = inputs
                             .into_iter()
-                            .map(|(package, r)| {
-                                decode_ue3_texture_ref(package, ObjectRef::from_raw(r), map, search)
-                                    .1
+                            .zip(&mut program.samples)
+                            .map(|((package, r), sample)| {
+                                let reference = ObjectRef::from_raw(r);
+                                if sample.normal {
+                                    if let Some(signed) = locate(package, reference, map, search)
+                                        .and_then(|(owner, index)| {
+                                            let (pkg, data) =
+                                                package_in(owner.as_deref(), map, search)?;
+                                            crate::assets::ue3::texture::has_signed_rgb(
+                                                data, pkg, index,
+                                            )
+                                        })
+                                    {
+                                        sample.normal = signed;
+                                    }
+                                }
+                                decode_ue3_texture_ref(package, reference, map, search).1
                             })
                             .collect::<Option<Vec<_>>>()?;
                         surface_profiles::bake_layers(&program, textures, name, normal)
                     };
-                    let mixes = layers.color.mixes;
-                    let view_offset = layers.color.view_offset
+                    let mixes = layers.color.as_ref().map_or(0, |p| p.mixes);
+                    let view_offset = layers.color.as_ref().is_some_and(|p| p.view_offset)
                         || layers.normal.as_ref().is_some_and(|p| p.view_offset);
-                    let (color, color_uv) =
-                        bake(layers.color, format!("ue3_layers_{slot}_D"), false)?;
+                    let (color, color_uv) = layers
+                        .color
+                        .and_then(|p| bake(p, format!("ue3_layers_{slot}_D"), false))
+                        .map_or((None, [1.0; 2]), |(color, uv)| (Some(color), uv));
                     let (normal, normal_uv) = layers
                         .normal
                         .and_then(|p| bake(p, format!("ue3_layers_{slot}_N"), true))
                         .map_or((None, None), |(normal, uv)| (Some(normal), Some(uv)));
-                    Some(LayeredMaterial {
+                    (color.is_some() || normal.is_some()).then_some(LayeredMaterial {
                         color,
                         normal,
                         view_offset,
@@ -1679,14 +1796,27 @@ fn ue3_material_surface(
                 let emissive = surface.emissive.take().and_then(|program| {
                     read_emissive_graph(
                         program,
-                        surface.two_sided,
-                        surface.unlit,
+                        &surface,
                         owner.as_deref(),
                         &instances,
                         map,
                         search,
                     )
                 });
+                let native_channels = std::mem::take(&mut surface.native_channels)
+                    .into_iter()
+                    .filter_map(|(channel, program)| {
+                        read_emissive_graph(
+                            program,
+                            &surface,
+                            owner.as_deref(),
+                            &instances,
+                            map,
+                            search,
+                        )
+                        .map(|graph| (channel, graph))
+                    })
+                    .collect();
                 let specular = surface.specular.take().and_then(|mut source| {
                     let mut sample = source
                         .texture
@@ -1730,10 +1860,19 @@ fn ue3_material_surface(
                     glass_reflection,
                     light_beam,
                     emissive,
+                    native_channels,
                 });
             }
             SurfaceSource::Parent(parent) => {
-                instances.push((owner.clone(), index as i32 + 1));
+                static_values = static_values.and_then(|mut values| {
+                    values.inherit(static_parameters::read_instance(
+                        pkg,
+                        data,
+                        reference_index,
+                    )?);
+                    Some(values)
+                });
+                instances.push((owner.clone(), reference_index));
                 ctx = owner;
                 reference = ObjectRef::from_raw(parent);
             }
@@ -2291,13 +2430,14 @@ fn build_ue3_terrains(
 fn load_ue3_placed_mesh(
     pkg: &Package,
     data: &[u8],
+    mesh_owner: Option<&str>,
     mesh_ref: ObjectRef,
     overrides: &[(u32, ObjectRef)],
     search: &mut PackageSearch,
     slots: &mut Ue3SlotTable,
 ) -> Option<(IrSkeletalMesh, PlacedMeshCollision, usize)> {
     let map = (pkg, data);
-    let (owner, index) = locate(None, mesh_ref, map, search)?;
+    let (owner, index) = locate(mesh_owner, mesh_ref, map, search)?;
     let (owner_pkg, owner_data) = package_in(owner.as_deref(), map, search)?;
     let export = owner_pkg.exports.get(index)?;
     if !export_class_name(owner_pkg, export).eq_ignore_ascii_case("StaticMesh") {
@@ -2399,6 +2539,7 @@ fn load_ue3_map(
                     let (mesh, collision, lightmap_uv) = load_ue3_placed_mesh(
                         pkg,
                         data,
+                        None,
                         mesh_ref,
                         &actor.skins,
                         search,
@@ -2522,6 +2663,113 @@ fn load_ue3_map(
         let slot = slots.slot(None, decal.material_ref, (pkg, data), search);
         decal.material_slot = Some(slot);
     }
+    let mut particle_meshes = Vec::new();
+    let mut particle_mesh_indices = HashMap::new();
+    for actor in &mut level.map_actors {
+        let Some(template) = actor.particle_template_ref else {
+            continue;
+        };
+        let Some((settings, emitters)) = particle_emitters(template, (pkg, data), search) else {
+            continue;
+        };
+        actor.particle_settings = Some(settings);
+        actor.particle_emitter_count = Some(emitters.len());
+        for (emitter, lods) in emitters.into_iter().enumerate() {
+            let mut profiles = Vec::with_capacity(lods.len());
+            for (lod_index, lod) in lods.into_iter().enumerate() {
+                let Some(ParticleLod { mut profile, material: (owner, reference), mesh: mesh_emitter, mesh_materials }) = lod else {
+                    profiles.push(None);
+                    continue;
+                };
+                let required_material = (!reference.is_null())
+                    .then(|| slots.slot(owner.as_deref(), reference, (pkg, data), search));
+                if let Some(slot) = required_material {
+                    if matches!(
+                        slots.surface_layers.get(&slot),
+                        Some(MapSurfaceLayer::Emissive(_))
+                    ) {
+                        profile.material_slot = Some(slot);
+                        if lod_index == 0 {
+                            actor.particle_materials.push((emitter, slot));
+                        }
+                    } else if slots.textures[slot].is_some() {
+                        profile.material_slot = Some(slot);
+                    }
+                }
+                if let Some((mesh_owner, source_mesh)) = mesh_emitter {
+                    let key = (mesh_owner.clone(), source_mesh.mesh.to_raw());
+                    if let Some(index) = *particle_mesh_indices.entry(key).or_insert_with(|| {
+                        let (mesh, _, _) = load_ue3_placed_mesh(
+                            pkg,
+                            data,
+                            mesh_owner.as_deref(),
+                            source_mesh.mesh,
+                            &[],
+                            search,
+                            &mut slots,
+                        )?;
+                        particle_meshes.push(mesh);
+                        Some(particle_meshes.len() - 1)
+                    }) {
+                        profile.mesh = Some(index);
+                        profile.mesh_alignment = source_mesh.alignment;
+                        let sections = &particle_meshes[index].sections;
+                        let visible_sections = sections.iter().enumerate()
+                            .filter(|(_, section)| section.index_count > 0);
+                        let material_count = visible_sections.clone().count();
+                        for (section_index, section) in visible_sections {
+                            let override_slot = mesh_materials.as_ref().and_then(|(owner, materials)| {
+                                let reference = *materials.get(section_index)?;
+                                (!reference.is_null()).then(|| {
+                                    slots.slot(owner.as_deref(), reference, (pkg, data), search)
+                                })
+                            });
+                            let required_slot = source_mesh.override_material
+                                .then_some(required_material).flatten();
+                            if let Some(slot) = override_slot.or(required_slot).or_else(|| {
+                                usize::try_from(section.material_index).ok()
+                            }).filter(|&slot| slot < slots.materials.len()) {
+                                profile.mesh_section_materials.push(slot);
+                            }
+                        }
+                        profile.requires_template |= source_mesh.requires_template
+                            || profile.mesh_section_materials.is_empty()
+                            || profile.mesh_section_materials.len() != material_count;
+                    } else {
+                        profile.requires_template = true;
+                    }
+                }
+                profiles.push(Some(profile));
+            }
+            actor.particle_lods.push(profiles);
+        }
+    }
+    for actor in &mut level.map_actors {
+        let Some(reference) = actor.lens_flare_component else {
+            continue;
+        };
+        let Some((mut flare, owner, refs)) = read_lens_flare(reference, (pkg, data), search) else {
+            continue;
+        };
+        for (element, materials) in flare.elements.iter_mut().zip(refs) {
+            element.material_slots = materials
+                .into_iter()
+                .map(|reference| {
+                    if reference.is_null() {
+                        return None;
+                    }
+                    let slot = slots.slot(owner.as_deref(), reference, (pkg, data), search);
+                    matches!(
+                        slots.surface_layers.get(&slot),
+                        Some(MapSurfaceLayer::Emissive(_))
+                    )
+                    .then_some(slot)
+                })
+                .collect();
+        }
+        flare.initially_hidden = actor.lens_flare_hidden;
+        actor.lens_flare = Some(flare);
+    }
     let texture_animations = vec![None; slots.materials.len()];
     let liquids = liquids::collect((pkg, data), search, &slots.materials, &level.map_actors);
     let mut matinee = crate::assets::ue3::matinee::clips(
@@ -2541,35 +2789,60 @@ fn load_ue3_map(
         for track in &mut clip.scales {
             track.draw_scale = draw_scales[&track.actor];
         }
-        clip.scalars.retain_mut(|scalar| {
-            let slot = slots.index.get(&(None, scalar.instance as i32));
-            let graph = slot.and_then(|slot| slots.surface_layers.get(slot));
-            if let (Some(slot), Some(MapSurfaceLayer::Emissive(graph))) = (slot, graph) {
-                if graph
-                    .parameters
-                    .iter()
-                    .any(|p| p.name == scalar.parameter && !p.vector)
-                {
-                    scalar.material_slot = *slot;
-                    return true;
-                }
-            }
-            clip.unsupported_tracks += 1;
+        let material_slot = |instance: u32, parameter: &str, vector| {
+            let &slot = slots.index.get(&(None, instance as i32))?;
+            let layer = slots.surface_layers.get(&slot).and_then(|layer| match layer {
+                MapSurfaceLayer::Emissive(graph) => Some(graph.as_ref()),
+                _ => None,
+            });
+            let channels = slots.material_channels.get(&slot).into_iter().flatten();
+            layer.into_iter()
+                .chain(channels.map(|(_, graph)| graph))
+                .any(|graph| graph.parameters.iter().any(|p| p.name == parameter && p.vector == vector))
+                .then_some(slot)
+        };
+        let before = clip.scalars.len() + clip.vectors.len();
+        clip.scalars.retain_mut(|track| {
+            let Some(slot) = material_slot(track.instance, &track.parameter, false) else {
+                return false;
+            };
+            track.material_slot = slot;
+            true
+        });
+        clip.vectors.retain_mut(|track| {
+            let Some(slot) = material_slot(track.instance, &track.parameter, true) else {
+                return false;
+            };
+            track.material_slot = slot;
+            true
+        });
+        let lost = before - clip.scalars.len() - clip.vectors.len();
+        if lost > 0 {
+            clip.unsupported_tracks += lost;
             clip.start_on_load = false;
             clip.preview_delays = None;
-            false
-        });
+        }
     }
-    matinee.retain(|clip| {
-        !clip.moves.is_empty() || !clip.scales.is_empty() || !clip.scalars.is_empty()
-    });
+    matinee.retain(crate::assets::ue3::matinee::Clip::has_tracks);
     if !matinee.is_empty() {
         report.preserve(format!(
-            "{} Matinee clips with mesh or material tracks",
+            "{} Matinee clips with actor, material, or event tracks",
             matinee.len()
         ));
     }
-    let kismet = crate::assets::ue3::kismet::graph(pkg, data, &matinee);
+    let flare_targets = level
+        .map_actors
+        .iter()
+        .filter_map(|actor| {
+            let flare = actor.lens_flare.as_ref()?;
+            flare
+                .elements
+                .iter()
+                .any(|e| e.material_slots.iter().any(Option::is_some))
+                .then_some(actor.id)
+        })
+        .collect();
+    let kismet = crate::assets::ue3::kismet::graph(pkg, data, &matinee, &flare_targets);
     let ambient = load_ambient(pkg, data, search, &level.map_actors);
     Ok(MapClosure {
         ambient,
@@ -2579,6 +2852,7 @@ fn load_ue3_map(
         world,
         terrains,
         placed_meshes,
+        particle_meshes,
         placed_collision: Some(placed_collision),
         baked_lighting,
         baked_specular: slots.baked_specular,
@@ -2586,6 +2860,7 @@ fn load_ue3_map(
         light_beams: slots.light_beams,
         fog_sheets: slots.fog_sheets,
         surface_layers: slots.surface_layers,
+        material_channels: slots.material_channels,
         liquids,
         actors,
         materials: slots.materials,
@@ -3470,6 +3745,173 @@ fn package_in<'a>(
     }
 }
 
+type LensFlareAsset = (
+    crate::ir::level::IrLensFlare,
+    Option<String>,
+    Vec<Vec<ObjectRef>>,
+);
+
+fn read_lens_flare(
+    reference: ObjectRef,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<LensFlareAsset> {
+    use crate::assets::ue3::lens_flare;
+    let (owner, index) = locate(None, reference, map, search)?;
+    let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+    let component = lens_flare::component(pkg, data, index)?;
+    let (owner, index) = locate(owner.as_deref(), component.template, map, search)?;
+    let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+    let (flare, materials) = lens_flare::template(pkg, data, index, component)?;
+    Some((flare, owner, materials))
+}
+
+struct ParticleLod {
+    profile: crate::ir::level::IrParticleLod,
+    material: (Option<String>, ObjectRef),
+    mesh: Option<(Option<String>, crate::assets::ue3::particle::MeshEmitter)>,
+    mesh_materials: Option<(Option<String>, Vec<ObjectRef>)>,
+}
+
+fn particle_emitters(
+    template: ObjectRef,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<(
+    crate::ir::level::IrParticleSettings,
+    Vec<Vec<Option<ParticleLod>>>,
+)> {
+    use crate::assets::ue3::particle;
+
+    let (owner, index) = locate(None, template, map, search)?;
+    let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+    let emitters = particle_references(pkg, data, index, "Emitters")?;
+    let settings = particle::system_settings(pkg, data, index)?;
+    let mut profiles = Vec::with_capacity(emitters.len());
+    for reference in emitters {
+        let lods = locate(owner.as_deref(), reference, map, search)
+            .and_then(|(owner, index)| {
+                let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+                let name = particle::emitter_name(pkg, data, index);
+                Some((owner, name, particle_references(pkg, data, index, "LODLevels")?))
+            })
+            .map(|(owner, name, lods)| {
+                lods.into_iter()
+                    .map(|lod| {
+                        let mut lod = particle_lod(owner.as_deref(), lod, map, search)?;
+                        lod.profile.emitter_name = name.clone();
+                        Some(lod)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        profiles.push(lods);
+    }
+    Some((settings, profiles))
+}
+
+fn particle_lod(
+    owner: Option<&str>,
+    reference: ObjectRef,
+    map: (&Package, &[u8]),
+    search: &mut PackageSearch,
+) -> Option<ParticleLod> {
+    use crate::assets::ue3::particle;
+
+    let (lod_owner, index) = locate(owner, reference, map, search)?;
+    let (pkg, data) = package_in(lod_owner.as_deref(), map, search)?;
+    let fields = particle::fields(pkg, data, index)?;
+    let enabled = !fields
+        .iter()
+        .any(|(tag, _)| tag.name == "bEnabled" && !tag.bool_value);
+    let modules = particle_references(pkg, data, index, "Modules").unwrap_or_default();
+    let spawn = particle_references(pkg, data, index, "SpawnModule").unwrap_or_default();
+    let type_data = particle_references(pkg, data, index, "TypeDataModule")
+        .and_then(|refs| refs.into_iter().find(|r| !r.is_null()));
+    let required = particle_references(pkg, data, index, "RequiredModule")?;
+    let typed_mesh = type_data.and_then(|reference| {
+        let (owner, index) = locate(lod_owner.as_deref(), reference, map, search)?;
+        let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+        Some((owner, particle::mesh_emitter(pkg, data, index)?))
+    });
+    let (required_owner, index) = locate(lod_owner.as_deref(), *required.first()?, map, search)?;
+    let (pkg, data) = package_in(required_owner.as_deref(), map, search)?;
+    let mut profile = particle::required(pkg, data, index, enabled)?;
+    let material = particle_references(pkg, data, index, "Material")
+        .and_then(|references| references.first().copied())
+        .unwrap_or(ObjectRef::Null);
+    if let Some(reference) = type_data.filter(|_| typed_mesh.is_none()) {
+        if let Some((owner, index)) = locate(lod_owner.as_deref(), reference, map, search) {
+            let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+            profile.beam = particle::beam_type_data(pkg, data, index);
+            profile.trail = particle::trail_type_data(pkg, data, index);
+            if profile.beam.is_none() && profile.trail.is_none() {
+                profile.unsupported_modules.push(crate::assets::common::export_class_name(
+                    pkg, pkg.exports.get(index)?,
+                ));
+            }
+        }
+        profile.requires_template |= profile.beam.is_none() && profile.trail.is_none();
+    }
+    let mut mesh_materials = None;
+    for reference in modules.into_iter().chain(spawn).filter(|r| !r.is_null()) {
+        if let Some((owner, index)) = locate(lod_owner.as_deref(), reference, map, search) {
+            let (pkg, data) = package_in(owner.as_deref(), map, search)?;
+            if export_class_name(pkg, pkg.exports.get(index)?) == "ParticleModuleMeshMaterial" {
+                let fields = particle::fields(pkg, data, index)?;
+                if fields.iter().any(|(tag, _)| tag.name == "bEnabled" && !tag.bool_value) {
+                    continue;
+                }
+                if let Some(materials) = particle::mesh_materials(pkg, &fields)
+                    .filter(|_| typed_mesh.is_some() && mesh_materials.is_none())
+                {
+                    mesh_materials = Some((owner, materials));
+                } else {
+                    profile.requires_template = true;
+                    profile.unsupported_modules.push("ParticleModuleMeshMaterial".into());
+                }
+            } else {
+                particle::read_module(pkg, data, index, &mut profile);
+            }
+        } else {
+            profile.requires_template = true;
+        }
+    }
+    profile.unsupported_modules.sort_unstable();
+    profile.unsupported_modules.dedup();
+    Some(ParticleLod { profile, material: (required_owner, material), mesh: typed_mesh, mesh_materials })
+}
+
+fn particle_references(
+    pkg: &Package,
+    data: &[u8],
+    index: usize,
+    property: &str,
+) -> Option<Vec<ObjectRef>> {
+    use crate::assets::{common::export_reader, ue3::props};
+    let mut reader = export_reader(pkg, pkg.exports.get(index)?, data).ok()?;
+    props::skip_net_index(&mut reader).ok()?;
+    while let Some(tag) = props::read_tag(&mut reader, pkg).ok()? {
+        if tag.name == property {
+            if tag.is_type("ArrayProperty") {
+                return Some(
+                    props::read_obj_array(&mut reader, &tag)
+                        .ok()?
+                        .into_iter()
+                        .map(ObjectRef::from_raw)
+                        .collect(),
+                );
+            }
+            if tag.is_type("ObjectProperty") && tag.size == 4 {
+                return Some(vec![ObjectRef::from_raw(reader.read_i32().ok()?)]);
+            }
+            return None;
+        }
+        props::skip_value(&mut reader, &tag).ok()?;
+    }
+    None
+}
+
 /// Follow `r` (a reference inside package `ctx`) to the export it names:
 /// `(owning package, export index)`. An import is looked up in the package
 /// it comes from by name and class.
@@ -4172,7 +4614,7 @@ mod tests {
                 [0.0, 256.0, 0.0],
             ],
             normal: [0.0, 0.0, 1.0],
-            texture: ObjectRef::Null,
+            texture: ObjectRef::Import(1),
             poly_flags: 0,
             base: [0.0, 0.0, 0.0],
             u_vec: [1.0, 0.0, 0.0],
@@ -4212,7 +4654,20 @@ mod tests {
                 unversioned: false,
             },
             names: Vec::new(),
-            imports: Vec::new(),
+            imports: vec![
+                crate::package::ImportEntry {
+                    class_package: "Core".into(),
+                    class_name: "Package".into(),
+                    outer: ObjectRef::Null,
+                    object_name: "EngineMaterials".into(),
+                },
+                crate::package::ImportEntry {
+                    class_package: "Engine".into(),
+                    class_name: "Material".into(),
+                    outer: ObjectRef::Import(0),
+                    object_name: "RemoveSurfaceMaterial".into(),
+                },
+            ],
             exports: Vec::new(),
             reverse_bytes: false,
             source_dir: None,
@@ -4231,6 +4686,9 @@ mod tests {
         assert_eq!(bsp.vertices.len(), 4);
         assert_eq!(bsp.indices.len(), 6);
         assert_eq!(bsp.vertices[2].uv, [1.0, 2.0]);
+        let hidden = slots.materials[0].as_ref().unwrap();
+        assert_eq!(hidden.blend_mode, BlendMode::Masked);
+        assert!(hidden.base_color_tint[3] < hidden.alpha_cutoff);
 
         let ue3_layers = [
             Ue3BakeLayer {

@@ -273,19 +273,34 @@ lighting. Recognized Matinee scalar tracks keep their keys and play/reverse
 delays in a repeatable preview cycle. The generated material exposes the
 source scalar and a separate animation weight.
 
+For a material that is too bright under the destination renderer, add an
+`emissive_scales` object to the exported `map.json`. Its keys are the
+emissive material names in the glTF, and its values are nonnegative linear
+multipliers. For example, `"emissive_scales": {"MyLiquidMaterial": 0.35}`
+scales the emission while keeping the source animation, opacity, and inputs.
+Materials without an entry use a scale of 1.
+
 Enable **Sequencer Scripting** to import supported PC UT3 Matinee motion,
-scale and scalar material tracks as editable Level Sequences. The importer
-resolves the placed mesh, material slot and moving base. Matinee event keys
-appear as named Sequencer marks.
+scale, scalar and vector material tracks, and emitter activation keys as
+editable Level Sequences. The importer resolves the placed actor, material
+slot, and moving base. Matinee event keys appear as named Sequencer marks.
 
 To play supported Kismet connections during a standalone match, copy
 `ue/UnrealizerKismet` into the destination project's `Plugins/` directory and
 build the editor with the plugin enabled before importing. The importer
-wires reachable Level Startup, Matinee, Delay, Gate and Random Switch nodes.
+wires supported graphs reached from Level Startup, Level Loaded and Level
+Reset. Supported actions include Matinee, Delay, Gate, Switch with local
+indices, Random Switch, Set Float, and flare activation and visibility.
+Delay and Set Float can read direct float and random-float variables.
 The runtime uses the authored event times, pin delays and playback rates.
 Other connections can still be inspected by opening their imported clips.
 Without the runtime plugin, use `preview_delayed_matinee=True` to preview
 recognized delayed Play/Reverse pairs on a shared loop.
+
+With the UnrealizerKismet runtime plugin and `UTParticleImportTools`, imported
+world-space Cascade ribbons can keep distinct offsets on each strand of a
+particle-driven trail. The importer keeps the original emitter's particle
+source selection and applies instance overrides from `TrailSourceOffsetN`.
 
 PC UT3 `AmbientSoundSimple` and `AmbientSoundNonLoop` emitters export their
 shared WAV files under `audio/`. The importer places editable ambient actors

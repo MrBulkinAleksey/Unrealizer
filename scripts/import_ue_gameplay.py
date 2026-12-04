@@ -6,6 +6,8 @@ import unreal
 _RESTRICTED = '/Game/RestrictedAssets/'
 _TELEPORTERS = {'teleporter', 'utteleporter'}
 _WEAPON_FACTORY = 'utweaponpickupfactory'
+_DEFAULT_WEAPON_FACTORY = 'Weapons/WeaponBase'
+_WEAPON_BASE_MESH = _RESTRICTED + 'Pickups/Pickup_Proto/Meshes/Weapon_base.Weapon_base'
 _DEFAULT_TELEPORTER = 'Blueprints/Teleporter/BP_Teleporter_New'
 _ASSETS = {
     'utweap_biorifle': 'Weapons/BioRifle/BP_BioRifle',
@@ -58,10 +60,36 @@ def _spawn(editor, cls, source):
     return actor
 
 
-def _pickup(editor, source, cls, default_object):
+def _seat_weapon_base(actor):
+    base = next((component for component in actor.get_components_by_class(unreal.StaticMeshComponent)
+                 if (mesh := component.get_editor_property('static_mesh'))
+                 and mesh.get_path_name() == _WEAPON_BASE_MESH), None)
+    if base is None:
+        return
+    origin = actor.get_actor_location()
+    capsule = actor.get_component_by_class(unreal.CapsuleComponent)
+    reach = capsule.get_scaled_capsule_half_height() * 2.0
+    hit = unreal.SystemLibrary.line_trace_single_for_objects(
+        actor, origin, origin - unreal.Vector(0, 0, reach),
+        [unreal.ObjectTypeQuery.OBJECT_TYPE_QUERY1], False, [actor],
+        unreal.DrawDebugTrace.NONE, True)
+    if hit is None:
+        return
+    contact = hit.to_tuple()
+    if contact[7].z < 0.7:
+        return
+    center, extent, _ = unreal.SystemLibrary.get_component_bounds(base)
+    offset = unreal.Vector(0, 0, contact[5].z - (center.z - extent.z))
+    for component in (base, actor.get_editor_property('base_effect')):
+        if component:
+            component.set_world_location(component.get_world_location() + offset, False, True)
+
+
+def _pickup(editor, source, cls, default_object, weapon_factory):
     if isinstance(default_object, unreal.UTWeapon):
-        actor = _spawn(editor, unreal.UTPickupWeapon, source)
+        actor = _spawn(editor, weapon_factory, source)
         actor.set_editor_property('weapon_type', cls)
+        _seat_weapon_base(actor)
         # Native weapon factories take timing and visibility from the weapon rules.
         return actor
     if isinstance(default_object, unreal.UTInventory):
@@ -83,6 +111,7 @@ def import_gameplay(editor, sources, overrides, world_scale):
     overrides = {key.casefold(): path for key, path in (overrides or {}).items()}
     class_paths = {key: _class_path(family) for key, family in _ASSETS.items()}
     class_paths.update({key: _class_path(_DEFAULT_TELEPORTER) for key in _TELEPORTERS})
+    class_paths[_WEAPON_FACTORY] = _class_path(_DEFAULT_WEAPON_FACTORY)
     class_paths.update(overrides)
     loaded = {}
 
@@ -137,13 +166,19 @@ def import_gameplay(editor, sources, overrides, world_scale):
             _spawn(editor, unreal.TargetPoint, dest)
             counts['teleporter_destinations'] += 1
 
+    weapon_factory = unreal.UTPickupWeapon
+    if any(source['class'].casefold() == _WEAPON_FACTORY for source in sources):
+        factory, default = load(_WEAPON_FACTORY)
+        if isinstance(default, unreal.UTPickupWeapon):
+            weapon_factory = factory
+
     for source in sources:
         name = source['class'].casefold()
         if not _is_pickup(name):
             continue
         key = source.get('weapon', '').casefold() if name == _WEAPON_FACTORY else name
         cls, default = load(key)
-        actor = _pickup(editor, source, cls, default)
+        actor = _pickup(editor, source, cls, default, weapon_factory)
         if actor is None:
             counts['unresolved_pickups'] += 1
             unreal.log_warning(f'No pickup binding for UE3 actor {source["id"]} ({key or name})')

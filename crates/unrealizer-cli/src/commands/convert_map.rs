@@ -251,6 +251,13 @@ pub fn run(
     if !closure.level.map_actors.is_empty() {
         manifest["map_actors"] = serde_json::json!(&closure.level.map_actors);
     }
+    if !closure.level.navigation_links.is_empty() {
+        manifest["navigation_links"] = serde_json::json!(&closure.level.navigation_links);
+    }
+    let world_settings = &closure.level.world_settings;
+    if world_settings.kill_z.is_some() || world_settings.music.is_some() {
+        manifest["world_settings"] = serde_json::json!(world_settings);
+    }
     let mut decal_materials = serde_json::Map::new();
     for actor in &closure.level.map_actors {
         let Some(slot) = actor.decal.as_ref().and_then(|decal| decal.material_slot) else {
@@ -285,6 +292,37 @@ pub fn run(
             output_dir.join("import_ue_gameplay.py"),
             include_str!("../../../../scripts/import_ue_gameplay.py"),
         )?;
+        if closure.level.map_actors.iter().any(|actor| actor.lens_flare.is_some()) {
+            std::fs::write(
+                output_dir.join("import_ue_lens_flare.py"),
+                include_str!("../../../../scripts/import_ue_lens_flare.py"),
+            )?;
+        }
+        if !closure.particle_meshes.is_empty() {
+            let folder = output_dir.join("particle_meshes");
+            std::fs::create_dir_all(&folder)?;
+            for (index, mesh) in closure.particle_meshes.iter().enumerate() {
+                let name = format!("SM_UE3Particle_{index}");
+                let binary = format!("{name}.bin");
+                let mut geometry = mesh.clone();
+                geometry.sections.retain(|section| section.index_count > 0);
+                let section_materials: Vec<_> = geometry.sections.iter_mut().enumerate()
+                    .map(|(section_index, section)| {
+                        section.material_index = section_index as i32;
+                        let mut material = unrealizer_core::ir::material::IrMaterial::new(
+                            format!("UE3Particle_{index}_Section_{section_index}"),
+                        );
+                        material.uses_vertex_color = true;
+                        Some(material)
+                    })
+                    .collect();
+                let doc = export_level_with_lights(
+                    &name, &[geometry], &[], &[], &[], &section_materials, &[], &[], &binary, "textures",
+                ).context("failed to build particle mesh glTF")?;
+                std::fs::write(folder.join(format!("{name}.gltf")), doc.json)?;
+                std::fs::write(folder.join(binary), doc.bin)?;
+            }
+        }
         let ambient = &closure.ambient;
         if !ambient.emitters.is_empty()
             || !ambient.unresolved.is_empty()
@@ -333,6 +371,8 @@ pub fn run(
         }
         if !closure.matinee.is_empty() {
             manifest["matinee"] = serde_json::json!(&closure.matinee);
+        }
+        if !closure.matinee.is_empty() || closure.kismet.is_some() {
             std::fs::write(
                 output_dir.join("import_ue_matinee.py"),
                 include_str!("../../../../scripts/import_ue_matinee.py"),
@@ -396,7 +436,7 @@ pub fn run(
             }
             manifest["fog_sheets"] = serde_json::Value::Object(sheets);
         }
-        if !closure.surface_layers.is_empty() {
+        if !closure.surface_layers.is_empty() || !closure.material_channels.is_empty() {
             use unrealizer_core::convert::map::{MapGlassDistortion, MapSurfaceLayer};
 
             let folder = output_dir.join("surface_layers");
@@ -465,29 +505,14 @@ pub fn run(
                         })
                     }
                     MapSurfaceLayer::Emissive(graph) => {
-                        let samples = graph
-                            .samples
-                            .iter()
-                            .enumerate()
-                            .map(|(index, sample)| {
-                                let mut image =
-                                    write(&sample.texture, &format!("emissive_{index}"))?;
-                                image["address"] = serde_json::json!(sample.address);
-                                image["tiling"] = serde_json::json!(sample.tiling);
-                                image["offset"] = serde_json::json!(sample.offset);
-                                image["parameter"] = serde_json::json!(sample.parameter);
-                                if let Some(coordinates) = &sample.coordinates {
-                                    image["coordinates"] = coordinates.clone();
-                                }
-                                Ok(image)
-                            })
-                            .collect::<anyhow::Result<Vec<_>>>()?;
-                        serde_json::json!({
-                            "kind": "emissive", "expression": graph.expression,
-                            "opacity": graph.opacity, "uses_vertex_color": graph.uses_vertex_color,
-                            "parameters": graph.parameters, "samples": samples,
-                            "two_sided": graph.two_sided, "unlit": graph.unlit,
-                        })
+                        let kind = if graph.diffuse {
+                            "animated_diffuse"
+                        } else if graph.distortion.is_some() {
+                            "translucent_graph"
+                        } else {
+                            "emissive"
+                        };
+                        write_material_graph(&folder, slot, "emissive", kind, &graph, &mut cubes)?
                     }
                     MapSurfaceLayer::Reflection {
                         mask,
@@ -504,12 +529,25 @@ pub fn run(
                 };
                 layers.insert(slot.to_string(), record);
             }
-            if layers.values().any(|entry| entry["kind"] == "emissive") {
-                std::fs::write(
-                    output_dir.join("import_ue_emissive.py"),
-                    include_str!("../../../../scripts/import_ue_emissive.py"),
-                )?;
+            let mut channels = serde_json::Map::new();
+            for (slot, programs) in std::collections::BTreeMap::from_iter(closure.material_channels)
+            {
+                let mut outputs = serde_json::Map::new();
+                for (channel, graph) in programs {
+                    outputs.insert(
+                        channel.into(),
+                        write_material_graph(&folder, slot, channel, channel, &graph, &mut cubes)?,
+                    );
+                }
+                channels.insert(slot.to_string(), serde_json::Value::Object(outputs));
             }
+            if !channels.is_empty() {
+                manifest["material_channels"] = serde_json::Value::Object(channels);
+            }
+            std::fs::write(
+                output_dir.join("import_ue_emissive.py"),
+                include_str!("../../../../scripts/import_ue_emissive.py"),
+            )?;
             manifest["surface_layers"] = serde_json::Value::Object(layers);
             std::fs::write(
                 output_dir.join("import_ue_glass.py"),
@@ -672,6 +710,60 @@ pub fn run(
 }
 
 /// Writes a single uncompressed mip on each Direct3D cube face.
+fn write_material_graph(
+    folder: &Path,
+    slot: usize,
+    role: &str,
+    kind: &str,
+    graph: &unrealizer_core::convert::map::MapEmissiveGraph,
+    cubes: &mut std::collections::HashMap<(Option<String>, usize), String>,
+) -> anyhow::Result<serde_json::Value> {
+    use unrealizer_core::convert::map::MapGraphTexture;
+    let mut samples = Vec::with_capacity(graph.samples.len());
+    for (index, sample) in graph.samples.iter().enumerate() {
+        let prefix = format!("layer_{slot}_{role}_{index}");
+        let mut image = match &sample.texture {
+            MapGraphTexture::Image(texture) => {
+                let name = format!("{prefix}.png");
+                std::fs::write(folder.join(&name), encode_texture_png(texture)?)?;
+                serde_json::json!({"file": name, "srgb": texture.srgb})
+            }
+            MapGraphTexture::Cube(cube) => {
+                let name = match cubes.entry(cube.asset_key.clone()) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let name = format!("{prefix}.dds");
+                        write_cube(&folder.join(&name), cube)?;
+                        entry.insert(name)
+                    }
+                };
+                serde_json::json!({"file": name, "srgb": cube.srgb, "cube": true})
+            }
+        };
+        image["address"] = serde_json::json!(sample.address);
+        image["tiling"] = serde_json::json!(sample.tiling);
+        image["offset"] = serde_json::json!(sample.offset);
+        image["parameter"] = serde_json::json!(sample.parameter);
+        if sample.signed_rgb {
+            image["signed_rgb"] = serde_json::json!(true);
+        }
+        if sample.particle_sub_uv {
+            image["particle_sub_uv"] = serde_json::json!(true);
+        }
+        if let Some(coordinates) = &sample.coordinates {
+            image["coordinates"] = coordinates.clone();
+        }
+        samples.push(image);
+    }
+    Ok(serde_json::json!({
+        "kind": kind, "expression": graph.expression, "opacity": graph.opacity,
+        "uses_vertex_color": graph.uses_vertex_color, "parameters": graph.parameters,
+        "samples": samples, "two_sided": graph.two_sided, "unlit": graph.unlit,
+        "blend": graph.blend, "alpha_cutoff": graph.alpha_cutoff,
+        "distortion": graph.distortion,
+    }))
+}
+
 fn write_cube(
     path: &Path,
     cube: &unrealizer_core::convert::map::MapGlassReflection,
@@ -836,6 +928,7 @@ mod tests {
                 IrSkeletalMesh::new("Door"),
                 IrSkeletalMesh::new("S_EV_SimpleLightBeam_03"),
             ],
+            particle_meshes: Vec::new(),
             placed_collision: Some(vec![
                 PlacedMeshCollision {
                     hulls: vec![hull],
@@ -852,6 +945,7 @@ mod tests {
             light_beams: Default::default(),
             fog_sheets: Default::default(),
             surface_layers: Default::default(),
+            material_channels: Default::default(),
             ambient: Default::default(),
             matinee: Default::default(),
             kismet: None,

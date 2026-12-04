@@ -394,6 +394,30 @@ pub(crate) fn address_modes(
     Some(modes)
 }
 
+/// A texture's signed RGB unpacking, independent of the material input using it.
+pub(crate) fn has_signed_rgb(data: &[u8], package: &Package, index: usize) -> Option<bool> {
+    use super::props;
+    use crate::assets::common::export_reader;
+
+    let mut reader = export_reader(package, package.exports.get(index)?, data).ok()?;
+    props::skip_net_index(&mut reader).ok()?;
+    let mut signed = false;
+    while let Some(tag) = props::read_tag(&mut reader, package).ok()? {
+        match tag.name.as_str() {
+            "CompressionSettings" if tag.is_type("ByteProperty") => {
+                signed |= props::read_enum_value(&mut reader, package, &tag)
+                    .ok()?
+                    .starts_with("TC_Normalmap");
+            }
+            "UnpackMin" if tag.is_type("FloatProperty") && tag.size == 4 && tag.array_index < 3 => {
+                signed |= reader.read_f32().ok()? < 0.0;
+            }
+            _ => props::skip_value(&mut reader, &tag).ok()?,
+        }
+    }
+    Some(signed)
+}
+
 /// UE3 cube faces in DDS/Direct3D axis order.
 pub(crate) fn cube_faces(data: &[u8], package: &Package, index: usize) -> Option<[ObjectRef; 6]> {
     use super::props;

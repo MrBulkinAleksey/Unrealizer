@@ -18,6 +18,7 @@ mod beam;
 mod fog_sheet;
 pub(crate) mod layers;
 mod specular;
+pub(crate) mod static_parameters;
 mod surface_mask;
 pub(crate) use beam::{Beam, Falloff as BeamFalloff};
 pub(crate) use specular::Specular;
@@ -589,6 +590,7 @@ pub(crate) struct Surface {
     pub fog_sheet: Option<fog_sheet::FogSheet>,
     pub layers: Option<layers::Layers>,
     pub emissive: Option<layers::Program>,
+    pub native_channels: Vec<(&'static str, layers::Program)>,
     pub glass_stain: Option<i32>,
     pub glass_layer: Option<surface_mask::GlassLayer>,
     pub reflection_layer: Option<surface_mask::ReflectionLayer>,
@@ -688,9 +690,13 @@ pub(crate) fn apply_beam_overrides(beam: &mut Beam, pkg: &Package, data: &[u8], 
     }
 }
 
-/// The render state lives on the base material, even when the mesh uses an
-/// instance. Parameter overrides on more complex inputs are not evaluated.
-pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Option<SurfaceSource> {
+/// Read the base material and bind its graph to the instance's static parameters.
+pub(crate) fn surface_source(
+    pkg: &Package,
+    data: &[u8],
+    reference: i32,
+    static_parameters: Option<&static_parameters::StaticParameters>,
+) -> Option<SurfaceSource> {
     let export = pkg.exports.get(usize::try_from(reference - 1).ok()?)?;
     let class = export_class_name(pkg, export);
     let is_base = matches!(class.as_str(), "Material" | "DecalMaterial");
@@ -759,11 +765,18 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
         } else {
             "Opacity"
         };
-        surface.emissive = layers::read_emissive(pkg, data, &tags, Some(coverage), true);
+        surface.emissive =
+            layers::read_emissive(pkg, data, &tags, Some(coverage), static_parameters);
     } else if surface.blend == BlendMode::Opaque {
-        surface.emissive = layers::read_emissive(pkg, data, &tags, None, false);
+        surface.emissive = layers::read_emissive(pkg, data, &tags, None, static_parameters)
+            .or_else(|| {
+                (!surface.unlit)
+                    .then(|| layers::read_animated_diffuse(pkg, data, &tags, static_parameters))
+                    .flatten()
+            });
     } else if surface.blend == BlendMode::Additive && surface.unlit {
-        surface.emissive = layers::read_emissive(pkg, data, &tags, Some("Opacity"), true);
+        surface.emissive =
+            layers::read_emissive(pkg, data, &tags, Some("Opacity"), static_parameters);
     }
     if surface.blend == BlendMode::Translucent && surface.unlit {
         surface.beam = beam::read(pkg, data, &tags);
@@ -774,6 +787,25 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
             .any(|(tag, _)| tag.name == "bUsesDistortion" && tag.bool_value)
     {
         surface.glass_layer = surface_mask::glass(pkg, data, &tags);
+        if surface.glass_layer.is_none() {
+            surface.emissive =
+                layers::read_distorted_translucency(pkg, data, &tags, static_parameters);
+        }
+    }
+    if surface.unlit
+        && surface.emissive.is_none()
+        && surface.beam.is_none()
+        && surface.fog_sheet.is_none()
+        && surface.glass_layer.is_none()
+        && matches!(surface.blend, BlendMode::Translucent | BlendMode::Masked)
+    {
+        let coverage = if surface.blend == BlendMode::Masked {
+            "OpacityMask"
+        } else {
+            "Opacity"
+        };
+        surface.emissive =
+            layers::read_emissive(pkg, data, &tags, Some(coverage), static_parameters);
     }
     if surface.blend == BlendMode::Opaque && !surface.unlit {
         surface.reflection_layer = surface_mask::reflection(pkg, data, &tags);
@@ -785,10 +817,36 @@ pub(crate) fn surface_source(pkg: &Package, data: &[u8], reference: i32) -> Opti
     };
     surface.opacity = input.and_then(|payload| simple_opacity(pkg, data, payload));
     if surface.blend == BlendMode::Opaque && !surface.unlit {
-        surface.layers = layers::read(pkg, data, &tags);
+        surface.layers = layers::read(pkg, data, &tags, static_parameters);
     }
     if phong && surface.blend == BlendMode::Opaque {
         surface.specular = specular::read(pkg, data, &tags);
+    }
+    if matches!(surface.blend, BlendMode::Opaque | BlendMode::Masked) && !surface.unlit {
+        surface.native_channels = layers::read_native_channels(
+            pkg,
+            data,
+            &tags,
+            static_parameters,
+            surface.emissive.as_ref().is_none_or(|graph| !graph.diffuse),
+            phong && surface.blend == BlendMode::Opaque,
+        );
+    } else if surface.blend == BlendMode::Translucent && surface.glass_layer.is_none() {
+        surface.native_channels =
+            layers::read_native_channels(pkg, data, &tags, static_parameters, false, false);
+    }
+    if !surface.unlit && surface.glass_layer.is_none() && surface.emissive.is_none() {
+        if let Some(program) = input
+            .filter(|_| surface.opacity.is_none())
+            .and_then(|input| layers::read_native_coverage(pkg, data, input, static_parameters))
+        {
+            let channel = if surface.blend == BlendMode::Masked {
+                "opacity_mask"
+            } else {
+                "opacity"
+            };
+            surface.native_channels.push((channel, program));
+        }
     }
     Some(SurfaceSource::Material(surface))
 }
@@ -1074,6 +1132,14 @@ mod tests {
             "Coordinates",
             "R",
             "G",
+            "BoolProperty",
+            "NameProperty",
+            "ParameterName",
+            "DefaultValue",
+            "ExpressionGUID",
+            "EnableFullEmission",
+            "bHasStaticPermutationResource",
+            "Parent",
         ];
         let id = |name| names.iter().position(|&n| n == name).unwrap() as i32;
         let object = |buf: &mut Vec<u8>, name, reference: i32| {
@@ -1128,7 +1194,7 @@ mod tests {
             1,
             &[2],
         );
-        input(&mut material, "EmissiveColor", 2);
+        input(&mut material, "EmissiveColor", 11);
         export(0, material);
 
         for (class, a, b) in [(2, 3, 5), (3, 4, 0)] {
@@ -1161,6 +1227,69 @@ mod tests {
             value(&mut bytes, "G", g);
             export(7, bytes);
         }
+        let guid = [37; 16];
+        let mut switch = vec![0; 4];
+        input(&mut switch, "A", 2);
+        input(&mut switch, "B", 4);
+        let mut name = id("EnableFullEmission").to_le_bytes().to_vec();
+        name.extend(0_i32.to_le_bytes());
+        push_tag(
+            &mut switch,
+            id("ParameterName"),
+            id("NameProperty"),
+            8,
+            &name,
+        );
+        push_tag(
+            &mut switch,
+            id("DefaultValue"),
+            id("BoolProperty"),
+            0,
+            &1_i32.to_le_bytes(),
+        );
+        let mut guid_payload = id("ExpressionGUID").to_le_bytes().to_vec();
+        guid_payload.extend(0_i32.to_le_bytes());
+        guid_payload.extend(guid);
+        push_tag(
+            &mut switch,
+            id("ExpressionGUID"),
+            id("StructProperty"),
+            16,
+            &guid_payload,
+        );
+        export(8, switch);
+
+        for enabled in [false, true] {
+            let mut instance = vec![0; 4];
+            object(&mut instance, "Parent", 1);
+            push_tag(
+                &mut instance,
+                id("bHasStaticPermutationResource"),
+                id("BoolProperty"),
+                0,
+                &1_i32.to_le_bytes(),
+            );
+            instance.extend([0; 8]); // end of tagged properties
+            instance.extend([17; 24]); // material resource
+            instance.extend([23; 16]); // base material ID
+            instance.extend(1_i32.to_le_bytes());
+            instance.extend(&name);
+            instance.extend(i32::from(enabled).to_le_bytes());
+            instance.extend(1_i32.to_le_bytes()); // bOverride
+            instance.extend(guid);
+            instance.extend(0_i32.to_le_bytes()); // no component masks
+            exports.push(ExportEntry {
+                object_name: format!("Instance{enabled}"),
+                class: ObjectRef::Import(1),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                flags: 0,
+                serial_size: instance.len() as i64,
+                serial_offset: data.len() as i64,
+            });
+            data.extend(instance);
+        }
 
         let mut pkg = test_pkg(names.iter().map(|name| name.to_string()).collect(), exports);
         pkg.imports.extend(
@@ -1171,6 +1300,7 @@ mod tests {
                 "Multiply",
                 "TextureCoordinate",
                 "Constant2Vector",
+                "StaticSwitchParameter",
             ]
             .into_iter()
             .map(|name| ImportEntry {
@@ -1180,7 +1310,10 @@ mod tests {
                 object_name: format!("MaterialExpression{name}"),
             }),
         );
-        let SurfaceSource::Material(surface) = surface_source(&pkg, &data, 1).unwrap() else {
+        let defaults = static_parameters::StaticParameters::default();
+        let SurfaceSource::Material(surface) =
+            surface_source(&pkg, &data, 1, Some(&defaults)).unwrap()
+        else {
             panic!("expected an opaque emissive material");
         };
         let graph = surface.emissive.unwrap();
@@ -1192,6 +1325,20 @@ mod tests {
             serde_json::json!({"add": [{"desaturate": [
                 {"sample": 0}, {"constant": ([1.0; 4])}, [0.3f32, 0.59f32, 0.11f32]
             ]}, {"sample": 1}]})
+        );
+        let mut overrides = static_parameters::read_instance(&pkg, &data, 12).unwrap();
+        overrides.inherit(static_parameters::read_instance(&pkg, &data, 13).unwrap());
+        let SurfaceSource::Material(surface) =
+            surface_source(&pkg, &data, 1, Some(&overrides)).unwrap()
+        else {
+            panic!("expected the overridden opaque material");
+        };
+        let graph = surface.emissive.unwrap();
+        assert_eq!(graph.samples.len(), 1);
+        assert_eq!(graph.samples[0].reference, 20);
+        assert_eq!(
+            serde_json::to_value(graph.root).unwrap(),
+            serde_json::json!({"sample": 0})
         );
     }
 
@@ -1308,10 +1455,10 @@ mod tests {
             }),
         );
 
-        let Some(SurfaceSource::Material(surface)) = surface_source(&pkg, &data, 1) else {
+        let Some(SurfaceSource::Material(surface)) = surface_source(&pkg, &data, 1, None) else {
             panic!("expected layered material");
         };
-        let mut color = surface.layers.unwrap().color;
+        let mut color = surface.layers.unwrap().color.unwrap();
         assert_eq!(color.mixes, 2);
         let samples: Vec<_> = color
             .samples

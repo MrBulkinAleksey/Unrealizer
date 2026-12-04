@@ -28,7 +28,11 @@ pub struct Clip {
     pub(crate) preview_delays: Option<[f32; 2]>,
     pub(crate) moves: Vec<Motion>,
     pub(crate) scales: Vec<Scale>,
-    pub(crate) scalars: Vec<Scalar>,
+    pub(crate) scalars: Vec<MaterialTrack<ScalarKey>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) vectors: Vec<MaterialTrack<VectorKey>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    particle_toggles: Vec<ParticleToggle>,
     pub(crate) unsupported_tracks: usize,
 }
 
@@ -49,12 +53,12 @@ pub(crate) struct Scale {
 }
 
 #[derive(Serialize)]
-pub(crate) struct Scalar {
+pub(crate) struct MaterialTrack<Key> {
     #[serde(skip)]
     pub instance: u32,
     pub material_slot: usize,
     pub parameter: String,
-    keys: Vec<ScalarKey>,
+    keys: Vec<Key>,
 }
 
 #[derive(Serialize)]
@@ -65,8 +69,20 @@ pub(crate) struct Event {
     backwards: bool,
 }
 
+#[derive(Serialize)]
+struct ParticleToggle {
+    actor: u32,
+    keys: Vec<ParticleKey>,
+}
+
 #[derive(Clone, Serialize)]
-struct VectorKey {
+struct ParticleKey {
+    time: f32,
+    action: &'static str,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct VectorKey {
     time: f32,
     value: [f32; 3],
     arrive: [f32; 3],
@@ -141,7 +157,7 @@ fn object_array(mut r: PkgReader<'_>) -> Option<Vec<u32>> {
     (0..count).map(|_| positive_ref(&mut r)).collect()
 }
 
-fn bindings(mut r: PkgReader<'_>) -> Option<HashMap<String, Vec<u32>>> {
+pub(super) fn bindings(mut r: PkgReader<'_>) -> Option<HashMap<String, Vec<u32>>> {
     let pkg = r.pkg();
     let count = usize::try_from(r.read_i32().ok()?).ok()?;
     if count > r.remaining() / 8 {
@@ -236,15 +252,15 @@ impl<'a> Source<'a> {
         })
     }
 
-    fn scalar(&self, id: u32, target: u32) -> Option<Scalar> {
+    fn material_track<Key>(&self, id: u32, target: u32, keys: Vec<Key>) -> Option<MaterialTrack<Key>> {
         if !self.class(target, "MaterialInstanceActor") {
             return None;
         }
-        Some(Scalar {
+        Some(MaterialTrack {
             instance: self.target(target, "MatInst")?,
             material_slot: 0, // Resolved after the map material slots are assigned.
             parameter: self.name(id, "ParamName", "NameProperty")?,
-            keys: scalar_keys(self.field(id, "FloatTrack", "StructProperty")?)?,
+            keys,
         })
     }
 
@@ -280,7 +296,45 @@ impl<'a> Source<'a> {
         Some(events)
     }
 
-    fn clip(&self, id: u32, mesh_actors: &HashSet<u32>) -> Option<Clip> {
+    fn particle_keys(&self, track: u32, duration: f32) -> Option<Vec<ParticleKey>> {
+        let mut r = self.field(track, "ToggleTrack", "ArrayProperty")?;
+        let count = usize::try_from(r.read_i32().ok()?).ok()?;
+        if count == 0 || count > r.remaining() / 8 {
+            return None;
+        }
+        let mut keys = Vec::with_capacity(count);
+        for _ in 0..count {
+            let mut time = 0.0;
+            let mut action = "deactivate";
+            while let Some(tag) = props::read_tag(&mut r, self.pkg).ok()? {
+                let mut field = value(&mut r, &tag)?;
+                match tag.name.as_str() {
+                    "Time" if tag.is_type("FloatProperty") => time = field.read_f32().ok()?,
+                    "ToggleAction" if tag.is_type("ByteProperty") => {
+                        action = match props::read_enum_value(&mut field, self.pkg, &tag).ok()?.as_str() {
+                            "ETTA_Off" => "deactivate",
+                            "ETTA_On" => "activate",
+                            "ETTA_Trigger" => "trigger",
+                            _ => return None,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            if !time.is_finite() || !(0.0..=duration).contains(&time) {
+                return None;
+            }
+            keys.push(ParticleKey { time, action });
+        }
+        Some(keys)
+    }
+
+    fn clip(
+        &self,
+        id: u32,
+        mesh_actors: &HashSet<u32>,
+        emitters: &HashSet<u32>,
+    ) -> Option<Clip> {
         let vars = bindings(self.field(id, "VariableLinks", "ArrayProperty")?)?;
         let [data] = vars.get("Data")?.as_slice() else {
             return None;
@@ -314,6 +368,8 @@ impl<'a> Source<'a> {
             moves: Vec::new(),
             scales: Vec::new(),
             scalars: Vec::new(),
+            vectors: Vec::new(),
+            particle_toggles: Vec::new(),
             unsupported_tracks: 0,
         };
         for group in object_array(self.field(data, "InterpGroups", "ArrayProperty")?)? {
@@ -358,11 +414,44 @@ impl<'a> Source<'a> {
                     "InterpTrackFloatMaterialParam" => {
                         let decoded: Vec<_> = targets
                             .iter()
-                            .filter_map(|&actor| self.scalar(track, actor))
+                            .filter_map(|&actor| {
+                                let keys = scalar_keys(self.field(track, "FloatTrack", "StructProperty")?)?;
+                                self.material_track(track, actor, keys)
+                            })
                             .collect();
                         let count = decoded.len();
                         clip.scalars.extend(decoded);
                         count
+                    }
+                    "InterpTrackVectorMaterialParam" => {
+                        let decoded: Vec<_> = targets
+                            .iter()
+                            .filter_map(|&actor| {
+                                let vector = self.field(track, "VectorTrack", "StructProperty")?;
+                                let keys = vector_keys(property(vector, "Points", "ArrayProperty")?)?;
+                                self.material_track(track, actor, keys)
+                            })
+                            .collect();
+                        let count = decoded.len();
+                        clip.vectors.extend(decoded);
+                        count
+                    }
+                    "InterpTrackToggle" => {
+                        if let Some(keys) = self.particle_keys(track, duration) {
+                            let decoded: Vec<_> = targets
+                                .iter()
+                                .filter(|id| emitters.contains(id))
+                                .map(|&actor| ParticleToggle {
+                                    actor,
+                                    keys: keys.clone(),
+                                })
+                                .collect();
+                            let count = decoded.len();
+                            clip.particle_toggles.extend(decoded);
+                            count
+                        } else {
+                            0
+                        }
                     }
                     "InterpTrackVectorProp"
                         if self.name(track, "PropertyName", "NameProperty").as_deref()
@@ -394,8 +483,19 @@ impl<'a> Source<'a> {
                 clip.unsupported_tracks += 1;
             }
         }
-        (!clip.moves.is_empty() || !clip.scales.is_empty() || !clip.scalars.is_empty())
+        clip.has_tracks()
             .then_some(clip)
+    }
+}
+
+impl Clip {
+    pub(crate) fn has_tracks(&self) -> bool {
+        !self.moves.is_empty()
+            || !self.scales.is_empty()
+            || !self.scalars.is_empty()
+            || !self.vectors.is_empty()
+            || !self.events.is_empty()
+            || !self.particle_toggles.is_empty()
     }
 }
 
@@ -414,6 +514,11 @@ pub(crate) fn clips(
         mesh_actors.remove(&actor.id);
     }
     let source = Source { pkg, data };
+    let emitters = actors
+        .iter()
+        .filter(|actor| actor.particle_system.is_some())
+        .map(|actor| actor.id)
+        .collect();
     let mut inbound = HashMap::<u32, Vec<(u32, i32)>>::new();
     let mut delays = HashMap::new();
     let mut clips = Vec::new();
@@ -443,7 +548,7 @@ pub(crate) fn clips(
                 delays.insert(id, delay);
             }
         } else if class == "SeqAct_Interp" {
-            clips.extend(source.clip(id, &mesh_actors));
+            clips.extend(source.clip(id, &mesh_actors, &emitters));
         }
     }
     for clip in &mut clips {

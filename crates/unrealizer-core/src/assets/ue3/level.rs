@@ -15,7 +15,10 @@ use std::collections::{HashMap, HashSet};
 use crate::assets::common::{export_class_name, export_reader, object_name, PkgReader};
 use crate::binary::Endianness;
 use crate::error::{ParseError, Result};
-use crate::ir::level::{IrBspLightmap, IrDecal, IrMapActor};
+use crate::ir::level::{
+    IrBspLightmap, IrDecal, IrDecalReceiver, IrMapActor, IrNavigationLink, IrNavigationLinkKind,
+    IrReverbSettings, IrWorldSettings,
+};
 use crate::ir::math::{rotate_by_axes, rotator_axes};
 use crate::ir::{IrActor, IrBspPoly, IrLevel, IrLight, IrLightKind};
 use crate::package::{ExportEntry, ObjectRef, Package};
@@ -290,6 +293,7 @@ fn is_map_actor_class(class: &str) -> bool {
             | "pathnode"
             | "decalactor"
             | "emitter"
+            | "lensflaresource"
             | "utjumppad"
             | "utdroppedpickup"
     ) || [
@@ -456,23 +460,61 @@ fn read_reverb(pkg: &Package, bytes: &[u8]) -> Result<crate::ir::level::IrReverb
     Ok(settings)
 }
 
-fn world_reverb(
-    pkg: &Package,
-    export: &ExportEntry,
-    data: &[u8],
-) -> Result<Option<crate::ir::level::IrReverbSettings>> {
+fn read_map_music(pkg: &Package, map_info: ObjectRef, data: &[u8]) -> Result<Option<String>> {
+    let ObjectRef::Export(index) = map_info else {
+        return Ok(None);
+    };
+    let Some(export) = pkg.exports.get(index as usize) else {
+        return Ok(None);
+    };
     let mut r = export_reader(pkg, export, data)?;
     skip_state_frame_ue3(&mut r, export)?;
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         let end = payload_end(&r, &tag)?;
-        if tag.name == "DefaultReverbSettings"
-            && tag.struct_name.as_deref() == Some("ReverbSettings")
-        {
-            return read_reverb(pkg, r.read_bytes(tag.size as usize)?).map(Some);
+        if tag.name == "MapMusicInfo" && tag.is_type("ObjectProperty") && tag.size == 4 {
+            let reference = ObjectRef::from_raw(r.read_i32()?);
+            return Ok((reference != ObjectRef::Null).then(|| object_name(pkg, reference)));
         }
         r.seek(end)?;
     }
     Ok(None)
+}
+
+fn read_world_settings(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+) -> Result<(IrWorldSettings, Option<IrReverbSettings>)> {
+    let mut r = export_reader(pkg, export, data)?;
+    skip_state_frame_ue3(&mut r, export)?;
+    let mut settings = IrWorldSettings::default();
+    let mut reverb = None;
+    while let Some(tag) = props::read_tag(&mut r, pkg)? {
+        let end = payload_end(&r, &tag)?;
+        match (tag.name.as_str(), tag.type_name.as_str(), tag.size) {
+            ("KillZ", "FloatProperty", 4) => settings.kill_z = finite(r.read_f32()?),
+            ("MyMapInfo", "ObjectProperty", 4) => {
+                let reference = ObjectRef::from_raw(r.read_i32()?);
+                match read_map_music(pkg, reference, data) {
+                    Ok(music) => settings.music = music,
+                    Err(error) => tracing::warn!(%error, "could not read UE3 map music"),
+                }
+            }
+            ("DefaultReverbSettings", "StructProperty", _)
+                if tag.struct_name.as_deref() == Some("ReverbSettings") =>
+            {
+                match read_reverb(pkg, r.read_bytes(tag.size as usize)?) {
+                    Ok(settings) => reverb = Some(settings),
+                    Err(error) => {
+                        tracing::warn!(%error, "could not read UE3 world reverb settings")
+                    }
+                }
+            }
+            _ => {}
+        }
+        r.seek(end)?;
+    }
+    Ok((settings, reverb))
 }
 
 fn teleport_trigger(
@@ -530,7 +572,17 @@ fn read_map_actor(
         lift_motion: None,
         decal: None,
         particle_system: None,
+        particle_template_ref: None,
+        particle_materials: Vec::new(),
+        particle_lods: Vec::new(),
+        particle_settings: None,
+        particle_emitter_count: None,
         particle_scale: None,
+        particle_auto_activate: None,
+        particle_parameters: Vec::new(),
+        lens_flare_component: None,
+        lens_flare: None,
+        lens_flare_hidden: false,
         brush: None,
         post_process: None,
         reverb: None,
@@ -553,6 +605,9 @@ fn read_map_actor(
     let mut emitter_component = ObjectRef::Null;
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         if tag.is_type("BoolProperty") {
+            if tag.name == "bHidden" && class == "lensflaresource" {
+                actor.lens_flare_hidden = props::read_bool_value(&tag)?;
+            }
             if is_blocking_collision_flag(&tag.name) {
                 collision_enabled &= props::read_bool_value(&tag)?;
             }
@@ -634,6 +689,10 @@ fn read_map_actor(
             ("Decal", 4) if tag.is_type("ObjectProperty") => {
                 decal_component = ObjectRef::from_raw(r.read_i32()?);
             }
+            ("LensFlareComp", 4) if tag.is_type("ObjectProperty") => {
+                let reference = ObjectRef::from_raw(r.read_i32()?);
+                actor.lens_flare_component = (!reference.is_null()).then_some(reference);
+            }
             ("ParticleSystemComponent", 4) if tag.is_type("ObjectProperty") => {
                 emitter_component = ObjectRef::from_raw(r.read_i32()?);
             }
@@ -653,7 +712,11 @@ fn read_map_actor(
                 if let ObjectRef::Export(index) = ObjectRef::from_raw(r.read_i32()?) {
                     match tag.name.as_str() {
                         "Brush" => actor.brush = Some(index + 1),
-                        "Base" if actor.class.eq_ignore_ascii_case("InterpActor") => {
+                        "Base"
+                            if actor.class.eq_ignore_ascii_case("InterpActor")
+                                || actor.lens_flare_component.is_some()
+                                || actor.class.eq_ignore_ascii_case("LensFlareSource") =>
+                        {
                             actor.base = Some(index + 1)
                         }
                         "MyLift" | "MyLiftCenter" => actor.lift = Some(index + 1),
@@ -685,8 +748,11 @@ fn read_map_actor(
                 && export_class_name(pkg, component) == "ParticleSystemComponent"
         }) {
             match particle_template(pkg, component, data) {
-                Ok(template) => {
-                    actor.particle_system = template;
+                Ok((template, auto_activate, parameters)) => {
+                    actor.particle_template_ref = template;
+                    actor.particle_auto_activate = auto_activate;
+                    actor.particle_parameters = parameters;
+                    actor.particle_system = template.map(|reference| object_name(pkg, reference));
                     actor.particle_scale = actor
                         .particle_system
                         .as_ref()
@@ -756,23 +822,29 @@ fn particle_template(
     pkg: &Package,
     component: &ExportEntry,
     data: &[u8],
-) -> Result<Option<String>> {
+) -> Result<(Option<ObjectRef>, Option<bool>, Vec<crate::ir::level::IrParticleInstanceParameter>)> {
     if component.flags & RF_COMPONENT_TEMPLATE_NAME != 0 {
-        return Ok(None);
+        return Ok((None, None, Vec::new()));
     }
     let mut r = export_reader(pkg, component, data)?;
     skip_component_prefix_ue3(&mut r)?;
+    let mut template = None;
+    let mut auto_activate = None;
+    let mut parameters = Vec::new();
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         if tag.name == "Template" && tag.size == 4 && tag.is_type("ObjectProperty") {
             let reference = ObjectRef::from_raw(r.read_i32()?);
-            if !reference.is_null() {
-                return Ok(Some(object_name(pkg, reference)));
-            }
+            template = (!reference.is_null()).then_some(reference);
+        } else if tag.name == "bAutoActivate" && tag.is_type("BoolProperty") {
+            auto_activate = Some(props::read_bool_value(&tag)?);
+        } else if tag.name == "InstanceParameters" && tag.is_type("ArrayProperty") && tag.size >= 0 {
+            let bytes = r.read_bytes(tag.size as usize)?;
+            parameters = super::particle::instance_parameters(pkg, bytes).unwrap_or_default();
         } else {
             props::skip_value(&mut r, &tag)?;
         }
     }
-    Ok(None)
+    Ok((template, auto_activate, parameters))
 }
 
 fn read_decal(
@@ -802,6 +874,7 @@ fn read_decal(
         project_on_skeletal_meshes: true,
         project_on_terrain: true,
         project_on_backfaces: false,
+        receivers: None,
     };
     while let Some(tag) = props::read_tag(&mut r, pkg)? {
         if tag.is_type("BoolProperty") {
@@ -844,7 +917,148 @@ fn read_decal(
         return Ok(None);
     }
     decal.material = object_name(pkg, decal.material_ref);
+    // UT3 PC cooked FStaticReceiverData follows the tagged properties.
+    if pkg.header.version == 512 && !pkg.reverse_bytes && r.remaining() != 0 {
+        decal.receivers = read_decal_receivers(&mut r, pkg);
+        if decal.receivers.is_none() {
+            tracing::warn!(
+                actor = actor.id,
+                "could not read cooked UE3 decal receivers"
+            );
+        }
+    }
     Ok(Some(decal))
+}
+
+fn read_decal_receivers(r: &mut PkgReader<'_>, pkg: &Package) -> Option<Vec<IrDecalReceiver>> {
+    let count = usize::try_from(r.read_i32().ok()?).ok()?;
+    if count == 0 {
+        return (r.remaining() == 0).then(Vec::new);
+    }
+    if count > r.remaining() / 28 {
+        return None;
+    }
+    let mut receivers = Vec::with_capacity(count);
+    for _ in 0..count {
+        let component = u32::try_from(r.read_i32().ok()?).ok()?;
+        pkg.exports.get(component.checked_sub(1)? as usize)?;
+        let stride = r.read_i32().ok()?;
+        let vertex_count = usize::try_from(r.read_i32().ok()?).ok()?;
+        if stride != 52 || vertex_count > (u16::MAX as usize + 1).min(r.remaining() / 52) {
+            return None;
+        }
+        let mut positions = Vec::with_capacity(vertex_count);
+        let mut normals = Vec::with_capacity(vertex_count);
+        let mut uv = Vec::with_capacity(vertex_count);
+        for _ in 0..vertex_count {
+            let position = read_vec3(r).ok()?;
+            r.skip(4).ok()?; // Packed tangent X.
+            let normal = [r.read_u8().ok()?, r.read_u8().ok()?, r.read_u8().ok()?];
+            r.skip(1).ok()?; // Tangent handedness.
+            let texcoord = [r.read_f32().ok()?, r.read_f32().ok()?];
+            r.skip(24).ok()?; // Lightmap UV and tangent transform.
+            if !position.into_iter().chain(texcoord).all(f32::is_finite) {
+                return None;
+            }
+            positions.push(position);
+            normals.push(normal.map(|value| f32::from(value) / 127.5 - 1.0));
+            uv.push(texcoord);
+        }
+        let index_stride = r.read_i32().ok()?;
+        let index_count = usize::try_from(r.read_i32().ok()?).ok()?;
+        if index_stride != 2 || index_count % 3 != 0 || index_count > r.remaining() / 2 {
+            return None;
+        }
+        let mut triangles = Vec::with_capacity(index_count / 3);
+        for _ in 0..index_count / 3 {
+            let triangle = [r.read_u16().ok()?, r.read_u16().ok()?, r.read_u16().ok()?];
+            if triangle
+                .iter()
+                .any(|&index| usize::from(index) >= vertex_count)
+            {
+                return None;
+            }
+            triangles.push(triangle);
+        }
+        let triangles_written = r.read_i32().ok()?;
+        let lightmap_type = r.read_i32().ok()?;
+        if lightmap_type != 0 || usize::try_from(triangles_written).ok()? != triangles.len() {
+            return None;
+        }
+        if !triangles.is_empty() {
+            receivers.push(IrDecalReceiver {
+                component,
+                actor: None,
+                positions,
+                normals,
+                uv,
+                triangles,
+            });
+        }
+    }
+    (r.remaining() == 0).then_some(receivers)
+}
+
+fn resolve_decal_receivers(pkg: &Package, actors: &[IrActor], map_actors: &mut [IrMapActor]) {
+    let placements: HashMap<_, _> = actors
+        .iter()
+        .filter_map(|actor| Some((actor.static_mesh_component?, actor)))
+        .collect();
+    for decal in map_actors
+        .iter_mut()
+        .filter_map(|actor| actor.decal.as_mut())
+    {
+        let Some(receivers) = decal.receivers.as_mut() else {
+            continue;
+        };
+        let projection_axes = rotator_axes(decal.rotation[0], decal.rotation[1], decal.rotation[2]);
+        receivers.retain_mut(|receiver| {
+            let reference = ObjectRef::Export(receiver.component - 1);
+            let (origin, axes, scale, transform_normals) =
+                if let Some(actor) = placements.get(&reference) {
+                    receiver.actor = actor.source_export;
+                    let [pitch, yaw, roll] = actor.rotation;
+                    (
+                        actor.location,
+                        rotator_axes(pitch, yaw, roll),
+                        actor.draw_scale3d.map(|v| v * actor.draw_scale),
+                        true,
+                    )
+                } else if export_class_name(pkg, &pkg.exports[(receiver.component - 1) as usize])
+                    == "ModelComponent"
+                {
+                    // BSP receiver positions are expressed in the projector frame with the
+                    // horizontal axis inverted. Their packed normals are already world-space.
+                    (decal.location, projection_axes, [1.0, -1.0, 1.0], false)
+                } else {
+                    tracing::warn!(
+                        component = receiver.component,
+                        "no imported placement for cooked UE3 decal receiver"
+                    );
+                    return false;
+                };
+            if scale.iter().any(|&v| v == 0.0 || !v.is_finite()) {
+                return false;
+            }
+            for position in &mut receiver.positions {
+                let local = std::array::from_fn(|i| position[i] * scale[i]);
+                let world = rotate_by_axes(&axes, local);
+                *position = std::array::from_fn(|i| world[i] + origin[i]);
+            }
+            if transform_normals {
+                for normal in &mut receiver.normals {
+                    let local = std::array::from_fn(|i| normal[i] / scale[i]);
+                    *normal = rotate_by_axes(&axes, local);
+                }
+            }
+            if scale.into_iter().product::<f32>() < 0.0 {
+                for triangle in &mut receiver.triangles {
+                    triangle.swap(1, 2);
+                }
+            }
+            true
+        });
+    }
 }
 
 fn axes_to_rotator(xa: [f32; 3], ya: [f32; 3], za: [f32; 3]) -> [i32; 3] {
@@ -1721,6 +1935,45 @@ fn build_light(
     }
 }
 
+fn read_navigation_link(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    id: u32,
+    kind: IrNavigationLinkKind,
+) -> Option<IrNavigationLink> {
+    use super::lifts::{positive_ref, property, reader, value};
+
+    let mut r = reader(pkg, data, export)?;
+    let (mut start, mut end) = (None, None);
+    let mut reach_flags = 0;
+    while let Some(tag) = props::read_tag(&mut r, pkg).ok()? {
+        let mut field = value(&mut r, &tag)?;
+        if tag.name == "Start" && tag.is_type("ObjectProperty") {
+            start = positive_ref(&mut field);
+        } else if tag.name == "End" && tag.struct_name.as_deref() == Some("NavReference") {
+            let mut reference = property(field, "Nav", "ObjectProperty")?;
+            end = positive_ref(&mut reference);
+        } else if tag.name.eq_ignore_ascii_case("reachFlags")
+            && tag.is_type("IntProperty")
+            && tag.size == 4
+        {
+            reach_flags = field.read_u32().ok()?;
+        }
+    }
+    // UE3's ordinary ReachSpec uses bit 3 for R_JUMP.
+    if kind == IrNavigationLinkKind::Jump && reach_flags & 0x08 == 0 {
+        return None;
+    }
+    let (start, end) = (start?, end?);
+    (start != end).then_some(IrNavigationLink {
+        id,
+        start,
+        end,
+        kind,
+    })
+}
+
 /// Read placed UE3 static-mesh actors, world BSP (`UModel`), and lights from
 /// a map package.
 pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
@@ -1732,8 +1985,10 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
     let mut light_by_outer: HashMap<usize, i32> = HashMap::new();
     let mut candidate_light_actors: HashSet<usize> = HashSet::new();
     let mut map_actors = Vec::new();
+    let mut navigation_links = Vec::new();
     let mut height_fog = Vec::new();
     let mut default_reverb = None;
+    let mut world_settings = IrWorldSettings::default();
     let level_index = pkg
         .exports
         .iter()
@@ -1741,12 +1996,24 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
 
     for (idx, export) in pkg.exports.iter().enumerate() {
         let class = export_class_name(pkg, export);
+        let navigation_kind = match class.as_str() {
+            "ReachSpec" => Some(IrNavigationLinkKind::Jump),
+            "ForcedReachSpec" => Some(IrNavigationLinkKind::Forced),
+            "ProscribedReachSpec" => Some(IrNavigationLinkKind::Proscribed),
+            "UTTranslocatorReachSpec" => Some(IrNavigationLinkKind::Translocator),
+            _ => None,
+        };
+        if let Some(link) = navigation_kind
+            .and_then(|kind| read_navigation_link(pkg, export, data, idx as u32 + 1, kind))
+        {
+            navigation_links.push(link);
+        }
         if class == "WorldInfo"
             && matches!(export.outer, ObjectRef::Export(i) if Some(i as usize) == level_index)
         {
-            match world_reverb(pkg, export, data) {
-                Ok(settings) => default_reverb = settings,
-                Err(error) => tracing::warn!(%error, "could not read UE3 world reverb settings"),
+            match read_world_settings(pkg, export, data) {
+                Ok(settings) => (world_settings, default_reverb) = settings,
+                Err(error) => tracing::warn!(%error, "could not read UE3 world settings"),
             }
         }
         if class == "HeightFogComponent" && export.flags & RF_COMPONENT_TEMPLATE_NAME == 0 {
@@ -2068,6 +2335,7 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         .map(|e| e.object_name.clone())
         .unwrap_or_else(|| "PersistentLevel".into());
 
+    resolve_decal_receivers(pkg, &actors, &mut map_actors);
     super::lifts::resolve(pkg, data, &mut map_actors);
     Ok(IrLevel {
         name,
@@ -2077,6 +2345,8 @@ pub fn read_level(pkg: &Package, data: &[u8]) -> Result<IrLevel> {
         map_actors,
         height_fog,
         default_reverb,
+        world_settings,
+        navigation_links,
     })
 }
 
@@ -2506,6 +2776,117 @@ mod tests {
             w.write_bytes(s.as_bytes());
             w.write_u8(0);
         }
+    }
+
+    #[test]
+    fn cascade_resolves_serialized_trail_sources_and_actor_parameters() {
+        use crate::ir::level::{IrParticleLod, IrParticleParameterValue, IrParticleTrail};
+
+        let names = [
+            "None", "SourceMethod", "ByteProperty", "PET2SRCM_Particle", "PET2SRCM_Actor",
+            "SourceName", "NameProperty", "Driver", "SelectionMethod", "EPSSM_Random",
+            "Name", "ParamType", "PSPT_Actor", "Actor", "ObjectProperty",
+            "PET2SRCM_Default", "SourceOffsetCount", "IntProperty", "SourceOffsetDefaults",
+            "ArrayProperty",
+        ];
+        let name_index = |name| names.iter().position(|&entry| entry == name).unwrap() as i32;
+        let name_value = |w: &mut BinaryWriter, name| write_fname(w, name_index(name));
+        let property = |w: &mut BinaryWriter, name, kind, size| {
+            name_value(w, name);
+            name_value(w, kind);
+            w.write_i32(size);
+            w.write_i32(0);
+        };
+        let mut pkg = test_pkg(
+            Endianness::Little,
+            512,
+            names.iter().map(|name| NameTableEntry { name: (*name).into(), ..Default::default() }).collect(),
+            vec![ImportEntry {
+                class_package: "Core".into(),
+                class_name: "Class".into(),
+                outer: ObjectRef::Null,
+                object_name: "ParticleModuleTrailSource".into(),
+            }],
+            vec![ExportEntry {
+                class: ObjectRef::Import(0),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: "TrailSource".into(),
+                flags: 0,
+                serial_size: 0,
+                serial_offset: 0,
+            }],
+        );
+        for (method, expected, offsets) in [
+            ("PET2SRCM_Default", 0, true),
+            ("PET2SRCM_Particle", 1, false),
+            ("PET2SRCM_Particle", 1, true),
+            ("PET2SRCM_Actor", 2, false),
+            ("PET2SRCM_Actor", 2, true),
+        ] {
+            let mut w = BinaryWriter::with_endianness(Endianness::Little);
+            w.write_i32(0);
+            property(&mut w, "SourceMethod", "ByteProperty", 8);
+            name_value(&mut w, method);
+            property(&mut w, "SourceName", "NameProperty", 8);
+            name_value(&mut w, "Driver");
+            property(&mut w, "SelectionMethod", "ByteProperty", 8);
+            name_value(&mut w, "EPSSM_Random");
+            if offsets {
+                property(&mut w, "SourceOffsetCount", "IntProperty", 4);
+                w.write_i32(3);
+                property(&mut w, "SourceOffsetDefaults", "ArrayProperty", 16);
+                w.write_i32(1);
+                for coordinate in [40.0, -20.0, 7.0] {
+                    w.write_f32(coordinate);
+                }
+            }
+            name_value(&mut w, "None");
+            let data = w.into_bytes();
+            pkg.exports[0].serial_size = data.len() as i64;
+            let mut lod = IrParticleLod {
+                trail: Some(IrParticleTrail {
+                    max_trail_count: 1,
+                    max_particles: 40,
+                    tessellation_factor: 1,
+                    tessellation_distance: 0.0,
+                    tessellation_strength: 25.0,
+                    clip_source_segment: false,
+                    render_geometry: true,
+                }),
+                ..Default::default()
+            };
+            super::super::particle::read_module(&pkg, &data, 0, &mut lod);
+            assert!(!lod.requires_template);
+            let source = lod.trail_source.unwrap();
+            assert_eq!(source.method, expected);
+            assert_eq!(source.name, "Driver");
+            assert_eq!(source.selection, 0);
+            if offsets {
+                assert_eq!(source.offset_count, 3);
+                assert_eq!(source.offset_defaults, [[40.0, -20.0, 7.0]]);
+            } else {
+                assert_eq!(source.offset_count, 0);
+                assert!(source.offset_defaults.is_empty());
+            }
+        }
+
+        let mut w = BinaryWriter::with_endianness(Endianness::Little);
+        w.write_i32(3);
+        for reference in [0, -1, 1] {
+            property(&mut w, "Name", "NameProperty", 8);
+            name_value(&mut w, "Driver");
+            property(&mut w, "ParamType", "ByteProperty", 8);
+            name_value(&mut w, "PSPT_Actor");
+            property(&mut w, "Actor", "ObjectProperty", 4);
+            w.write_i32(reference);
+            name_value(&mut w, "None");
+        }
+        let params = super::super::particle::instance_parameters(&pkg, &w.into_bytes()).unwrap();
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].name, "Driver");
+        assert_eq!(params[0].value, IrParticleParameterValue::Actor(1));
     }
 
     #[test]
