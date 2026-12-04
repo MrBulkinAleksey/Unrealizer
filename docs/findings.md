@@ -680,3 +680,50 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
   512 UT3. A `.uz2` file has no tag until decompressed.
 - **UT2004 Linux installs use lowercase `maps`** next to capitalised
   `Textures`/`System`; search-folder matching must ignore case.
+
+## UT2004 top-50 community mod sweep (2026-12-03, v0.3.2)
+
+Full report: `report/SUMMARY.md` in that sweep's output folder
+(2,453 packages, 15,030 viewer renders, 34/50 mods pass).
+
+- **LOD-only UE2 skeletal meshes (`assets/ue2/mesh.rs`)**: 44 community meshes have an empty base `Points`
+  array and keep geometry only in `LODModels` (UEViewer converts from `LODModels[0]`). We skip LOD geometry,
+  so they load with 0 vertices, and the viewer's renderer then panics on an empty wgpu buffer.
+- **UE2 StaticMesh parse failures (`assets/ue2/static_mesh.rs`, `convert/map.rs`)**: 48 meshes (mostly map
+  `myLevel` meshes, v128/29) fail with "implausible vertex stream array count" or an over-long compact index.
+  `load_static_mesh` drops the real error (`.ok()?`) and reports "could not read StaticMesh".
+- **wgpu limits**: a 2.1 M-triangle map needs a 362 MB `lines` buffer; `max_buffer_size` is 256 MB and the
+  viewer panics. Terrain with a non-G16 heightmap is skipped (17 maps).
+- **Batch (`batch`)**: static-mesh glTFs carry no materials; `--search` is not recursive (a game root finds
+  nothing); `Cubemap` exports count as failed textures ("no mip levels"); "partial" has no reason in the JSON.
+- **Viewer package search**: `default_search_dirs` only looks beside the package, so a mod outside the game
+  folder renders untextured. Stand-alone viewer meshes with pitch/roll `RotOrigin` (Domain 2049 players,
+  UnWheel cars) show lying down or on end.
+
+**Re-run after the fixes (v0.3.3, `scripts/sweep.py`, output in `sweep-v2/` beside `report/`):** 43/50 pass
+(17 clean, 26 with warnings), 0 failed packages out of 2,713, 15,910 renders. The 7 remaining FAILs are 25
+render units: meshes saved empty in the mod itself ("saved empty, nothing to convert", e.g. CarBall `rf_hat`,
+UnWheel `hipRoofWall`), which the sweep should score as notes, and 5 "cannot identify image file" hits where
+the PNG was valid on re-read (checked while still being written to NFS). Only two of the 25 were re-checked
+by hand. GitHub note: a `pull_request` CI run can start minutes late; `gh workflow run ci.yml --ref <branch>`
+gives a run on the same commit right away.
+
+## Full asset sweep tooling, 2026-12-03
+
+- A redump Dreamcast GD-ROM (`.cue` with one `.bin` per track) can be read without
+  a disc tool: the high-density area starts at sector 45000, each track file
+  follows the one before it, a MODE1/2352 sector holds 2048 data bytes after a
+  16-byte header, and the ISO 9660 volume descriptor is at sector 45016. File
+  extents in the directory records are absolute sector numbers. UT99 Dreamcast
+  extracted this way gives 864 files (`BOTPACK.U`, 86 `.DAT`, 88 `.PVR`, 325 `.ADX`).
+- `unrealizer batch` does not pick up linear-load streams or loose console files.
+  `scan` says "linear-load map stream" for the ones that hold a map;
+  `convert <file> --to gltf` converts those, and `render` takes the written glTF
+  (`render` on the `.lin` / `.DAT` itself fails on the package tag).
+- `render --anim` plays bone animation only. A UE1 vertex mesh loads with
+  "0 animations", from the package and from its converted glTF alike, though the
+  glTF carries one morph-weight animation per sequence.
+- `batch` exits 1 with "no Unreal packages found" on a folder that holds only
+  loose files (the PS2 disc root, an unpacked `PSX2LINS.UMD`).
+- A full UT99 install takes about 3 minutes through the sweep (batch 131 s, 719
+  renders in under a minute, 8 jobs).
