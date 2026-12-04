@@ -787,6 +787,29 @@ UC2 characters whose skins live in `T_CharacterSkins.utx` (109).
 A map that sits inside a sky sphere renders as the sphere from the outside
 (UT4 `DM-Backspace`, `CTF-Pistola`): the shot is not blank, so it passes.
 
+## UDK 2015-02 through the asset sweep (2026-12-03, v0.3.3)
+
+- Epic's UDK download is gone. The Internet Archive item `udkbeta-2015` holds
+  the last release as `UDKBeta2015.iso` (2.0 GB, SHA-1
+  `81abdcbb9d144fd76a9416081a5ea9a0b5d4a7e2`) with `UDKInstall-2015-02.exe`
+  inside. `7z x` opens the ISO and then the installer itself, so nothing has to
+  be run: 5,636 files, 283 packages, 279 of them UE3 version 868.
+- Sweep as a standalone source with the `ut3` profile, 2 minutes:
+
+  | Class | Result |
+  |---|---|
+  | Textures | 2,268 pass, 402 warn (368 fully transparent editor textures), 20 fail (HDR float, render-target and V8U8 formats) |
+  | Sounds | 701 pass |
+  | Scripts | 2,368 classes extracted from 18 `.u` packages |
+  | Skeletal meshes | 0 of 31: "UE3 multi-size skeletal index buffer (package version 868 >= 806)" |
+  | Static meshes | 0 of 671: "UE3 StaticMesh for package version 868 (only 472..685 is implemented)" |
+  | Maps | 0 of 20: they load with 0 triangles |
+  | Packages | 3 `RefShaderCache` / `LocalShaderCache` files unreadable |
+
+- Every mesh and map failure is a clean "unsupported" error, not a crash. The
+  support catalog says the same for UDK meshes and maps. It lists UDK sounds as
+  "not yet", but all 701 `SoundNodeWave` exports convert.
+
 ## UE1 short palettes (UT99 build 222 menus, 2026-12-03)
 
 - **A `UPalette` can hold fewer than 256 colors.** UT99 prototype build 222
