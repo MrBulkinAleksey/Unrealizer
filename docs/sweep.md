@@ -28,7 +28,7 @@ makes them faster. Without Pillow the renders still run, but nothing checks them
 | `.zip` / `.rar` / `.7z` / `.umod` / `.ut2mod` / `.ut4mod` / `.umd` | extracted to `<out>/extracted/<id>` (Windows `\` paths fixed, nested archives and UMODs unpacked with `unrealizer unpack`), then handled as a mod |
 | Dreamcast GD-ROM `.cue` (redump layout, one `.bin` per track), alone or inside an archive | the files of the high-density area are copied out, then handled like a folder |
 | UMODs inside a mod folder | unpacked to `<out>/extracted/<id>/<name>.x` and batched as an extra root. The source is never written to |
-| `.pak` / `.utoc` / Paks folder (UE4/UE5) | `batch` on the archives; renders use `--game <source>` and the in-archive paths. `--ue`, `--usmap`, `--aes-key` are passed through |
+| `.pak` / `.utoc` / Paks folder (UE4/UE5) | `batch` on the archives; renders use `--game <source>` and the in-archive paths. `--ue`, `--usmap`, `--aes-key` are passed through. Point it at the client's `Content/Paks` folder, not the install root: a dedicated-server pak under the root hides the client's textures and sounds |
 
 The game profile (`ut99`, `unreal`, `ut2004`, `uc2`, `unreal2`, `ut3`, `ue4`)
 comes from the install's marker files or from the mod's file types and
@@ -89,8 +89,7 @@ what would run and stops. `--only` takes a comma list of game ids.
    the report (`<out>/shots/<id>/`). Games with a stock stand-in character also
    get an in-map shot at player start 0: UT99 `BotPack.Soldier`, UT2004
    `HumanMaleA.MercMaleD`.
-4. `unrealizer --json list` on every package, for the asset ledger. Paks are
-   not listed one by one; their ledger comes from batch's own contents.
+4. `unrealizer --json list` on every package, for the asset ledger.
 5. `unrealizer export-sound --all` on every package that holds music (batch
    skips music).
 6. A pose render of every mesh that has a bone animation: the animation with
@@ -100,7 +99,13 @@ what would run and stops. `--only` takes a comma list of game ids.
    (`.lin`, Dreamcast `.dat`; `scan` says which ones hold a map) go through
    `convert --to gltf` and a render of the result, Dreamcast `.pvr` textures
    through `export-texture`, and `.adx` sounds through `export-sound`.
-8. Checks:
+8. UE4/UE5 archives: `batch` writes one file per package and lists no contents,
+   so every package is listed (`list --game <source>`) and its one file is
+   checked: a mesh from its glTF plus a render from the archive (so it comes
+   out textured), a texture and a sound from the written file. `batch` does not
+   convert maps from archives, so each `.umap` goes through `convert --to gltf`
+   and a render of the result.
+9. Checks:
    - renders: blank (nothing drawn), mostly white (untextured), magenta
      (missing texture), tiny in the frame, and a pose shot that looks the same
      as the rest pose;
@@ -156,6 +161,8 @@ What the ledger can't check on its own:
   `AnimSet` and UE4/UE5 `AnimSequence` packages hold no mesh, so they are
   `skipped`.
 - A mesh that is saved empty in its package is `skipped`, not failed.
+- `Default__` objects are the engine's class defaults, not assets. They are
+  `skipped`.
 - Weapons are meshes. A mesh counts as a weapon when its package or name
   contains `weapon`, `pickup` or `WP_`, so the weapon column is a rough guide.
 
@@ -165,7 +172,8 @@ What the ledger can't check on its own:
 
 - `MATRIX.md`: one row per game, one column per asset class, each cell
   pass / warn / fail / skipped. Below it: the games that were not tested and
-  why, then failures and warnings grouped by cause.
+  why, then failures and warnings grouped by cause. Asset names are masked
+  in a cause, so the same error on many assets is one line.
 - `assets.jsonl`: every ledger row of every source in one file.
 
 It also writes `REPORT.md` and `summary.json`:

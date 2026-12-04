@@ -525,6 +525,17 @@ def build_overlay(dest: Path, game_root: Path | None, mod_roots: list[Path], fol
 # ---------------------------------------------------------------------------
 
 
+def written(path: Path, tries: int = 3) -> bool:
+    """True when another process has just written `path`. NFS can still say "no such file"
+    for a moment after we removed the old one: retry."""
+    for k in range(tries):
+        if path.exists():
+            return True
+        if k < tries - 1:
+            time.sleep(0.5)
+    return False
+
+
 def open_image(path: Path, tries: int = 3):
     """Open and decode an image. A file just written over NFS can read short: retry."""
     for k in range(tries):
@@ -1018,7 +1029,7 @@ class Sweep:
 
     def run_lists(self, info: dict, packages: list[dict], units: UnitLog) -> dict[str, dict]:
         """`unrealizer list` on every package: all its exports, grouped for the ledger.
-        Not for paks: there the ledger uses batch's own contents."""
+        Not for paks: `run_paks` lists those."""
         a = self.args
         if info["kind"] == "paks":
             return {}
@@ -1111,7 +1122,7 @@ class Sweep:
                     png.unlink(missing_ok=True)
                     rc, text, _ = self.run(self.cli + ["render", str(gltf), "-o", str(png), "--width", "640", "--height", "480",
                                                        "--transparent", "--shot", "three-quarter"], a.timeout)
-                    if rc != 0 or not png.exists():
+                    if rc != 0 or not written(png):
                         rec |= {"status": "fail", "reason": "render: " + why(rc, text)}
                     else:
                         rec["render"] = str(png)
@@ -1126,7 +1137,7 @@ class Sweep:
             target = dest.with_suffix(".png" if cls == "texture" else ".wav")
             target.parent.mkdir(parents=True, exist_ok=True)
             rc, text, _ = self.run(self.cli + ["export-texture" if cls == "texture" else "export-sound", str(f), "-o", str(target)], a.timeout)
-            if rc != 0 or not target.exists():
+            if rc != 0 or not written(target):
                 rec |= {"status": "fail", "reason": "export: " + why(rc, text)}
             elif cls == "texture" and HAS_PIL:
                 try:
@@ -1148,6 +1159,142 @@ class Sweep:
 
         with ThreadPoolExecutor(a.jobs) as ex:
             return [r for r in ex.map(one, todo) if r]
+
+    def run_paks(self, info: dict, packages: list[dict], units: UnitLog) -> list[dict]:
+        """UE4/UE5 archives. batch writes one file per package and lists no contents, so the
+        ledger rows come from `list` and that one file: a mesh is checked (its glTF) and
+        rendered from the archive, a texture and a sound file are checked. batch does not
+        convert maps from archives, so each .umap goes through `convert --to gltf` and a
+        render of the result. Returns one record per package with its ledger rows."""
+        a = self.args
+        if info["kind"] != "paks":
+            return []
+        conv = self.out / "converted" / info["id"]
+        shots = self.out / "shots" / info["id"]
+        shots.mkdir(parents=True, exist_ok=True)
+        game = ["--game", info["source"]] + self.extra
+
+        def why(rc, text) -> str:
+            return "timed out" if rc == "timeout" else (error_line(text)[-200:] or "no file written")
+
+        def shoot(src: str, rel: str, size: tuple[int, int], extra: list[str]) -> dict:
+            png = shots / (re.sub(r"[\x00/]", "_", rel.replace("/", "__"))[:200] + ".png")
+            png.unlink(missing_ok=True)
+            rc, text, _ = self.run(self.cli + ["render", src, "-o", str(png), "--width", str(size[0]), "--height", str(size[1]),
+                                               "--transparent", "--shot", "three-quarter"] + extra, a.timeout)
+            r = {"png": str(png), "rc": rc}
+            if rc != 0 or not written(png):
+                r["error"] = ("timed out after %ss" % a.timeout) if rc == "timeout" else (text[-400:] or f"rc={rc}, no image")
+            else:
+                try:
+                    r |= check_png(png)
+                except Exception as e:  # noqa: BLE001
+                    r["error"] = f"png: {e}"
+            return r
+
+        def convert_map(path: str) -> tuple[str, str, dict]:
+            dest = conv / "_maps" / path[: -len(".umap")]
+            rc, text, _ = self.run(self.cli + ["convert", path, "--to", "gltf", "-o", str(dest)] + game, a.timeout)
+            gltf = next(iter(sorted(dest.glob("*.gltf"))), None) if dest.is_dir() else None
+            if rc != 0 or not gltf:
+                return "fail", "map not converted: " + why(rc, text), {}
+            g = gltf_check(gltf)
+            if g.get("problem") == "no triangles":
+                return "warn", "converted, but the map has no geometry (0 triangles)", {}
+            if g.get("problem"):
+                return "fail", g["problem"], {}
+            extra = {"triangles": g["triangles"]}
+            if a.render:
+                r = shoot(str(gltf), path, (640, 480), [])
+                if r.get("error"):
+                    return "fail", "render timed out" if r["rc"] == "timeout" else "render: " + error_line(r["error"])[-200:], extra
+                if r.get("coverage", 1) == 0:
+                    return "fail", "blank render", extra
+                extra["render"] = r["png"]
+            unresolved = map_summary(path, dest / "map.json").get("unresolved")
+            if unresolved:
+                return "warn", f"{unresolved} unresolved texture(s)", extra
+            return "pass", "" if a.render else "converted, not rendered", extra
+
+        def check_output(path: str, out: str) -> tuple[str, str, str, dict]:
+            """(kind, status, reason, extra) for the one file batch wrote for a package."""
+            f, ext = conv / out, Path(out).suffix.lower()
+            if ext == ".gltf":
+                g = gltf_check(f)
+                r = shoot(path, path, (360, 360), game) if a.render else None
+                extra = {k: g[k] for k in ("triangles", "anims") if k in g}
+                if r and not r.get("error"):
+                    extra["render"] = r["png"]
+                return ("mesh", *judge_mesh("mesh", True, r, None, g, None), extra)
+            if ext in (".ogg", ".wav"):
+                bad = sound_problem(f)
+                note = None if bad or ext != ".wav" else wav_note(f)
+                if bad:
+                    return "sound", "fail", f"sound {bad}", {}
+                if note:
+                    return "sound", "warn", "silent (every sample the same)" if note == "silent" else "under 10 ms long", {}
+                return "sound", "pass", "", {}
+            if ext == ".png" and HAS_PIL:
+                try:
+                    note = texture_note(f)
+                except Exception as e:  # noqa: BLE001
+                    return "texture", "fail", f"PNG unreadable: {e}"[:200], {}
+                if note:
+                    return "texture", "warn", "one solid colour" if note == "solid" else "fully transparent", {}
+            return ("texture" if ext in (".png", ".tga", ".exr") else "other"), "pass", "", {}
+
+        def one(p):
+            path, st = p["path"], str(p.get("status"))
+            key = f"pak|{path}"
+            if key in units.done:
+                return units.done[key]
+            notes = "; ".join(p.get("notes") or []) if isinstance(p.get("notes"), list) else str(p.get("notes") or "")
+            rows: list[dict] = []
+
+            def row(cls: str, obj: str, status: str, reason: str = "", **extra) -> None:
+                rows.append({"class": cls, "object": obj, "status": status, "reason": reason} | extra)
+
+            rc, text, _ = self.run(self.cli + ["--json", "list", path] + game, a.timeout)
+            exports = (parse_exports(text) if rc == 0 else None) or []
+            is_map = path.lower().endswith(".umap")
+            out = next(iter(p.get("outputs") or []), None)
+            wrote = None if is_map or not out else check_output(path, out)
+            other: dict[str, int] = {}
+            if is_map:
+                status, reason, extra = convert_map(path)
+                row("map", Path(path).stem, status, reason, **extra)
+            for cls, name in exports:
+                ac = ASSET_CLASSES.get(cls)
+                kind = "mesh" if ac in MESH_CLASSES else ac
+                if is_map or ac is None or ac == "map":
+                    other[cls] = other.get(cls, 0) + 1
+                elif name.startswith("Default__"):
+                    row(ac, name, "skipped", "class default object, not an asset")
+                elif wrote and wrote[0] == kind:
+                    row(ac, name, wrote[1], wrote[2], **wrote[3])
+                    wrote = None  # one file per package: it answers for one export
+                elif ac == "animation":
+                    row(ac, name, "skipped", "no mesh in this package plays it; animations are checked through the meshes that do")
+                elif ac == "material":
+                    row(ac, name, "skipped", "checked through the meshes and maps that use it")
+                elif ac == "script":
+                    row(ac, name, "skipped", "no source text in the package")
+                elif cls in ("Cubemap", "TextureCube"):
+                    row(ac, name, "skipped", "cubemap: it only points at its face textures")
+                elif st == "failed":
+                    row(ac, name, "fail", f"convert: {error_line(notes)[-200:]}")
+                else:
+                    row(ac, name, "fail", f"no file written (package {st})")
+            if wrote:  # a file with no export of its kind in the list (or no list at all)
+                row({"mesh": "static_mesh"}.get(wrote[0], wrote[0]), Path(out).stem, wrote[1], wrote[2], **wrote[3])
+            for cls, n in sorted(other.items()):
+                row("other", cls, "skipped", "part of the map" if is_map else "not an asset Unrealizer converts", n=n)
+            if not rows:  # nothing listed at all: still account for the package
+                row("package", Path(path).name, "fail" if st == "failed" else "skipped", f"{st}: {notes}"[:260])
+            return units.add({"key": key, "path": path, "rows": rows})
+
+        with ThreadPoolExecutor(a.jobs) as ex:
+            return list(ex.map(one, [p for p in packages if p.get("status") != "unreadable"]))
 
     def pkg_arg(self, info: dict, p: dict) -> str:
         if info["kind"] == "paks":
@@ -1209,7 +1356,7 @@ class Sweep:
                  "rc": rc, "seconds": round(dt, 2)}
             if pose:
                 r["anim"] = pose[0]
-            if rc != 0 or not png.exists():
+            if rc != 0 or not written(png):
                 r["error"] = ("timed out after %ss" % a.timeout) if rc == "timeout" else (log_text[-400:] or f"rc={rc}, no image")
             else:
                 try:
@@ -1277,8 +1424,15 @@ class Sweep:
             result["gltf_problems"] = [{"package": k[0], "asset": k[2]} | v for k, v in gltf.items()
                                        if v.get("problem") or v.get("bad_anims")]
             result["music"] = [{k: v for k, v in m.items() if k != "key"} for m in music.values()]
-            rows = build_ledger(info, packages, lists, result["renders"], gltf, result["scripts"], music,
-                                items, result["maps"], scripts_ran=not a.no_scripts)
+            if info["kind"] == "paks":
+                rows = [{"game": info.get("game"), "source": sid, "package": x["path"]} | row
+                        | ({"weapon": True} if row["class"] in MESH_CLASSES and WEAPON_RE.search(x["path"]) else {})
+                        for x in self.run_paks(info, packages, units) for row in x["rows"]]
+                result["pak_assets"] = [{k: r.get(k) for k in ("package", "class", "object", "status", "reason", "render") if r.get(k)}
+                                        for r in rows if r["status"] in ("fail", "warn") or r.get("render")]
+            else:
+                rows = build_ledger(info, packages, lists, result["renders"], gltf, result["scripts"], music,
+                                    items, result["maps"], scripts_ran=not a.no_scripts)
             result["loose"] = [{k: v for k, v in x.items() if k != "key"} for x in self.run_loose(info, packages, units)]
             rows += [{"game": info.get("game"), "source": sid, "package": x["path"], "class": x["class"],
                       "object": Path(x["path"]).stem, "status": x["status"], "reason": x["reason"]}
@@ -1392,7 +1546,7 @@ def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[di
         rec = lists.get(path) or {}
         if rec.get("assets") is not None:
             assets, other = rec["assets"], rec["other"]
-        else:  # no export list (paks, or `list` failed): fall back to batch's own contents
+        else:  # no export list (`list` failed): fall back to batch's own contents
             assets = {cls: c.get(key) or [] for cls, key in (
                 ("SkeletalMesh", "skeletal_meshes"), ("LodMesh", "vertex_meshes"), ("StaticMesh", "static_meshes"),
                 ("Texture", "textures"), ("Sound", "sounds"), ("Music", "music"), ("Level", "maps"))}
@@ -1409,6 +1563,9 @@ def build_ledger(info: dict, packages: list[dict], lists: dict, renders: list[di
             ac = ASSET_CLASSES[cls]
             for name in names:
                 low, extra = name.lower(), {}
+                if name.startswith("Default__"):
+                    row(ac, name, "skipped", "class default object, not an asset")
+                    continue
                 if ac in MESH_CLASSES:
                     kind = "static" if ac == "static_mesh" else "mesh"
                     r, ra = rend.get((path, kind, low)), rend.get((path, "mesh-anim", low))
@@ -1634,8 +1791,12 @@ def cmd_all(args) -> int:
     out.mkdir(parents=True, exist_ok=True)
     meta_path = out / "sweep.json"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {"sources": []}
-    known = {s["id"] for s in meta["sources"]}
-    meta["sources"] += [{"source": e["source"], "id": e["id"], "game": e["game"]} for e in entries if e["id"] not in known]
+    ran = {e["id"] for e in entries}  # a source that moved keeps its id and gets its new path
+    meta["sources"] = [s for s in meta["sources"] if s["id"] not in ran] + [
+        {"source": e["source"], "id": e["id"], "game": e["game"]} for e in entries]
+    if args.only:  # a partial run keeps what earlier runs said about the other games
+        looked_at = {x.strip() for x in args.only.split(",")}
+        untested = [u for u in meta.get("untested") or [] if u["id"] not in looked_at] + untested
     meta |= {"cli": args.cli, "games": games, "untested": untested}
     meta_path.write_text(json.dumps(meta, indent=1))
     for e in entries:
@@ -1650,7 +1811,7 @@ def cmd_all(args) -> int:
 # ---------------------------------------------------------------------------
 
 
-def signature(msg: str) -> str:
+def signature(msg: str, limit: int | None = 160) -> str:
     """Group identical errors: drop paths, quoted names and numbers."""
     line = error_line(msg) or msg
     line = re.sub(r"^(Error|error):\s*", "", line.strip())
@@ -1658,7 +1819,7 @@ def signature(msg: str) -> str:
     line = re.sub(r"(['\"`])[^'\"`]*\1", "<name>", line)
     line = re.sub(r"0x[0-9a-fA-F]+", "<hex>", line)
     line = re.sub(r"\d+(\.\d+)?", "<n>", line)
-    return line[:160]
+    return line[:limit]
 
 
 def evaluate(r: dict) -> dict:
@@ -1710,6 +1871,12 @@ def evaluate(r: dict) -> dict:
     for x in r.get("loose") or []:
         if x["status"] == "fail":
             fails.append((f"loose-{x['class']}", f"{x['class']} file `{x['path']}`: {x['reason']}", x["reason"]))
+    for x in r.get("pak_assets") or []:
+        if x["status"] == "fail":
+            fails.append((f"pak-{x['class']}", f"{x['class']} `{x['package']}`: {x['reason']}", x["reason"]))
+    pak_warn = sum(1 for x in r.get("pak_assets") or [] if x["status"] == "warn")
+    if pak_warn:
+        warns.append(f"{pak_warn} archive asset(s) with warnings (see the ledger)")
     loose_warn = sum(1 for x in r.get("loose") or [] if x["status"] == "warn")
     if loose_warn:
         warns.append(f"{loose_warn} loose console file(s) with warnings (see the ledger)")
@@ -1803,6 +1970,22 @@ MATRIX_COLUMNS = (("skeletal_mesh", "Characters / skeletal"), ("vertex_mesh", "V
                   ("map", "Maps"), ("script", "Scripts"), ("package", "Packages"), ("other", "Other"))  # fmt: skip
 
 
+CAUSE_TAIL = 140
+
+
+def cause(row: dict) -> str:
+    """A ledger row's reason with the asset's own names masked, so that the same error on
+    a thousand assets groups into one cause."""
+    reason = row["reason"]
+    names = {row["object"], Path(row["object"]).stem, Path(row["package"]).stem}
+    for name in sorted((n for n in names if len(n) >= 3), key=len, reverse=True):
+        reason = re.sub(re.escape(name), "<name>", reason, flags=re.I)
+    reason = re.sub(r"\b(Sound|StaticMesh|SkeletalMesh|texture|Texture|mesh) [A-Za-z0-9_\-]+", r"\1 <name>", reason)
+    sig = signature(reason, None)
+    # The ledger keeps the end of a long error, so the cut start moves with the name's length.
+    return sig if len(sig) <= CAUSE_TAIL else "..." + sig[-CAUSE_TAIL:]
+
+
 def write_matrix(out: Path, rows: list[tuple[dict, dict | None]], meta: dict) -> dict:
     """assets.jsonl (every ledger row) and MATRIX.md (game x asset class). Returns the counts."""
     games: dict[str, dict[str, dict[str, int]]] = {}
@@ -1824,7 +2007,7 @@ def write_matrix(out: Path, rows: list[tuple[dict, dict | None]], meta: dict) ->
                     d = g.setdefault(cls, {})
                     d[row["status"]] = d.get(row["status"], 0) + n
                 if row["status"] in ("fail", "warn"):
-                    key = (row["status"], row.get("game") or "?", row["class"], signature(row["reason"]))
+                    key = (row["status"], row.get("game") or "?", row["class"], cause(row))
                     reasons[key] += n
                     examples.setdefault(key, f"{row['package']}: {row['object']}")
     names = {g["id"]: g.get("name") or g["id"] for g in meta.get("games") or []}
@@ -1967,6 +2150,10 @@ def cmd_sheets(args) -> int:
         for x in (r or {}).get("loose") or []:
             if x.get("render"):
                 by_kind.setdefault("map", []).append((f"{r['id']}:{Path(x['path']).stem}", x["render"]))
+        for x in (r or {}).get("pak_assets") or []:
+            if x.get("render"):
+                kind = {"map": "map", "static_mesh": "static"}.get(x["class"], "mesh")
+                by_kind.setdefault(kind, []).append((f"{r['id']}:{x['object']}", x["render"]))
     dest = out / "sheets"
     dest.mkdir(exist_ok=True)
     kinds = args.kinds.split(",") if args.kinds else sorted(by_kind)

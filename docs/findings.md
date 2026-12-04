@@ -728,6 +728,65 @@ gives a run on the same commit right away.
 - A full UT99 install takes about 3 minutes through the sweep (batch 131 s, 719
   renders in under a minute, 8 jobs).
 
+## Full asset sweep, first full run (2026-12-03, v0.3.3)
+
+`sweep.py all` over 12 sources: 8.67 million exports listed, 441,028 of them
+asset rows (262,432 pass, 7,720 warn, 2,403 fail, 168,473 skipped), the rest
+actors and other objects. About 1.5 hours for the 11 UE1-UE3 sources and 25
+minutes for UT4, 8 jobs, 63 GB of output. Not tested: UT2003 and UDK (no
+files), UE5 (owner's call).
+
+Tool facts:
+
+- **UT4: point `--game` at the client's `Content/Paks`, not the install root.**
+  The root also holds a `WindowsServer` pak. Its assets are stripped and win
+  over the client's, so every texture fails with "no cooked platform data"
+  (0 of 13,354 packages converted on the first pass).
+- `batch` on a Paks folder writes one file per package and reports no
+  `contents`. It does not convert `.umap` (34 of 38 are "nothing to convert";
+  `convert --game <Paks> <map>.umap --to gltf` does, in 8-17 s a map). A font
+  package with several `Texture2D` pages gets one PNG (16 pages unwritten).
+- `list --game <Paks> <in-archive path>` takes 0.03 s and `render --game` 0.15 s,
+  textured. The glTF that `batch` writes for a pak mesh carries no textures,
+  so a render of that file is white.
+- Over NFS, `unlink` followed by another process writing the same path can
+  still read as "no such file" for a moment: 11 of 47,000 renders were
+  recorded as failed with their PNG on disk. The sweep now retries.
+- Five large UT4 maps timed out at 300 s when eight converted at once onto
+  NFS. Alone they take 8-16 s.
+
+What failed, by game (class-default `Default__*` objects left out):
+
+| Game | Count | What |
+|---|---|---|
+| UC1 | 1,968 | sounds: audio is in XACT banks (catalog: not yet) |
+| UC1 | 116 | static meshes: "failed to load StaticMesh" (catalog: open and list only) |
+| UC1 | 1 | `MenuLevel.lin`: "failed to load linear-load map" |
+| UC2 | 66 | static meshes that fail to load: flat planes and billboards (cloud layers, glass planes, puddles, banners, sky planes) |
+| UC2 | 37 | maps: "compact index ... exceeds maximum encoded length", mostly `MapsOnHold` and `TestMaps` |
+| Unreal II | 89 | textures in `U2.u`: "no mip levels" |
+| Unreal II | 60 | `.u` packages under `System/ParticleRes` that hold a `Level` with no geometry: not playable maps |
+| Unreal II | 5 | BSP index out of range, same `ParticleRes` packages |
+| UT3 Xbox 360 | 7 | textures: "mip smaller than aligned tile" |
+| UT3 Xbox 360 | 2 | `VCTF-Suspense_Necris.xxx` unreadable |
+| UT4 | 16 | extra font pages that `batch` does not write |
+| UT4 | 4 | 741-byte `SoundWave` stubs with no payload |
+| UT4 | 3 | `Vista_01`, `Vista_02` and the map that uses them (`DM-Outpost23`): bounds over 100 km |
+| UT4 | 1 | `Landmass_M` texture does not decode |
+| UT2004, UC2, Dreamcast | 1 each | one texture with no mips each; `HIFU.PVR` |
+
+UT99 PC, Unreal Gold and UT99 PS2 have no failures. Unreal II has no
+skeletal column: its characters are Golem `.gem` files, not package exports.
+
+Largest warning groups: static meshes that render mostly white (UT3 1,005,
+Unreal II 961, UT4 650 of 2,221, UT3 Xbox 360 806, PS3 625, UT2004 163), maps
+with unresolved textures (most UE1 and UT3 maps, all console maps run without
+a stock install), UT2004 skeletal meshes with unresolved textures (303) and
+UC2 characters whose skins live in `T_CharacterSkins.utx` (109).
+
+A map that sits inside a sky sphere renders as the sphere from the outside
+(UT4 `DM-Backspace`, `CTF-Pistola`): the shot is not blank, so it passes.
+
 ## UE1 short palettes (UT99 build 222 menus, 2026-12-03)
 
 - **A `UPalette` can hold fewer than 256 colors.** UT99 prototype build 222
