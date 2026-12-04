@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.2-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.2"></a>
+  <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/release-v0.3.3-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="Release v0.3.3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-FFB61C?style=for-the-badge&amp;labelColor=090808" alt="GPL-3.0 License"></a>
   <a href="docs/games.md"><img src="https://img.shields.io/badge/engines-UE1%20%C2%B7%20UE2%20%C2%B7%20UE3%20%C2%B7%20UE4%20%C2%B7%20UE5%20%2B%20Consoles-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=FFB61C" alt="Engines UE1 UE2 UE3 UE4 UE5 + Consoles"></a>
   <a href="https://github.com/urpackage-org/Unrealizer/releases"><img src="https://img.shields.io/badge/platforms-Windows%20%C2%B7%20Linux-22120C?style=for-the-badge&amp;labelColor=090808&amp;color=969CA6" alt="Windows and Linux"></a>
@@ -26,7 +26,7 @@ My favorite part is the **Character and Weapon Mixer**. You can take a head from
 
 New here? Start with the [quick start](docs/quick-start.md), check the [wiki](docs/wiki/README.md), or jump into the [3D viewer guide](docs/viewer/README.md).
 
-**Watch & Download:** [YouTube Walkthrough (3:28)](https://youtu.be/vZRP-dSqHpI) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.2) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
+**Watch & Download:** [YouTube Walkthrough (3:28)](https://youtu.be/vZRP-dSqHpI) · [GitHub Releases](https://github.com/urpackage-org/Unrealizer/releases/tag/v0.3.3) · [Nexus Mods](https://www.nexusmods.com/unrealtournament2004/mods/2516) · [ModDB](https://www.moddb.com/games/unreal-tournament-2004/downloads/unrealizer-v010) · [GameBanana](https://gamebanana.com/tools/25223) · [urPackage Mod Hub](https://urpackage.github.io/)
 
 ---
 
@@ -163,6 +163,7 @@ Run `unrealizer support` (or read [docs/games.md](docs/games.md)) for the full p
 - **Blender add-on:** Imports packages directly into Blender with skeletons, animations, and textures ([blender/](blender/README.md)).
 - **3D printing:** `unrealizer print` builds watertight STL, 3MF, and OBJ meshes ready for slicers ([docs/3d-printing.md](docs/3d-printing.md)).
 - **Batch export:** `unrealizer batch` converts an entire install or mod folder and generates `batch-report.json` ([docs/batch.md](docs/batch.md)).
+- **Large test sweeps:** `scripts/sweep.py` runs batch conversion, renders, and script extraction over whole installs or mod collections and writes a pass/fail report with contact sheets ([docs/sweep.md](docs/sweep.md)).
 - **Shareable recipes gallery:** `unrealizer recipe check` and `unrealizer recipe gallery` validate mixes and build a static gallery page ([docs/recipes/](docs/recipes/README.md), [built-in examples](docs/recipes/examples/index.html)).
 - **Bug reporter, logs & update checker:** `Help -> Report a Bug...` copies a pre-filled GitHub issue report with local paths redacted and an optional asset header snapshot, alongside rolling 5-session logs and a background release update check.
 
