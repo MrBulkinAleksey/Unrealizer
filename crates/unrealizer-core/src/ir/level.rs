@@ -484,6 +484,8 @@ pub struct IrParticleLod {
     pub color: Option<[[f32; 3]; 2]>,
     pub alpha: Option<[f32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_parameter: Option<IrParticleColorParameter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation: Option<[f32; 2]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rotation_rate: Option<[f32; 2]>,
@@ -625,6 +627,13 @@ pub enum IrParticleParameterValue {
     Actor(u32),
     Scalar(f32),
     Vector([f32; 3]),
+    Color([u8; 4]),
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct IrParticleColorParameter {
+    pub name: String,
+    pub default_color: [u8; 4],
 }
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]

@@ -272,13 +272,15 @@ def _apply_mist(tools, editor, destination, root, sources, actors, imported_part
                  and source['id'] not in imported_particle_ids]
     if not sources or not templates:
         return 0
-    mixer = getattr(unreal, 'UTParticleImportTools', None)
-    if mixer is None:
-        unreal.log_warning('Goo mist needs the Unreal Tournament particle import library')
+    if mixer := getattr(unreal, 'UnrealizerParticleImportTools', None):
+        settings = unreal.UnrealizerImportedParticleSettings()
+    elif mixer := getattr(unreal, 'UTParticleImportTools', None):
+        settings = unreal.UTImportedParticleSettings()
+    else:
+        unreal.log_warning('Goo mist needs the Unrealizer particle import library')
         return 0
     material = _mist_material(tools, destination, root, sources)
     system = _asset(tools, destination, 'P_AcidMist', unreal.ParticleSystem, unreal.ParticleSystemFactoryNew)
-    settings = unreal.UTImportedParticleSettings()
     settings.rate = 3.5
     settings.lifetime = unreal.Vector2D(8.0, 8.0)
     settings.warmup = 10.0

@@ -18,6 +18,11 @@
             "Name": "UnrealizerKismet",
             "Type": "Runtime",
             "LoadingPhase": "Default"
+        },
+        {
+            "Name": "UnrealizerKismetEditor",
+            "Type": "Editor",
+            "LoadingPhase": "Default"
         }
     ]
 }

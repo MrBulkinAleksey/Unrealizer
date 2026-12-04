@@ -225,12 +225,21 @@ def _trail_instance_offsets(source, *, can_split=False):
     return owner_offsets, actor_sources, tuple(particle_sources.items()), tuple(splits), tuple(particle_strands.items())
 
 
+def _particle_import_class(name):
+    return getattr(unreal, 'Unrealizer' + name, None) or getattr(unreal, 'UT' + name, None)
+
+
+def _source_color(rgba):
+    red, green, blue, alpha = rgba
+    return unreal.Color(r=red, g=green, b=blue, a=alpha)
+
+
 def _particle_asset(destination, name, template, source, build_material, world_scale=1.0,
                     build_mesh=None, *, trail_offsets=(), actor_trail_names=(), particle_trail_offsets=(),
                     split_trails=(), particle_strand_offsets=()):
     """Apply the supported UE3 distributions per LOD on a destination-owned Cascade asset."""
     lods = source.get('particle_lods', [])
-    bridge = getattr(unreal, 'UTParticleImportTools', None)
+    bridge = _particle_import_class('ParticleImportTools')
     if not lods or destination is None or bridge is None or not hasattr(bridge, 'apply_imported_lod'):
         return template, False
 
@@ -245,9 +254,10 @@ def _particle_asset(destination, name, template, source, build_material, world_s
     particle_offsets = dict(particle_trail_offsets)
     strand_offsets = dict(particle_strand_offsets)
     module_owner = unreal.new_object(unreal.ParticleSystem) if strand_offsets else None
+    supports_color_parameter = bridge == getattr(unreal, 'UnrealizerParticleImportTools', None)
 
     def needs_template(level, emitter_index):
-        if level is None:
+        if level is None or (level.get('color_parameter') and not supports_color_parameter):
             return True
         # Older map.json files mark all external sources with offsets this way.
         return level['requires_template'] and (
@@ -282,7 +292,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
             if not unique:
                 unreal.log_warning(f'UE3 particle effect {name} has no unique trail source {trail_source["name"]}')
             compatible &= unique
-        if not compatible or not hasattr(unreal, 'UTImportedParticleTrail'):
+        if not compatible or _particle_import_class('ImportedParticleTrail') is None:
             if template is None:
                 return None, False
             continue
@@ -307,7 +317,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
             offset_scale = world_scale if first['local_space'] else 1.0
             offsets = [unreal.Vector(*slots[index % len(slots)]) * offset_scale
                        for index in range(max_trail_count)]
-        settings = unreal.UTImportedParticleTrail()
+        settings = _particle_import_class('ImportedParticleTrail')()
         settings.set_editor_properties({
             'enabled': True,
             'max_trail_count': max_trail_count,
@@ -399,7 +409,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
         raise RuntimeError(f'Could not create source particle asset {path}')
 
     for index, (profile, material, mesh) in enumerate(inputs):
-        basic = unreal.UTImportedParticleSettings()
+        basic = _particle_import_class('ImportedParticleSettings')()
         basic.set_editor_properties({
             'emitter_name': profile.get('emitter_name') or '',
             'rate': (profile['spawn_rate'] or [0.0])[0],
@@ -411,7 +421,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
     def curve_entries(keys):
         entries = []
         for key in keys:
-            point = unreal.UTImportedParticleCurveKey()
+            point = _particle_import_class('ImportedParticleCurveKey')()
             point.set_editor_properties({
                 'time': key['time'], 'value': unreal.Vector(*key['value']),
                 'arrive_tangent': unreal.Vector(*key['arrive']), 'leave_tangent': unreal.Vector(*key['leave']),
@@ -436,7 +446,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
                             for field in ('value', 'arrive', 'leave')}}
                 for key in keys])
 
-        result = unreal.UTImportedBeamDistribution()
+        result = _particle_import_class('ImportedBeamDistribution')()
         if 'range' in source:
             result.set_editor_property('range', [
                 unreal.Vector(*(v * scale for v in endpoint)) for endpoint in source['range']])
@@ -471,7 +481,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
         return parsed
 
     def spawn_volume(source):
-        primitive = unreal.UTImportedParticleSphere()
+        primitive = _particle_import_class('ImportedParticleSphere')()
         primitive.set_editor_properties({
             'radius': scaled_range(source['radius']),
             'center': scaled_vectors(source['center']),
@@ -487,7 +497,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
         for lod_index, level in enumerate(levels):
             if level is None:
                 continue
-            settings = unreal.UTImportedParticleLOD()
+            settings = _particle_import_class('ImportedParticleLOD')()
             settings.set_editor_properties({
                 'enabled': level['enabled'],
                 'local_space': level['local_space'],
@@ -521,13 +531,19 @@ def _particle_asset(destination, name, template, source, build_material, world_s
             })
             if sphere := level.get('sphere'):
                 settings.set_editor_property('sphere', spawn_volume(sphere))
+            if supports_color_parameter and (parameter := level.get('color_parameter')):
+                settings.set_editor_properties({
+                    'has_color_parameter': True,
+                    'color_parameter_name': parameter['name'],
+                    'color_parameter_default': _source_color(parameter['default_color']),
+                })
             for field in ('spawn_rate_parameter', 'alpha_scale_over_life_parameter'):
                 if parameter := level.get(field):
-                    scalar = unreal.UTImportedParticleScalarParameter()
+                    scalar = _particle_import_class('ImportedParticleScalarParameter')()
                     scalar.set_editor_properties(parameter)
                     settings.set_editor_property(field, scalar)
             if parameter := level.get('size_scale_parameter'):
-                vector = unreal.UTImportedParticleVectorParameter()
+                vector = _particle_import_class('ImportedParticleVectorParameter')()
                 vector.set_editor_properties({
                     **parameter,
                     **{field: unreal.Vector(*parameter[field])
@@ -536,7 +552,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
                 })
                 settings.set_editor_property('size_scale_parameter', vector)
             if cylinder := level.get('cylinder'):
-                primitive = unreal.UTImportedParticleCylinder()
+                primitive = _particle_import_class('ImportedParticleCylinder')()
                 primitive.set_editor_properties({
                     'volume': spawn_volume(cylinder),
                     'height': scaled_range(cylinder['height']),
@@ -545,7 +561,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
                 })
                 settings.set_editor_property('cylinder', primitive)
             if point := level.get('point_attractor'):
-                attractor = unreal.UTImportedParticlePointAttractor()
+                attractor = _particle_import_class('ImportedParticlePointAttractor')()
                 attractor.set_editor_properties({
                     **point,
                     'position': scaled_vectors(point['position']),
@@ -556,7 +572,7 @@ def _particle_asset(destination, name, template, source, build_material, world_s
                 })
                 settings.set_editor_property('point_attractor', attractor)
             if collision := level.get('collision'):
-                module = unreal.UTImportedParticleCollision()
+                module = _particle_import_class('ImportedParticleCollision')()
                 module.set_editor_properties({
                     **collision,
                     'damping': [unreal.Vector(*entry) for entry in collision['damping']],
@@ -567,22 +583,22 @@ def _particle_asset(destination, name, template, source, build_material, world_s
                 settings.set_editor_property('trail', trail_settings[emitter_index])
             if beam := level.get('beam'):
                 settings.set_editor_property('beam', beam_settings(
-                    unreal.UTImportedBeam, beam, {'distance': world_scale, 'taper_factor': 1.0, 'taper_scale': 1.0},
+                    _particle_import_class('ImportedBeam'), beam, {'distance': world_scale, 'taper_factor': 1.0, 'taper_scale': 1.0},
                     ('texture_tile_distance', 'speed')))
             for name in ('beam_source', 'beam_target'):
                 if endpoint := level.get(name):
                     settings.set_editor_property(name, beam_settings(
-                        unreal.UTImportedBeamEndpoint, endpoint,
+                        _particle_import_class('ImportedBeamEndpoint'), endpoint,
                         {'position': world_scale, 'tangent': 1.0, 'strength': world_scale}, ('lock_radius',)))
             if noise := level.get('beam_noise'):
                 settings.set_editor_property('beam_noise', beam_settings(
-                    unreal.UTImportedBeamNoise, {**noise, 'apply_scale': noise['scale'] is not None},
+                    _particle_import_class('ImportedBeamNoise'), {**noise, 'apply_scale': noise['scale'] is not None},
                     {'range': world_scale, 'range_scale': 1.0, 'speed': world_scale,
                      'tangent_strength': world_scale, 'scale': 1.0}, ('lock_radius', 'frequency_distance')))
             if level.get('bursts') is not None:
                 bursts = []
                 for entry in level['bursts']:
-                    burst = unreal.UTImportedParticleBurst()
+                    burst = _particle_import_class('ImportedParticleBurst')()
                     burst.set_editor_properties(entry)
                     bursts.append(burst)
                 settings.set_editor_properties({'has_bursts': True, 'bursts': bursts,
@@ -697,13 +713,16 @@ def _import_particle_emitters(editor, sources, particle_systems, build_particle_
             elif 'vector' in parameter:
                 scale = world_scale if name.casefold() in vector_parameters else 1.0
                 component.set_vector_parameter(name, unreal.Vector(*(v * scale for v in parameter['vector'])))
+            elif 'color' in parameter:
+                color = unreal.MathLibrary.conv_color_to_linear_color(_source_color(parameter['color']))
+                component.set_color_parameter(name, color)
         imported.append(actor)
         placements[source['id']] = actor
         pending.append((source, component, template, restored, actor_sources))
 
     # All emitter placements exist before assigning an actor parameter, even when
     # the receiver occurs later in the UE3 level's actor array.
-    bridge = getattr(unreal, 'UTParticleImportTools', None)
+    bridge = _particle_import_class('ParticleImportTools')
     anchors = {}
     for source, component, template, restored, actor_sources in pending:
         actor_parameters = [(parameter['name'], parameter['actor'], None)

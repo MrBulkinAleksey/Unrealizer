@@ -297,10 +297,11 @@ Other connections can still be inspected by opening their imported clips.
 Without the runtime plugin, use `preview_delayed_matinee=True` to preview
 recognized delayed Play/Reverse pairs on a shared loop.
 
-With the UnrealizerKismet runtime plugin and `UTParticleImportTools`, imported
-world-space Cascade ribbons can keep distinct offsets on each strand of a
-particle-driven trail. The importer keeps the original emitter's particle
-source selection and applies instance overrides from `TrailSourceOffsetN`.
+The UE 5.9 plugin also builds an editor module for importing supported Cascade
+effects in any destination project. World-space ribbons keep distinct offsets
+on each strand of a particle-driven trail, including `TrailSourceOffsetN`
+instance overrides. `ParticleModuleColorByParameter` restores the spawn color
+and alpha from the source default or the placed emitter's named color parameter.
 
 PC UT3 `AmbientSoundSimple` and `AmbientSoundNonLoop` emitters export their
 shared WAV files under `audio/`. The importer places editable ambient actors
@@ -328,7 +329,7 @@ mask under `liquids/`. The Unreal importer applies two scrolling normal
 layers, animated color and refraction to the original surface placements.
 It also imports axis-aligned `UTSlimeVolume` brushes when it can read the
 class defaults from `UTGame.u`. Goo mist uses the supported `P_UN_Liquid_GooFalls`
-profile in projects that expose `UTParticleImportTools` to Editor Python.
+profile with the UnrealizerKismet plugin enabled.
 These liquid graphs are UE5 approximations of the original materials.
 
 For supported two-stop vertical lifts in PC UT3 maps, `map.json` records the

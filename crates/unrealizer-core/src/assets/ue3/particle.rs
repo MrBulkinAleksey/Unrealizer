@@ -4,9 +4,10 @@ use super::material::{export_bytes, tagged, tagged_len, Tagged};
 use super::props;
 use crate::assets::common::{export_class_name, object_name, read_fname_text, PkgReader};
 use crate::ir::level::{
-    IrCurveKey, IrDistributionKey, IrParticleBurst, IrParticleCollision, IrParticleCylinder, IrParticleInstanceParameter,
-    IrParticleLod, IrParticleParameterValue, IrParticlePointAttractor, IrParticleScalarParameter,
-    IrParticleSettings, IrParticleSphere, IrParticleVectorParameter,
+    IrCurveKey, IrDistributionKey, IrParticleBurst, IrParticleCollision, IrParticleColorParameter,
+    IrParticleCylinder, IrParticleInstanceParameter, IrParticleLod, IrParticleParameterValue,
+    IrParticlePointAttractor, IrParticleScalarParameter, IrParticleSettings, IrParticleSphere,
+    IrParticleVectorParameter,
 };
 use crate::package::{ObjectRef, Package};
 
@@ -44,6 +45,10 @@ pub(super) fn instance_parameters(pkg: &Package, bytes: &[u8]) -> Option<Vec<IrP
             "3" | "PSPT_Vector" => {
                 let value = payload(&values, "Vector").map_or(Some([0.0; 3]), |bytes| floats(pkg, bytes))?;
                 IrParticleParameterValue::Vector(value)
+            }
+            "5" | "PSPT_Color" => {
+                let Some(color) = read_color(&values, "Color", [0; 4]) else { continue };
+                IrParticleParameterValue::Color(color)
             }
             _ => continue,
         };
@@ -444,6 +449,22 @@ pub(crate) fn read_module(pkg: &Package, data: &[u8], index: usize, lod: &mut Ir
         "ParticleModuleColor" => {
             lod.color = vector("StartColor");
             lod.alpha = scalar("StartAlpha");
+            lod.requires_template |= lod.color_parameter.is_some();
+        }
+        "ParticleModuleColorByParameter" => {
+            if lod.color_parameter.is_some()
+                || lod.color.is_some()
+                || lod.alpha.is_some()
+                || !lod.color_over_life.is_empty()
+                || !lod.color_scale_over_life.is_empty()
+                || flag("bSpawnModule") == Some(false)
+                || flag("bUpdateModule") == Some(true)
+            {
+                lod.requires_template = true;
+            } else {
+                lod.color_parameter = color_parameter(pkg, &values);
+                lod.requires_template = lod.color_parameter.is_none();
+            }
         }
         "ParticleModuleSubUV" => {
             lod.sub_uv_index = payload(&values, "SubImageIndex")
@@ -527,6 +548,45 @@ fn flag(values: &Tagged<'_>, name: &str, default: bool) -> bool {
         .iter()
         .find(|(tag, _)| tag.name == name)
         .map_or(default, |(tag, _)| tag.bool_value)
+}
+
+fn color_parameter(pkg: &Package, values: &Tagged<'_>) -> Option<IrParticleColorParameter> {
+    let name = match payload(values, "ColorParam") {
+        Some(bytes) => read_fname_text(&mut PkgReader::new(bytes, pkg), pkg).ok()?,
+        None => "None".into(),
+    };
+    Some(IrParticleColorParameter {
+        name,
+        default_color: read_color(values, "DefaultColor", [255; 4])?,
+    })
+}
+
+fn read_color(values: &Tagged<'_>, name: &str, default: [u8; 4]) -> Option<[u8; 4]> {
+    let Some((tag, bytes)) = values.iter().find(|(tag, _)| tag.name == name) else {
+        return Some(default);
+    };
+    if tag.struct_name.as_deref() != Some("Color") {
+        return None;
+    }
+    let &[blue, green, red, alpha]: &[u8; 4] = (*bytes).try_into().ok()?;
+    Some([red, green, blue, alpha])
+}
+
+#[test]
+fn particle_color_reads_cooked_bgra_without_losing_alpha() {
+    let tag = props::PropTag {
+        name: "Color".into(),
+        type_name: "StructProperty".into(),
+        size: 4,
+        array_index: 0,
+        bool_value: false,
+        struct_name: Some("Color".into()),
+    };
+    let valid = vec![(tag.clone(), &[17, 83, 246, 128][..])];
+    let truncated = vec![(tag, &[17, 83, 246][..])];
+    assert_eq!(read_color(&valid, "Color", [0; 4]), Some([246, 83, 17, 128]));
+    assert_eq!(read_color(&truncated, "Color", [0; 4]), None);
+    assert_eq!(read_color(&valid, "DefaultColor", [255; 4]), Some([255; 4]));
 }
 
 fn axes(values: &Tagged<'_>) -> ([bool; 3], [bool; 3]) {
