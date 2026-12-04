@@ -483,6 +483,15 @@ pub fn read_texture_with_tfc(
             });
         }
         let (width, height) = (width as u32, height as u32);
+        // Once a mip has started the packed tail (a side of 16 texels or
+        // less), the smaller mips after it share that tile at other offsets.
+        if is_xbox360
+            && mips
+                .last()
+                .is_some_and(|m: &IrTextureMip| m.width <= 16 || m.height <= 16)
+        {
+            break;
+        }
         let mip_bytes = if is_xbox360 {
             match texture::xbox360::untile_xbox360(format, &mip_bytes, width, height) {
                 Ok(untiled) => untiled,

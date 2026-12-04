@@ -141,8 +141,9 @@ pub(super) fn parse_static_mesh(
     // Collision reference object (f108) — dropped.
     let _f108 = r.read_compact_index()?;
 
-    // UC2 index buffers are triangle strips, and a section's `NumFaces`
-    // counts indices (UEViewer: "UE2X uses NumFaces as LastIndex").
+    // UC2 index buffers are triangle strips. A strip section's `NumFaces`
+    // counts its triangles, so the strip spans `NumFaces + 2` indices (every
+    // UC2 section checked runs exactly to the next section's `FirstIndex`).
     let (sections, indices) = if pkg.header.is_uc2() {
         strips_to_lists(&sections, &indices)
     } else {
@@ -176,8 +177,9 @@ fn strips_to_lists(sections: &[RawSection], strip: &[u32]) -> (Vec<RawSection>, 
         let start = (sec.first_index as usize).min(strip.len());
         let first = out.len() as u32;
         if sec.is_strip {
+            // A strip of N triangles has N + 2 indices.
             let end = start
-                .saturating_add(sec.num_faces as usize)
+                .saturating_add(sec.num_faces as usize + 2)
                 .min(strip.len());
             for i in start..end.saturating_sub(2) {
                 let (a, b, c) = (strip[i], strip[i + 1], strip[i + 2]);
@@ -328,7 +330,7 @@ mod tests {
             RawSection {
                 is_strip: true,
                 first_index: 0,
-                num_faces: 4,
+                num_faces: 2,
             },
             RawSection {
                 is_strip: false,
@@ -336,7 +338,7 @@ mod tests {
                 num_faces: 2,
             },
         ];
-        // Strip: [0, 1, 2, 3] -> (0,1,2), (2,1,3).
+        // Strip of 2 triangles: [0, 1, 2, 3] -> (0,1,2), (2,1,3).
         // List: [4, 5, 6, 7, 8, 9] -> unchanged.
         let indices = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9];
         let (out_secs, out_idx) = strips_to_lists(&sections, &indices);
@@ -344,5 +346,19 @@ mod tests {
         assert_eq!((out_secs[0].first_index, out_secs[0].num_faces), (0, 2));
         assert_eq!((out_secs[1].first_index, out_secs[1].num_faces), (6, 2));
         assert_eq!(out_idx, vec![0, 1, 2, 2, 1, 3, 4, 5, 6, 7, 8, 9]);
+    }
+
+    #[test]
+    fn strips_to_lists_keeps_the_last_two_indices_of_each_strip() {
+        // A UC2 flat plane: one strip section, NumFaces 2, four indices.
+        // Reading only NumFaces indices left it with no triangles at all.
+        let sections = [RawSection {
+            is_strip: true,
+            first_index: 0,
+            num_faces: 2,
+        }];
+        let (out_secs, out_idx) = strips_to_lists(&sections, &[1, 2, 0, 3]);
+        assert_eq!(out_secs[0].num_faces, 2);
+        assert_eq!(out_idx, vec![1, 2, 0, 0, 2, 3]);
     }
 }

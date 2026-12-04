@@ -71,6 +71,11 @@ pub fn read_texture(pkg: &Package, data: &[u8]) -> Result<IrTexture> {
     read_texture_export(pkg, export, data)
 }
 
+/// Error message for a texture whose mips are all saved with no bytes: there
+/// is nothing to convert (the asset sweep counts it as skipped, not failed).
+pub const EMPTY_TEXTURE: &str =
+    "texture saved empty: its mips hold no pixel data (nothing to convert)";
+
 /// Read every exportable `UTexture` in the package, in export order.
 /// Placeholder textures with zero pixel data (`TEXF_NODATA` or no non-empty
 /// mips) are skipped while real decode errors propagate.
@@ -84,7 +89,7 @@ pub fn read_all_textures(pkg: &Package, data: &[u8]) -> Result<Vec<IrTexture>> {
         match read_texture_export(pkg, e, data) {
             Ok(tex) => out.push(tex),
             Err(ParseError::InvalidData { message, .. })
-                if message == "texture has no mip levels" => {}
+                if message == "texture has no mip levels" || message == EMPTY_TEXTURE => {}
             Err(ParseError::Unsupported(message))
                 if message.starts_with("texture format 6 for UE2") => {}
             Err(err) => return Err(err),
@@ -187,6 +192,15 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         .iter()
         .position(|(bytes, _, _)| !bytes.is_empty())
         .unwrap_or(0);
+    // No mips, or every mip saved with zero bytes (Unreal II `U2.u` sprite
+    // frames, a UT2004 `X_jm-prefabs` brick): the package holds no pixels for
+    // this texture at all.
+    if raw_mips.iter().all(|(bytes, _, _)| bytes.is_empty()) {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: EMPTY_TEXTURE.into(),
+        });
+    }
     let mut texture = IrTexture::new(export.object_name.clone());
     // UE2 ignores surface PolyFlags and uses these texture properties
     // (UEViewer `UnTexture2.cpp`); UE1 uses PolyFlags, so leave them false.

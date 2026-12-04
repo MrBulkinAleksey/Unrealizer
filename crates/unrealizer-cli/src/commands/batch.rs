@@ -341,7 +341,7 @@ fn run_archives_inner(
             };
             let stem = &safe_path[..safe_path.rfind('.').unwrap_or(safe_path.len())];
             let out = output.join(stem);
-            let result = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<PathBuf> {
+            let result = catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<Vec<PathBuf>> {
                 std::fs::create_dir_all(out.parent().unwrap_or(&output))?;
                 if mesh {
                     let m = super::ue45::read_mesh(&loaded)?;
@@ -349,14 +349,34 @@ fn run_archives_inner(
                     os.push(".gltf");
                     let gltf = PathBuf::from(os);
                     super::export_mesh::write_gltf(&m, &gltf)?;
-                    Ok(gltf)
+                    Ok(vec![gltf])
                 } else if texture {
-                    let t = super::ue45::read_texture(&loaded, None)?;
-                    let mut os = out.as_os_str().to_os_string();
-                    os.push(".png");
-                    let png = PathBuf::from(os);
-                    std::fs::write(&png, unrealizer_core::export::png::encode_texture_png(&t)?)?;
-                    Ok(png)
+                    // The first Texture2D keeps the package's name; further
+                    // ones (font pages) get `<package>_<texture>.png`.
+                    let names: Vec<&str> = loaded
+                        .package
+                        .exports
+                        .iter()
+                        .zip(&classes)
+                        .filter(|(_, c)| *c == "Texture2D")
+                        .map(|(e, _)| e.object_name.as_str())
+                        .collect();
+                    let mut pngs = Vec::with_capacity(names.len());
+                    for (i, name) in names.iter().enumerate() {
+                        let t = super::ue45::read_texture(&loaded, Some(name))?;
+                        let mut os = out.as_os_str().to_os_string();
+                        if i > 0 {
+                            os.push(format!("_{}", safe_name(name)));
+                        }
+                        os.push(".png");
+                        let png = PathBuf::from(os);
+                        std::fs::write(
+                            &png,
+                            unrealizer_core::export::png::encode_texture_png(&t)?,
+                        )?;
+                        pngs.push(png);
+                    }
+                    Ok(pngs)
                 } else {
                     let s = unrealizer_core::assets::sound::read_first_sound_with_bulk(
                         &loaded.package,
@@ -368,14 +388,16 @@ fn run_archives_inner(
                     os.push(s.format.extension());
                     let dest = PathBuf::from(os);
                     std::fs::write(&dest, &s.data)?;
-                    Ok(dest)
+                    Ok(vec![dest])
                 }
             }));
             match result {
-                Ok(Ok(file)) => {
+                Ok(Ok(files)) => {
                     rep.status = "converted";
-                    if let Ok(rel) = file.strip_prefix(&output) {
-                        rep.outputs.push(rel.display().to_string());
+                    for file in files {
+                        if let Ok(rel) = file.strip_prefix(&output) {
+                            rep.outputs.push(rel.display().to_string());
+                        }
                     }
                 }
                 Ok(Err(e)) => {

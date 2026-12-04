@@ -94,7 +94,7 @@ pub fn run(
     let s = match object {
         Some(name) => sound::read_sound_by_name(&pkg, name, &raw, ubulk)?,
         None => sound::read_first_sound_with_bulk(&pkg, &raw, ubulk)
-            .context("no sound or music export found")
+            .context("no sound could be read from this package")
             .map_err(|e| super::explain_missing_asset(e, package_path))?,
     };
     let to_wav = wav || has_ext(output, "wav");
