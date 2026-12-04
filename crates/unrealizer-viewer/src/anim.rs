@@ -49,6 +49,9 @@ pub struct Skin {
     pub animations: Vec<ViewAnimation>,
     /// True when bind/inverse-bind/animations live in glTF meters/Y-up space.
     gltf_space: bool,
+    /// Model-space placement put in front of the skeleton (UE2 `RotOrigin`
+    /// tilt); the mesh's bind positions are already placed with it.
+    base: Mat4,
 }
 
 /// A posed mesh: skinned vertices plus bone positions.
@@ -114,6 +117,7 @@ impl Skin {
                 .collect(),
             animations: Vec::new(),
             gltf_space: false,
+            base: Mat4::IDENTITY,
         };
         skin.inverse_bind = skin
             .globals(&skin.bind_local)
@@ -130,6 +134,13 @@ impl Skin {
 
     /// Build a skin directly from glTF joint transforms, inverse bind matrices,
     /// vertex skin weights, and animations (evaluated in glTF space).
+    /// Place the skeleton with `base` (bind positions given to [`Skin::pose`]
+    /// must already be transformed by it).
+    pub fn with_base(mut self, base: Mat4) -> Self {
+        self.base = base;
+        self
+    }
+
     pub fn from_gltf(
         parents: Vec<Option<usize>>,
         bind_local: Vec<(Vec3, Quat, Vec3)>,
@@ -151,6 +162,7 @@ impl Skin {
             influences,
             animations,
             gltf_space: true,
+            base: Mat4::IDENTITY,
         })
     }
 
@@ -208,11 +220,16 @@ impl Skin {
                 },
             )
             .collect();
-        let globals = self.globals(&locals);
+        let globals: Vec<Mat4> = self
+            .globals(&locals)
+            .iter()
+            .map(|g| self.base * *g)
+            .collect();
+        let base_inverse = self.base.inverse();
         let skinning: Vec<Mat4> = globals
             .iter()
             .zip(&self.inverse_bind)
-            .map(|(g, ib)| *g * *ib)
+            .map(|(g, ib)| *g * *ib * base_inverse)
             .collect();
 
         let mut out_p = Vec::with_capacity(positions.len());

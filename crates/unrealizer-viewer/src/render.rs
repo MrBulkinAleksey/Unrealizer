@@ -322,12 +322,29 @@ pub(crate) struct LineVertex {
 }
 
 struct GpuModel {
-    vertices: wgpu::Buffer,
-    indices: wgpu::Buffer,
+    /// Vertex/index buffers, split so each fits `max_buffer_size`. Empty when
+    /// the mesh has no drawable triangles.
+    parts: Vec<GpuPart>,
     model_bind: wgpu::BindGroup,
     materials: Vec<(wgpu::BindGroup, unrealizer_core::ir::material::BlendMode)>,
+    wire: Vec<(wgpu::Buffer, u32)>,
+}
+
+struct GpuPart {
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
     sections: Vec<(usize, u32, u32)>,
-    wire: Option<(wgpu::Buffer, u32)>,
+    /// Source vertex of each GPU vertex when the mesh was split; `None` when
+    /// the part holds every vertex in order.
+    remap: Option<Vec<u32>>,
+}
+
+/// CPU side of a [`GpuPart`].
+#[derive(Debug, PartialEq)]
+struct PartData {
+    indices: Vec<u32>,
+    sections: Vec<(usize, u32, u32)>,
+    remap: Option<Vec<u32>>,
 }
 
 struct Targets {
@@ -737,8 +754,17 @@ impl ViewportRenderer {
         let visible = scene.models().iter().filter(|m| m.visible);
         for (gpu, m) in self.models.iter_mut().zip(visible) {
             let vertices = mesh_vertices(&m.mesh, m.pose.as_deref());
-            queue.write_buffer(&gpu.vertices, 0, bytemuck::cast_slice(&vertices));
-            gpu.wire = line_buffer(
+            for part in &gpu.parts {
+                match &part.remap {
+                    None => queue.write_buffer(&part.vertices, 0, bytemuck::cast_slice(&vertices)),
+                    Some(remap) => {
+                        let picked: Vec<MeshVertex> =
+                            remap.iter().map(|&i| vertices[i as usize]).collect();
+                        queue.write_buffer(&part.vertices, 0, bytemuck::cast_slice(&picked));
+                    }
+                }
+            }
+            gpu.wire = line_buffers(
                 device,
                 &wire_vertices(&m.mesh, m.transform, m.pose.as_deref()),
             );
@@ -845,21 +871,43 @@ impl ViewportRenderer {
             .collect();
 
         let wire = wire_vertices(mesh, transform, pose);
+        let parts = split_parts(
+            vertices.len(),
+            indices,
+            sections,
+            device.limits().max_buffer_size,
+        )
+        .into_iter()
+        .map(|part| {
+            let picked: Vec<MeshVertex>;
+            let part_vertices = match &part.remap {
+                None => &vertices,
+                Some(remap) => {
+                    picked = remap.iter().map(|&i| vertices[i as usize]).collect();
+                    &picked
+                }
+            };
+            GpuPart {
+                vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("vertices"),
+                    contents: bytemuck::cast_slice(part_vertices),
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                }),
+                indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("indices"),
+                    contents: bytemuck::cast_slice(&part.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                }),
+                sections: part.sections,
+                remap: part.remap,
+            }
+        })
+        .collect();
         GpuModel {
-            vertices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("vertices"),
-                contents: bytemuck::cast_slice(&vertices),
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-            }),
-            indices: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("indices"),
-                contents: bytemuck::cast_slice(&indices),
-                usage: wgpu::BufferUsages::INDEX,
-            }),
+            parts,
             model_bind,
             materials,
-            sections,
-            wire: line_buffer(device, &wire),
+            wire: line_buffers(device, &wire),
         }
     }
 
@@ -994,11 +1042,15 @@ impl ViewportRenderer {
 
                 // Pass 1: opaque and alpha-tested (masked) surfaces write depth.
                 pass.set_pipeline(&self.mesh_pipeline);
-                for m in &self.models {
+                for (m, p) in self
+                    .models
+                    .iter()
+                    .flat_map(|m| m.parts.iter().map(move |p| (m, p)))
+                {
                     pass.set_bind_group(1, &m.model_bind, &[]);
-                    pass.set_vertex_buffer(0, m.vertices.slice(..));
-                    pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                    for &(material, start, count) in &m.sections {
+                    pass.set_vertex_buffer(0, p.vertices.slice(..));
+                    pass.set_index_buffer(p.indices.slice(..), wgpu::IndexFormat::Uint32);
+                    for &(material, start, count) in &p.sections {
                         if count == 0 {
                             continue;
                         }
@@ -1020,8 +1072,12 @@ impl ViewportRenderer {
                     (&self.modulate_pipeline, BlendMode::Modulate),
                 ] {
                     let mut bound_pipeline = false;
-                    for m in &self.models {
-                        let has_match = m.sections.iter().any(|&(mat, _, count)| {
+                    for (m, p) in self
+                        .models
+                        .iter()
+                        .flat_map(|m| m.parts.iter().map(move |p| (m, p)))
+                    {
+                        let has_match = p.sections.iter().any(|&(mat, _, count)| {
                             count > 0
                                 && m.materials
                                     .get(mat)
@@ -1036,9 +1092,9 @@ impl ViewportRenderer {
                             bound_pipeline = true;
                         }
                         pass.set_bind_group(1, &m.model_bind, &[]);
-                        pass.set_vertex_buffer(0, m.vertices.slice(..));
-                        pass.set_index_buffer(m.indices.slice(..), wgpu::IndexFormat::Uint32);
-                        for &(material, start, count) in &m.sections {
+                        pass.set_vertex_buffer(0, p.vertices.slice(..));
+                        pass.set_index_buffer(p.indices.slice(..), wgpu::IndexFormat::Uint32);
+                        for &(material, start, count) in &p.sections {
                             if count == 0 {
                                 continue;
                             }
@@ -1064,7 +1120,7 @@ impl ViewportRenderer {
             if options.mode.draws_wire() {
                 pass.set_pipeline(&self.line_pipeline);
                 for m in &self.models {
-                    if let Some((buf, count)) = &m.wire {
+                    for (buf, count) in &m.wire {
                         pass.set_vertex_buffer(0, buf.slice(..));
                         pass.draw(0..*count, 0..1);
                     }
@@ -1341,17 +1397,96 @@ fn mesh_vertices(mesh: &ViewMesh, pose: Option<&Pose>) -> Vec<MeshVertex> {
         .collect()
 }
 
-fn line_buffer(device: &wgpu::Device, lines: &[LineVertex]) -> Option<(wgpu::Buffer, u32)> {
-    (!lines.is_empty()).then(|| {
-        (
-            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("lines"),
-                contents: bytemuck::cast_slice(lines),
-                usage: wgpu::BufferUsages::VERTEX,
-            }),
-            lines.len() as u32,
-        )
-    })
+/// Line-list buffers, chunked (whole line pairs) to fit `max_buffer_size`.
+/// Empty input gives no buffers (wgpu cannot bind an empty slice).
+fn line_buffers(device: &wgpu::Device, lines: &[LineVertex]) -> Vec<(wgpu::Buffer, u32)> {
+    let max = device.limits().max_buffer_size / std::mem::size_of::<LineVertex>() as u64;
+    let chunk = (max.min(u32::MAX as u64) as usize & !1).max(2);
+    lines
+        .chunks(chunk)
+        .map(|c| {
+            (
+                device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("lines"),
+                    contents: bytemuck::cast_slice(c),
+                    usage: wgpu::BufferUsages::VERTEX,
+                }),
+                c.len() as u32,
+            )
+        })
+        .collect()
+}
+
+/// Split a mesh's triangles into parts whose vertex and index buffers each fit
+/// in `max_bytes`. A mesh that fits stays one part with no remap; a mesh with
+/// no triangles gives no parts (wgpu cannot bind an empty buffer slice).
+fn split_parts(
+    vertex_count: usize,
+    indices: Vec<u32>,
+    sections: Vec<(usize, u32, u32)>,
+    max_bytes: u64,
+) -> Vec<PartData> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    let vertex_size = std::mem::size_of::<MeshVertex>() as u64;
+    if vertex_count as u64 * vertex_size <= max_bytes && indices.len() as u64 * 4 <= max_bytes {
+        return vec![PartData {
+            indices,
+            sections,
+            remap: None,
+        }];
+    }
+    let max_verts = (max_bytes / vertex_size).max(3) as usize;
+    let max_indices = ((max_bytes / 4) as usize / 3 * 3).max(3);
+    let mut slot = vec![u32::MAX; vertex_count];
+    let mut parts = Vec::new();
+    let mut part = PartData {
+        indices: Vec::new(),
+        sections: Vec::new(),
+        remap: Some(Vec::new()),
+    };
+    for &(material, start, count) in &sections {
+        let (tris, _) = indices[start as usize..(start + count) as usize].as_chunks::<3>();
+        for tri in tris {
+            let remap = part.remap.as_mut().expect("split parts remap");
+            let mut fresh = 0;
+            for (k, &v) in tri.iter().enumerate() {
+                if slot[v as usize] == u32::MAX && !tri[..k].contains(&v) {
+                    fresh += 1;
+                }
+            }
+            if remap.len() + fresh > max_verts || part.indices.len() + 3 > max_indices {
+                for &v in remap.iter() {
+                    slot[v as usize] = u32::MAX;
+                }
+                parts.push(std::mem::replace(
+                    &mut part,
+                    PartData {
+                        indices: Vec::new(),
+                        sections: Vec::new(),
+                        remap: Some(Vec::new()),
+                    },
+                ));
+            }
+            if part.sections.last().is_none_or(|s| s.0 != material) {
+                part.sections.push((material, part.indices.len() as u32, 0));
+            }
+            let remap = part.remap.as_mut().expect("split parts remap");
+            for &v in tri {
+                if slot[v as usize] == u32::MAX {
+                    slot[v as usize] = remap.len() as u32;
+                    remap.push(v);
+                }
+                part.indices.push(slot[v as usize]);
+            }
+            part.sections.last_mut().expect("section pushed above").2 += 3;
+        }
+    }
+    if !part.indices.is_empty() {
+        parts.push(part);
+    }
+    parts
 }
 
 fn wire_vertices(mesh: &ViewMesh, transform: Mat4, pose: Option<&Pose>) -> Vec<LineVertex> {
@@ -1424,6 +1559,62 @@ fn bone_line_vertices(mesh: &ViewMesh, transform: Mat4, pose: Option<&Pose>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn split_parts_skips_empty_meshes() {
+        assert!(split_parts(0, Vec::new(), vec![(0, 0, 0)], 1 << 20).is_empty());
+    }
+
+    #[test]
+    fn split_parts_keeps_small_meshes_whole() {
+        let parts = split_parts(3, vec![0, 1, 2], vec![(0, 0, 3)], 1 << 20);
+        assert_eq!(
+            parts,
+            vec![PartData {
+                indices: vec![0, 1, 2],
+                sections: vec![(0, 0, 3)],
+                remap: None,
+            }]
+        );
+    }
+
+    #[test]
+    fn split_parts_fits_every_part_under_the_limit() {
+        // A 4x4 grid quad strip: 25 vertices, 32 triangles, two materials.
+        let mut indices = Vec::new();
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let v = y * 5 + x;
+                indices.extend([v, v + 1, v + 5, v + 1, v + 6, v + 5]);
+            }
+        }
+        let sections = vec![(0, 0, 48), (1, 48, 48)];
+        let vsize = std::mem::size_of::<MeshVertex>() as u64;
+        let max_bytes = 8 * vsize; // 8 vertices, 8 indices per part
+        let parts = split_parts(25, indices.clone(), sections, max_bytes);
+        assert!(parts.len() > 1);
+        let mut rebuilt = Vec::new();
+        for p in &parts {
+            let remap = p.remap.as_ref().unwrap();
+            assert!(remap.len() as u64 * vsize <= max_bytes);
+            assert!(p.indices.len() as u64 * 4 <= max_bytes);
+            let mut covered = 0;
+            for &(material, start, count) in &p.sections {
+                assert_eq!(start, covered);
+                covered += count;
+                for &i in &p.indices[start as usize..(start + count) as usize] {
+                    rebuilt.push((material, remap[i as usize]));
+                }
+            }
+            assert_eq!(covered as usize, p.indices.len());
+        }
+        let expected: Vec<(usize, u32)> = indices
+            .iter()
+            .enumerate()
+            .map(|(k, &v)| (usize::from(k >= 48), v))
+            .collect();
+        assert_eq!(rebuilt, expected);
+    }
 
     #[test]
     fn grid_spacing_scales_by_decades() {

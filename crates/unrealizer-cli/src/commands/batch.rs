@@ -16,8 +16,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
+use unrealizer_core::assets::common::export_class_name;
 use unrealizer_core::assets::sound::read_sound_export;
+use unrealizer_core::convert::map::{default_search_dirs, expand_search_dir, PackageSearch};
 use unrealizer_core::diagnose::{self, export_kinds, ExportKind, PackageContents, Problem};
+use unrealizer_core::games::{game_for_package_version, install_search_dirs, Game};
 use unrealizer_core::package::{EngineGeneration, Package};
 
 /// Options for [`run`].
@@ -116,15 +119,20 @@ pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<
     // whatever sits in the --search folders.
     let mut known: Vec<String> = files.iter().map(|f| package_name(f)).collect();
     for dir in &opts.search {
-        known.extend(
-            scan(dir)
-                .unwrap_or_default()
-                .iter()
-                .map(|f| package_name(f)),
-        );
+        known.extend(package_names_in(&expand_search_dir(dir)));
     }
     known.sort();
     known.dedup();
+    // Stock packages of this machine's game installs, which the converters
+    // fall back to (`default_search_dirs`), per game.
+    let installed: Vec<(Game, Vec<String>)> = [Game::Ut99, Game::Ut2004, Game::Ut3]
+        .into_iter()
+        .map(|g| {
+            let mut names = package_names_in(&install_search_dirs(g));
+            names.sort();
+            (g, names)
+        })
+        .collect();
 
     let jobs = opts
         .jobs
@@ -152,7 +160,7 @@ pub fn run(source: &Path, output: &Path, opts: &BatchOptions) -> anyhow::Result<
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
                 let Some(file) = files.get(i) else { break };
-                let report = process(&exe, source, file, &output, &known, opts);
+                let report = process(&exe, source, file, &output, &known, &installed, opts);
                 let n = done.fetch_add(1, Ordering::Relaxed) + 1;
                 eprintln!(
                     "[{n:>width$}/{total}] {}",
@@ -264,7 +272,6 @@ fn run_archives_inner(
     opts: &BatchOptions,
     started: Instant,
 ) -> anyhow::Result<()> {
-    use unrealizer_core::assets::common::export_class_name;
     std::fs::create_dir_all(output)
         .with_context(|| format!("failed to create {}", output.display()))?;
     let output = output
@@ -456,6 +463,16 @@ fn package_name(path: &Path) -> String {
     name.split('.').next().unwrap_or(name).to_ascii_lowercase()
 }
 
+/// Names of the package files directly in each of `dirs`.
+fn package_names_in(dirs: &[PathBuf]) -> Vec<String> {
+    dirs.iter()
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|entries| entries.flatten().map(|e| e.path()))
+        .filter(|p| diagnose::is_package_path(p))
+        .map(|p| package_name(&p))
+        .collect()
+}
+
 fn relative(root: &Path, file: &Path) -> PathBuf {
     match file.strip_prefix(root) {
         Ok(rel) if !rel.as_os_str().is_empty() => rel.to_path_buf(),
@@ -469,6 +486,7 @@ fn process(
     file: &Path,
     output: &Path,
     known: &[String],
+    installed: &[(Game, Vec<String>)],
     opts: &BatchOptions,
 ) -> PackageReport {
     let rel = relative(root, file);
@@ -505,12 +523,28 @@ fn process(
                     String::new()
                 }
             );
-            (contents, deps, engine)
+            let game = game_for_package_version(pkg.header.version);
+            (contents, deps, engine, game)
         })
     }));
-    let (contents, deps, engine) = match opened {
+    let (contents, deps, engine, game) = match opened {
         Ok(Ok(x)) => x,
         Ok(Err(problem)) => {
+            // The way out (e.g. `unrealizer unpack` for a UMOD) goes in the
+            // notes too, so the JSON says what to do without the console.
+            let umod = file.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                ["umod", "ut4mod", "ut2mod"]
+                    .iter()
+                    .any(|u| e.eq_ignore_ascii_case(u))
+            });
+            if umod {
+                report.notes.push(format!(
+                    "UMOD installer: run `unrealizer unpack \"{}\" -o <dir>`, then batch that folder.",
+                    file.display()
+                ));
+            } else if let Some(hint) = &problem.hint {
+                report.notes.push(hint.clone());
+            }
             report.problems.push(problem);
             return report;
         }
@@ -520,11 +554,15 @@ fn process(
         }
     };
     let own = package_name(file);
+    let stock: &[String] = installed
+        .iter()
+        .find(|(g, _)| Some(*g) == game)
+        .map_or(&[], |(_, names)| names);
     report.missing_dependencies = deps
         .into_iter()
         .filter(|d| {
             let d = d.to_ascii_lowercase();
-            d != own && known.binary_search(&d).is_err()
+            d != own && known.binary_search(&d).is_err() && stock.binary_search(&d).is_err()
         })
         .collect();
     if !report.missing_dependencies.is_empty() {
@@ -564,6 +602,13 @@ fn process(
                 }));
         }
         Err(problem) => report.problems.push(problem),
+    }
+    // Each failed item and why, in the notes as well as `problems`.
+    for p in &report.problems {
+        report.notes.push(match &p.technical {
+            Some(why) => format!("{} Reason: {why}", p.summary),
+            None => p.summary.clone(),
+        });
     }
     report.status = match (report.outputs.is_empty(), report.problems.is_empty()) {
         (false, true) => "converted",
@@ -883,6 +928,13 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
         None
     };
     let src = decompressed.as_deref().unwrap_or(source);
+    // A decompressed copy sits in a temp folder: keep the original file's
+    // own and sibling game folders in the search.
+    let mut search = search.to_vec();
+    if decompressed.is_some() {
+        search.extend(default_search_dirs(source, &[]));
+    }
+    let search = &search[..];
 
     let is_ue45 = matches!(
         pkg.header.generation,
@@ -898,7 +950,7 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
             }
         });
     } else {
-        convert_items(&pkg, &raw, src, output, &mut result);
+        convert_items(&pkg, &raw, src, output, search, &mut result);
     }
     if !contents.music.is_empty() {
         result.notes.push(format!(
@@ -911,7 +963,14 @@ pub fn run_package(source: &Path, output: &Path, search: &[PathBuf]) -> anyhow::
     Ok(())
 }
 
-fn convert_items(pkg: &Package, raw: &[u8], src: &Path, output: &Path, result: &mut WorkerResult) {
+fn convert_items(
+    pkg: &Package,
+    raw: &[u8],
+    src: &Path,
+    output: &Path,
+    search: &[PathBuf],
+    result: &mut WorkerResult,
+) {
     let generation = pkg.header.generation;
     let is_ue45 = matches!(generation, EngineGeneration::Ue4 | EngineGeneration::Ue5);
     let mesh_capable = matches!(
@@ -930,6 +989,9 @@ fn convert_items(pkg: &Package, raw: &[u8], src: &Path, output: &Path, result: &
         None
     };
     let mut procedural = 0usize;
+    let mut cubemaps = 0usize;
+    // Shared by every static mesh, so each texture package loads once.
+    let mut package_search: Option<PackageSearch> = None;
     // Exports are addressed by index: a package may hold a Palette and a
     // Texture with the same name.
     for (index, kind) in export_kinds(pkg) {
@@ -970,15 +1032,31 @@ fn convert_items(pkg: &Package, raw: &[u8], src: &Path, output: &Path, result: &
                 })
             }
             ExportKind::StaticMesh => item(result, &format!("static mesh {name}"), || {
-                let mesh = unrealizer_core::assets::ue2::read_static_mesh_export(pkg, export, raw)?;
-                let doc =
-                    unrealizer_core::export::gltf::export_mesh(&mesh, &format!("{file}.bin"))?;
-                let dir = output.join("static-meshes");
-                std::fs::create_dir_all(&dir)?;
-                std::fs::write(dir.join(format!("{file}.gltf")), &doc.json)?;
-                std::fs::write(dir.join(format!("{file}.bin")), &doc.bin)?;
+                // Same closure as `convert --asset <Mesh> --to gltf`: slot
+                // materials and textures resolved through the search folders.
+                let search = package_search
+                    .get_or_insert_with(|| PackageSearch::new(default_search_dirs(src, search)));
+                super::convert::write_gltf_static_mesh(
+                    src,
+                    pkg,
+                    raw,
+                    name,
+                    &output.join("static-meshes"),
+                    search,
+                )?;
                 Ok(())
             }),
+            // A UE2 `Cubemap` / UE3 `TextureCube` without pixels of its own
+            // only points at six face textures, which export by themselves.
+            ExportKind::Texture
+                if matches!(
+                    export_class_name(pkg, export).as_str(),
+                    "Cubemap" | "TextureCube"
+                ) && !is_ue45
+                    && unrealizer_core::assets::read_texture(raw, pkg, index).is_err() =>
+            {
+                cubemaps += 1;
+            }
             ExportKind::Texture => item(result, &format!("texture {name}"), || {
                 let texture = if is_ue45 {
                     unrealizer_core::assets::ue45::texture::read_texture(
@@ -1007,6 +1085,11 @@ fn convert_items(pkg: &Package, raw: &[u8], src: &Path, output: &Path, result: &
             ExportKind::ProceduralTexture => procedural += 1,
             _ => {}
         }
+    }
+    if cubemaps > 0 {
+        result.notes.push(format!(
+            "{cubemaps} cubemap(s) skipped: a cubemap only points at its six face textures, which are exported on their own."
+        ));
     }
     if procedural > 0 {
         result.notes.push(format!(

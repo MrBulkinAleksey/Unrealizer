@@ -395,6 +395,7 @@ pub fn read_fsphere(r: &mut PkgReader<'_>) -> Result<FSphere> {
 
 const PROP_STRUCT: u8 = 10;
 const PROP_BOOL: u8 = 3;
+const PROP_ARRAY: u8 = 9;
 
 /// Skip a UE1/2 property-tag list (reads until the "None" FName terminator).
 ///
@@ -519,7 +520,32 @@ impl Ue12Property {
 /// Read a UE1/UE2 property-tag list into [`Ue12Property`] values (same
 /// encoding as [`skip_property_list`]).
 pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<Vec<Ue12Property>> {
+    read_property_list_ue12_struct_arrays(r, pkg, &[])
+}
+
+/// [`read_property_list_ue12`], but the `ArrayProperty`s named in
+/// `struct_arrays` (arrays of tagged-list structs, e.g. StaticMesh
+/// `Materials`) are read by walking their elements, as are UE2 struct values
+/// (both only from v118 on, where structs other than Vector/Rotator/Color
+/// are tagged lists; older saves write them binary).
+///
+/// The engine never uses a known property's `DataSize`, and UE2 writes it
+/// too small for containers of tagged lists: `FPropertyTag` counts the
+/// container with `FArchiveCountSize`, whose nested tags map every object to
+/// index 0, so an inner object ref that is really 3 bytes (`0x55 03 xx xx xx`)
+/// is counted as 1 byte with no size byte - one byte short per such ref. Maps
+/// with more than 8191 exports hit this (UT2004 v128/29 StaticMesh
+/// `Materials`, TerrainInfo `Layers`). The walk is kept only when it is at
+/// least `DataSize` long; otherwise `DataSize` is used as before.
+pub fn read_property_list_ue12_struct_arrays(
+    r: &mut PkgReader<'_>,
+    pkg: &Package,
+    struct_arrays: &[&str],
+) -> Result<Vec<Ue12Property>> {
     let int32_indices = pkg.header.uses_int32_indices();
+    let tagged_structs = pkg.header.generation == EngineGeneration::Ue2
+        && pkg.header.version >= 118
+        && !int32_indices;
     let mut props = Vec::new();
     loop {
         let name = r.read_tag_name(pkg)?;
@@ -557,14 +583,28 @@ pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<V
                 ((b & 0x3F) << 24) | (rest[0] as u32) << 16 | (rest[1] as u32) << 8 | rest[2] as u32
             };
         }
+        let tagged_struct = type_id == PROP_STRUCT
+            && tagged_structs
+            && !matches!(struct_name.as_deref(), Some("Vector" | "Rotator" | "Color"));
+        let struct_array = type_id == PROP_ARRAY
+            && tagged_structs
+            && struct_arrays.iter().any(|n| n.eq_ignore_ascii_case(&name));
         let (value, bool_value) = if type_id == PROP_BOOL {
             (Vec::new(), is_array)
         } else {
-            (
-                r.read_bytes(ensure_count(data_size, "property size")?)?
-                    .to_vec(),
-                false,
-            )
+            let size = ensure_count(data_size, "property size")?;
+            let start = r.pos();
+            let walked = if tagged_struct || struct_array {
+                walk_tagged_value(r, pkg, struct_array).ok()
+            } else {
+                None
+            };
+            let len = walked
+                .map(|end| (end - start) as usize)
+                .filter(|&len| len >= size)
+                .unwrap_or(size);
+            r.seek(start)?;
+            (r.read_bytes(len)?.to_vec(), false)
         };
         props.push(Ue12Property {
             name,
@@ -576,6 +616,20 @@ pub fn read_property_list_ue12(r: &mut PkgReader<'_>, pkg: &Package) -> Result<V
             int32_indices,
         });
     }
+}
+
+/// Walk one tagged-list struct value (or, for `array`, a count followed by
+/// that many tagged lists) and return the end position.
+fn walk_tagged_value(r: &mut PkgReader<'_>, pkg: &Package, array: bool) -> Result<u64> {
+    let count = if array {
+        ensure_count(r.read_compact_index()?, "struct array")?
+    } else {
+        1
+    };
+    for _ in 0..count {
+        read_property_list_ue12(r, pkg)?;
+    }
+    Ok(r.pos())
 }
 
 /// `RF_HasStack`: the export starts with an `FStateFrame` before its
@@ -645,6 +699,50 @@ mod tests {
             reverse_bytes: false,
             source_dir: None,
         }
+    }
+
+    #[test]
+    fn ue2_struct_values_are_walked_past_an_undersized_data_size() {
+        // UE2 counts a container's DataSize with nested object refs mapped to
+        // 0, so a 3-byte ref (`55 03 xx xx xx`) comes out one byte short.
+        let mut p = pkg(EngineGeneration::Ue2, 128);
+        p.names = [
+            "None",
+            "Materials",
+            "Material",
+            "Layers",
+            "TerrainLayer",
+            "After",
+        ]
+        .into_iter()
+        .map(|s| crate::package::NameTableEntry {
+            name: s.into(),
+            ..Default::default()
+        })
+        .collect();
+        let element = [2, 0x55, 3, 0x4B, 0xAC, 0x01, 0]; // Material=<3-byte ref>, None
+        let mut bytes = vec![1, 0x59, 7, 1]; // Materials: array, DataSize 7 (real 8), count 1
+        bytes.extend_from_slice(&element);
+        bytes.extend_from_slice(&[3, 0x5A, 4, 6]); // Layers: TerrainLayer struct, DataSize 6 (real 7)
+        bytes.extend_from_slice(&element);
+        bytes.extend_from_slice(&[5, 0x22, 9, 0, 0, 0, 0]); // After = 9, None
+        let props = read_property_list_ue12_struct_arrays(
+            &mut PkgReader::new(&bytes, &p),
+            &p,
+            &["Materials"],
+        )
+        .unwrap();
+        let names: Vec<_> = props.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["Materials", "Layers", "After"]);
+        assert_eq!((props[0].value.len(), props[1].value.len()), (8, 7));
+        assert_eq!(props[2].as_i32(), Some(9));
+
+        // Before v118 structs are binary: DataSize is used as written.
+        let mut old = p.clone();
+        old.header.version = 115;
+        let bytes = [3, 0x5A, 4, 2, 0xAA, 0xBB, 5, 0x22, 9, 0, 0, 0, 0];
+        let props = read_property_list_ue12(&mut PkgReader::new(&bytes, &old), &old).unwrap();
+        assert_eq!((props[0].value.len(), props[1].as_i32()), (2, Some(9)));
     }
 
     #[test]

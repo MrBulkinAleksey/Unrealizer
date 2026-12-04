@@ -145,7 +145,7 @@ pub fn run(
         } else {
             skins
         };
-        return run_gltf_closure(source, asset, _output, report_path, skins, json);
+        return run_gltf_closure(source, asset, _output, report_path, skins, search, json);
     }
     if target == "ut2004" {
         if !anims.is_empty() {
@@ -411,6 +411,7 @@ fn run_gltf_closure(
     output_dir: &Path,
     report_path: Option<&Path>,
     skins: &[std::path::PathBuf],
+    search: &[std::path::PathBuf],
     json: bool,
 ) -> anyhow::Result<()> {
     use unrealizer_core::convert::character::{
@@ -449,7 +450,7 @@ fn run_gltf_closure(
                 "  note: picked {name} ({extra_count} other StaticMesh export(s) in this package; use --asset <name> to choose)"
             );
         }
-        return run_gltf_static_mesh(source, &pkg, &data, name, output_dir, json);
+        return run_gltf_static_mesh(source, &pkg, &data, name, output_dir, search, json);
     }
 
     let skin_data: Vec<Vec<u8>> = skins
@@ -772,31 +773,29 @@ fn pick_gltf_static_mesh<'a>(
     choose_static_mesh(pkg.header.generation, &exports, asset)
 }
 
-/// `--to gltf` for a UE2/UE3 `StaticMesh`: `<asset>.gltf`, `<asset>.bin`,
-/// `textures/*.png` and `closure.json` (texture manifest). Simple collision
-/// shapes (UE3 `RB_BodySetup` hulls), when the source has them, are
-/// `UCX_<asset>_NN` nodes.
-fn run_gltf_static_mesh(
+/// Write a UE2/UE3 `StaticMesh` as `<asset>.gltf` + `.bin` with its slot
+/// textures in `output_dir/textures/`, resolving companion packages through
+/// `search` (shared, so `batch` loads each texture package once).
+pub(crate) fn write_gltf_static_mesh(
     source: &Path,
     pkg: &unrealizer_core::package::Package,
     data: &[u8],
     name: &str,
     output_dir: &Path,
-    json: bool,
-) -> anyhow::Result<()> {
-    use unrealizer_core::convert::map::{
-        collision_meshes, default_search_dirs, load_static_mesh, load_ue3_static_mesh,
-        PackageSearch,
-    };
+    search: &mut unrealizer_core::convert::map::PackageSearch,
+) -> anyhow::Result<(
+    std::path::PathBuf,
+    unrealizer_core::convert::map::StaticMeshClosure,
+)> {
+    use unrealizer_core::convert::map::{collision_meshes, load_static_mesh, load_ue3_static_mesh};
     use unrealizer_core::export::encode_texture_png;
     use unrealizer_core::export::gltf::export_level;
     use unrealizer_core::package::EngineGeneration;
 
-    let mut search = PackageSearch::new(default_search_dirs(source, &[]));
     let closure = if pkg.header.generation == EngineGeneration::Ue3 {
-        load_ue3_static_mesh(pkg, data, name, &mut search)
+        load_ue3_static_mesh(pkg, data, name, search)
     } else {
-        load_static_mesh(pkg, data, name, &mut search)
+        load_static_mesh(pkg, data, name, search)
     }
     .with_context(|| format!("failed to load StaticMesh {name}"))
     .map_err(|e| super::explain_missing_asset(e, source))?;
@@ -830,6 +829,27 @@ fn run_gltf_static_mesh(
         let png = encode_texture_png(texture).context("failed to encode texture PNG")?;
         std::fs::write(output_dir.join("textures").join(&file_name), png)?;
     }
+    Ok((gltf_path, closure))
+}
+
+/// `--to gltf` for a UE2/UE3 `StaticMesh`: `<asset>.gltf`, `<asset>.bin`,
+/// `textures/*.png` and `closure.json` (texture manifest). Simple collision
+/// shapes (UE3 `RB_BodySetup` hulls), when the source has them, are
+/// `UCX_<asset>_NN` nodes.
+fn run_gltf_static_mesh(
+    source: &Path,
+    pkg: &unrealizer_core::package::Package,
+    data: &[u8],
+    name: &str,
+    output_dir: &Path,
+    search: &[std::path::PathBuf],
+    json: bool,
+) -> anyhow::Result<()> {
+    use unrealizer_core::convert::map::{default_search_dirs, PackageSearch};
+
+    let mut search = PackageSearch::new(default_search_dirs(source, search));
+    let (gltf_path, closure) =
+        write_gltf_static_mesh(source, pkg, data, name, output_dir, &mut search)?;
     let resolved = closure.texture_status.iter().filter(|(_, ok)| *ok).count();
     let unresolved = closure.texture_status.len() - resolved;
     let textures: Vec<serde_json::Value> = closure

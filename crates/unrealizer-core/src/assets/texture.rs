@@ -102,7 +102,9 @@ pub fn texture_format(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Resul
 }
 
 /// Read a UE2 terrain heightmap (`TEXF_G16`, 16-bit unsigned heights): the
-/// base mip's width, height and samples, row by row.
+/// base mip's width, height and samples, row by row. An 8-bit (`TEXF_P8`)
+/// heightmap, as UT2003-era maps save, gives `256 * index` per sample like
+/// `ATerrainInfo::GetHeightmap` (the palette is not used).
 pub fn read_heightmap(
     pkg: &Package,
     export: &ExportEntry,
@@ -116,6 +118,14 @@ pub fn read_heightmap(
     let width = r.read_i32()?;
     let height = r.read_i32()?;
     let (w, h) = (width.max(0) as u32, height.max(0) as u32);
+    if bytes.len() == (w * h) as usize
+        && read_texture_props(&mut export_reader(pkg, export, data)?, pkg)?
+            .format
+            .unwrap_or(TEXF_P8)
+            == TEXF_P8
+    {
+        return Ok((w, h, bytes.iter().map(|&b| u16::from(b) << 8).collect()));
+    }
     if bytes.len() != (w * h * 2) as usize {
         return Err(ParseError::InvalidData {
             offset: 0,
@@ -627,6 +637,23 @@ mod tests {
             source_dir: None,
         };
         (pkg, w.into_bytes())
+    }
+
+    #[test]
+    fn heightmap_reads_g16_and_p8_like_the_engine() {
+        let (pkg, data) = build_ue2_texture_pkg(&[
+            (
+                "G16",
+                vec![(2, 1, vec![0x34, 0x12, 0xFF, 0xFF])],
+                crate::codecs::texture::TEXF_G16,
+            ),
+            ("P8", vec![(2, 2, vec![0, 1, 0x80, 0xFF])], TEXF_P8),
+        ]);
+        let g16 = read_heightmap(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!(g16, (2, 1, vec![0x1234, 0xFFFF]));
+        // ATerrainInfo::GetHeightmap: P8 height = 256 * palette index.
+        let p8 = read_heightmap(&pkg, &pkg.exports[1], &data).unwrap();
+        assert_eq!(p8, (2, 2, vec![0, 0x100, 0x8000, 0xFF00]));
     }
 
     #[test]

@@ -49,7 +49,8 @@ pub(super) fn parse_static_mesh(
     // property here (`Materials`, an array of FStaticMeshMaterial whose
     // elements are themselves tagged lists), giving each section's material.
     // UPrimitive::Serialize: bounds.
-    let props = crate::assets::common::read_property_list_ue12(&mut r, pkg)?;
+    let props =
+        crate::assets::common::read_property_list_ue12_struct_arrays(&mut r, pkg, &["Materials"])?;
     let section_materials = materials_from_props(pkg, &props);
     let _bounds = crate::assets::common::read_fbox(&mut r)?;
     let _sphere = crate::assets::common::read_fsphere(&mut r)?;
@@ -260,7 +261,31 @@ fn build_mesh(
     if mesh.vertices.is_empty() {
         return Err(ParseError::InvalidData {
             offset: 0,
-            message: format!("UE2 StaticMesh {} has no vertices", export.object_name),
+            message: format!(
+                "empty static mesh: UE2 StaticMesh {} has no vertices or triangles (saved empty, nothing to convert)",
+                export.object_name
+            ),
+        });
+    }
+    // A misread layout can still "succeed" (e.g. 31 vertices and no
+    // triangles); report that instead of exporting a broken mesh.
+    let indexed = mesh.sections.iter().flat_map(|s| {
+        let start = s.first_index as usize;
+        &mesh.indices[start..start + s.index_count as usize]
+    });
+    if mesh.sections.is_empty() || indexed.clone().any(|&i| i as usize >= vertices.len()) {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: format!(
+                "UE2 StaticMesh {} misread: {} vertices but {} (layout not understood)",
+                export.object_name,
+                vertices.len(),
+                if mesh.sections.is_empty() {
+                    "no triangles"
+                } else {
+                    "indices past the vertex stream"
+                }
+            ),
         });
     }
 

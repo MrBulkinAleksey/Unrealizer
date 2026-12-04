@@ -108,7 +108,15 @@ pub fn export_kinds(pkg: &Package) -> Vec<(usize, ExportKind)> {
     pkg.exports
         .iter()
         .enumerate()
-        .map(|(i, e)| (i, ExportKind::of_class(&export_class_name(pkg, e))))
+        .map(|(i, e)| {
+            // A UClass export has no class reference (UEViewer: a null
+            // ClassIndex means `Class`), so its class name reads `<none>`.
+            if e.class == ObjectRef::Null && !e.object_name.eq_ignore_ascii_case("None") {
+                (i, ExportKind::Class)
+            } else {
+                (i, ExportKind::of_class(&export_class_name(pkg, e)))
+            }
+        })
         .collect()
 }
 
@@ -465,6 +473,16 @@ mod tests {
         let p = explain_bytes("Aida.gem", &gem);
         assert!(p.summary.contains("Golem"), "{}", p.summary);
         assert!(p.hint.unwrap().contains("unrealizer scan"));
+    }
+
+    #[test]
+    fn class_exports_count_as_classes() {
+        let mut pkg = Package::parse(&build_minimal_ue1_package()).unwrap();
+        let mut class = pkg.exports[0].clone();
+        class.class = ObjectRef::Null;
+        class.object_name = "AoMonsterAI".into();
+        pkg.exports.push(class);
+        assert_eq!(PackageContents::of(&pkg).classes, 1);
     }
 
     #[test]

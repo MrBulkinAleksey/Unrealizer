@@ -1250,6 +1250,8 @@ fn convert_to_gltf_writes_a_ue1_map_folder() {
         .arg(&source)
         .args(["--to", "gltf", "-o"])
         .arg(&out_dir)
+        // Unresolved counts below assume no game install to fall back to.
+        .env("UNREALIZER_NO_GAME_SEARCH", "1")
         .output()
         .unwrap();
     assert!(
@@ -1295,6 +1297,8 @@ fn convert_to_gltf_writes_a_ue2_static_mesh_folder() {
         .arg(&source)
         .args(["--asset", "SkyBoxCylinder", "--to", "gltf", "-o"])
         .arg(&out_dir)
+        // Unresolved counts below assume no game install to fall back to.
+        .env("UNREALIZER_NO_GAME_SEARCH", "1")
         .output()
         .unwrap();
     assert!(

@@ -158,6 +158,14 @@ pub fn load_static_mesh(
             e.object_name.eq_ignore_ascii_case(name) && export_class_name(pkg, e) == "StaticMesh"
         })
         .ok_or_else(|| ParseError::MissingExport { name: name.into() })?;
+    // Parse once up front so a broken mesh reports its real reason
+    // (`load_placed_mesh` only says whether it worked).
+    crate::assets::ue2::read_static_mesh_export(pkg, &pkg.exports[index], data).map_err(|e| {
+        ParseError::InvalidData {
+            offset: 0,
+            message: format!("could not read StaticMesh {name}: {e}"),
+        }
+    })?;
     let mut slots = SlotTable::default();
     let mesh = load_placed_mesh(
         pkg,
@@ -2391,13 +2399,123 @@ fn newell_normal(points: &[[f32; 3]]) -> [f32; 3] {
     n
 }
 
-/// Search directories for a map: the extras, the map's own folder, then the
-/// game folders beside it (`Textures`, `System`, `StaticMeshes`, ...).
+/// How deep [`expand_search_dir`] looks below a search folder: deep enough
+/// for `Mod/Game/Textures` and `UTGame/CookedPC/<group>/<sub>`.
+const SEARCH_DEPTH: usize = 4;
+/// Folders [`expand_search_dir`] reads at most, so a search folder such as a
+/// home directory can't turn into a full-disk walk.
+const SEARCH_DIR_BUDGET: usize = 2000;
+/// Folders (any letter case) that never hold packages but can be large.
+const NON_PACKAGE_DIRS: [&str; 16] = [
+    "Help",
+    "Web",
+    "Manual",
+    "Benchmark",
+    "Speech",
+    "Music",
+    "KarmaData",
+    "ForceFeedback",
+    "Cache",
+    "Logs",
+    "UserLogs",
+    "Screenshots",
+    "Demos",
+    "Saves",
+    "node_modules",
+    "target",
+];
+
+/// A search folder and every folder below it (up to [`SEARCH_DEPTH`] levels,
+/// skipping hidden and known non-package folders) that holds a package, in
+/// breadth-first, name-sorted order. A game root (`~/Games/UT2004`) thus
+/// covers `Textures`, `StaticMeshes`, `System`, `maps`... in any letter case.
+pub fn expand_search_dir(root: &Path) -> Vec<PathBuf> {
+    let mut out = vec![root.to_path_buf()];
+    let mut level = vec![root.to_path_buf()];
+    let mut budget = SEARCH_DIR_BUDGET;
+    for _ in 0..SEARCH_DEPTH {
+        let mut next = Vec::new();
+        for dir in &level {
+            let Ok(entries) = std::fs::read_dir(dir) else {
+                continue;
+            };
+            let mut sub: Vec<PathBuf> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        !n.starts_with('.')
+                            && !NON_PACKAGE_DIRS.iter().any(|s| s.eq_ignore_ascii_case(n))
+                    })
+                })
+                .collect();
+            // Case-insensitive, so `maps` sorts with `Music`, not after `Z`.
+            sub.sort_by_key(|p| p.to_string_lossy().to_ascii_lowercase());
+            next.extend(sub);
+        }
+        next.truncate(budget);
+        budget -= next.len();
+        for dir in &next {
+            let holds_package = std::fs::read_dir(dir).is_ok_and(|entries| {
+                entries.flatten().any(|e| {
+                    e.path()
+                        .extension()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|x| {
+                            PACKAGE_EXTENSIONS.iter().any(|p| x.eq_ignore_ascii_case(p))
+                        })
+                })
+            });
+            if holds_package {
+                out.push(dir.clone());
+            }
+        }
+        if next.is_empty() || budget == 0 {
+            break;
+        }
+        level = next;
+    }
+    out
+}
+
+/// Search directories for a map: the extras (each with its package
+/// subfolders, see [`expand_search_dir`]), the map's own folder, the game
+/// folders beside it (`Textures`, `System`, `StaticMeshes`, ...), then the
+/// package folders of this machine's install of the map's game (see
+/// [`crate::games::install_search_dirs`]), so a mod kept outside the game
+/// still finds stock packages. Earlier folders win.
 pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = extra.to_vec();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in extra {
+        for d in expand_search_dir(dir) {
+            if !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+    }
     let Some(maps_dir) = map_path.parent() else {
         return dirs;
     };
+    let mut dirs = local_search_dirs(map_path, maps_dir, dirs);
+    if let Some(game) = crate::games::package_game(map_path) {
+        let seen: Vec<PathBuf> = dirs
+            .iter()
+            .map(|d| d.canonicalize().unwrap_or_else(|_| d.clone()))
+            .collect();
+        for d in crate::games::install_search_dirs(game) {
+            let canon = d.canonicalize().unwrap_or_else(|_| d.clone());
+            if !seen.contains(&canon) {
+                dirs.push(d);
+            }
+        }
+    }
+    dirs
+}
+
+/// The map's own folder, its sibling game folders and any `Cooked*` tree,
+/// appended to `dirs`.
+fn local_search_dirs(map_path: &Path, maps_dir: &Path, mut dirs: Vec<PathBuf>) -> Vec<PathBuf> {
     dirs.push(maps_dir.to_path_buf());
     // The game folders next to `Maps/` (any letter case, as UT2004 uses
     // lowercase names on Linux installs).
@@ -2453,6 +2571,45 @@ pub fn default_search_dirs(map_path: &Path, extra: &[PathBuf]) -> Vec<PathBuf> {
 mod tests {
     use super::*;
     use crate::ir::IrTextureMip;
+
+    #[test]
+    fn search_dir_covers_package_subfolders() {
+        let root = std::env::temp_dir().join(format!("unrealizer-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for f in [
+            "Textures/A.utx",
+            "maps/DM-X.ut2",
+            "Mod/StaticMeshes/B.usx",
+            "Help/C.utx",
+            ".git/D.utx",
+            "Docs/readme.txt",
+            "a/b/c/d/e/Deep.utx",
+        ] {
+            let path = root.join(f);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"").unwrap();
+        }
+        let dirs = expand_search_dir(&root);
+        let rel: Vec<String> = dirs
+            .iter()
+            .map(|d| {
+                d.strip_prefix(&root)
+                    .unwrap()
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/")
+            })
+            .collect();
+        // The root, then package folders breadth-first: lowercase `maps`
+        // found, non-package and too-deep folders left out.
+        assert_eq!(rel, ["", "maps", "Textures", "Mod/StaticMeshes"]);
+        assert_eq!(
+            find_package_file(&dirs, "b"),
+            Some(root.join("Mod/StaticMeshes/B.usx"))
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     fn solid(rgb: [u8; 3]) -> IrTextureMip {
         IrTextureMip::new(2, 2, [rgb[0], rgb[1], rgb[2], 255].repeat(4)).unwrap()

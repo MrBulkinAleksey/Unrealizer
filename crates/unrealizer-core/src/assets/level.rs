@@ -543,6 +543,11 @@ pub fn read_model_polys(
     let node_count = ensure_count(r.read_compact_index()?, "bsp nodes")?;
     let mut nodes = Vec::with_capacity(node_count.min(65_536));
     let ue2 = pkg.header.generation == EngineGeneration::Ue2;
+    // Early UE2 nodes keep a dead 16-byte InclusiveSphereBound after
+    // ExclusiveSphereBound: Unreal II (v110) and UT2003-era saves (ChaosUT2
+    // v121/29 maps), gone by v126 (UT2004). UC1 (v119) is left as before.
+    let dead_sphere = pkg.header.is_unreal2()
+        || (ue2 && pkg.header.version < 122 && !pkg.header.uses_uc1_names());
     for _ in 0..node_count {
         r.skip(16 + 8 + 1)?; // FPlane, ZoneMask (QWORD), NodeFlags
         let i_vert_pool = r.read_compact_index()?;
@@ -553,8 +558,8 @@ pub fn read_model_polys(
         if ue2 {
             r.skip(16)?; // ExclusiveSphereBound
         }
-        if pkg.header.is_unreal2() {
-            r.skip(16)?; // Unreal II: 16 more bytes (zero in the samples)
+        if dead_sphere {
+            r.skip(16)?; // InclusiveSphereBound (zero in the samples)
         }
         r.skip(2)?; // iZone[2] (bytes)
         let num_vertices = r.read_u8()?;
