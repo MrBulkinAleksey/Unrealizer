@@ -19,6 +19,8 @@ const DATA_TWIDDLED: u8 = 0x01;
 const DATA_TWIDDLED_MIPS: u8 = 0x02;
 const DATA_VQ: u8 = 0x03;
 const DATA_VQ_MIPS: u8 = 0x04;
+const DATA_SMALL_VQ: u8 = 0x10;
+const DATA_SMALL_VQ_MIPS: u8 = 0x11;
 const DATA_RECTANGLE: u8 = 0x09;
 
 /// Returns `true` when `data` begins with a Dreamcast `PVRT` or `GBIX`+`PVRT` header.
@@ -80,8 +82,26 @@ pub fn decode_pvr(data: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
                 })?;
             decode_twiddled_or_linear(&payload[start..], w, h, pixel_fmt, true, base + 16 + start)?
         }
-        DATA_VQ => decode_vq(payload, w, h, pixel_fmt, false, base + 16)?,
-        DATA_VQ_MIPS => decode_vq(payload, w, h, pixel_fmt, true, base + 16)?,
+        DATA_VQ => decode_vq(payload, w, h, pixel_fmt, false, 256, base + 16)?,
+        DATA_VQ_MIPS => decode_vq(payload, w, h, pixel_fmt, true, 256, base + 16)?,
+        // Small VQ: a shorter codebook sized by the texture width (PuyoTools).
+        DATA_SMALL_VQ => {
+            let entries = match w {
+                ..=16 => 16,
+                ..=32 => 32,
+                ..=64 => 128,
+                _ => 256,
+            };
+            decode_vq(payload, w, h, pixel_fmt, false, entries, base + 16)?
+        }
+        DATA_SMALL_VQ_MIPS => {
+            let entries = match w {
+                ..=16 => 16,
+                ..=32 => 64,
+                _ => 256,
+            };
+            decode_vq(payload, w, h, pixel_fmt, true, entries, base + 16)?
+        }
         other => {
             return Err(ParseError::Unsupported(format!(
                 "Dreamcast PVRT data format 0x{other:02X} is not supported"
@@ -205,6 +225,7 @@ fn decode_vq(
     h: usize,
     pixel_fmt: u8,
     has_mipmaps: bool,
+    codebook_entries: usize,
     offset: usize,
 ) -> Result<Vec<u8>> {
     if w < 2 || h < 2 || !w.is_multiple_of(2) || !h.is_multiple_of(2) {
@@ -222,9 +243,9 @@ fn decode_vq(
         });
     }
 
-    const CODEBOOK_BYTES: usize = 256 * 4 * 2;
+    let codebook_bytes = codebook_entries * 4 * 2;
     let index_bytes = bw * bh;
-    let min_bytes = CODEBOOK_BYTES + index_bytes;
+    let min_bytes = codebook_bytes + index_bytes;
     if payload.len() < min_bytes {
         return Err(ParseError::UnexpectedEof {
             offset: offset as u64,
@@ -234,7 +255,7 @@ fn decode_vq(
     }
 
     let mut codebook = [[[0u8; 4]; 4]; 256];
-    for (entry_idx, quad) in codebook.iter_mut().enumerate() {
+    for (entry_idx, quad) in codebook.iter_mut().take(codebook_entries).enumerate() {
         for (k, px) in quad.iter_mut().enumerate() {
             let p = (entry_idx * 4 + k) * 2;
             let word = u16::from_le_bytes([payload[p], payload[p + 1]]);
@@ -246,7 +267,7 @@ fn decode_vq(
     let indices = if has_mipmaps {
         &payload[payload.len() - index_bytes..]
     } else {
-        &payload[CODEBOOK_BYTES..CODEBOOK_BYTES + index_bytes]
+        &payload[codebook_bytes..codebook_bytes + index_bytes]
     };
 
     let mut out = vec![0u8; w * h * 4];
@@ -335,6 +356,24 @@ mod tests {
         let (_, _, rgba_rect) = decode_pvr(&rect).unwrap();
         assert_eq!(&rgba_rect[0..4], &[0x88, 0x44, 0x22, 0xFF]);
         assert_eq!(&rgba_rect[4..8], &[0x11, 0x22, 0x33, 0x00]);
+    }
+
+    #[test]
+    fn decodes_small_vq_with_mipmaps() {
+        // 4x4 small VQ with mips: a 16-entry codebook (128 bytes), the 1x1
+        // mip's index byte, then the 2x2 top-level index table.
+        let mut pvr = pvr_header(PIXEL_RGB565, DATA_SMALL_VQ_MIPS, 4, 4, 128 + 1 + 4);
+        let mut codebook = vec![0u8; 128];
+        for slot in [8, 10, 12, 14] {
+            codebook[slot..slot + 2].copy_from_slice(&0xF800u16.to_le_bytes()); // entry 1: red
+        }
+        pvr.extend_from_slice(&codebook);
+        pvr.push(0); // 1x1 mip
+        pvr.extend_from_slice(&[1, 0, 0, 0]); // block (0,0) uses entry 1
+        let (w, h, rgba) = decode_pvr(&pvr).unwrap();
+        assert_eq!((w, h), (4, 4));
+        assert_eq!(&rgba[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&rgba[2 * 4..2 * 4 + 4], &[0, 0, 0, 255]);
     }
 
     #[test]

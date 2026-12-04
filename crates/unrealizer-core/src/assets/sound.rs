@@ -117,13 +117,20 @@ pub fn read_first_sound_with_bulk(
     data: &[u8],
     ubulk: Option<&[u8]>,
 ) -> Result<IrSound> {
-    sound_exports(pkg)
-        .into_iter()
-        .find_map(|i| read_sound_export(pkg, i, data, ubulk).ok())
-        .ok_or(ParseError::InvalidData {
-            offset: 0,
-            message: "no Sound/Music export with a readable payload".into(),
-        })
+    let mut first_err = None;
+    for i in sound_exports(pkg) {
+        match read_sound_export(pkg, i, data, ubulk) {
+            Ok(sound) => return Ok(sound),
+            Err(e) => {
+                first_err.get_or_insert(e);
+            }
+        }
+    }
+    // Pass on why the first sound failed rather than a generic message.
+    Err(first_err.unwrap_or(ParseError::InvalidData {
+        offset: 0,
+        message: "no Sound/Music export with a readable payload".into(),
+    }))
 }
 
 /// The first sound/music export that yields a payload.

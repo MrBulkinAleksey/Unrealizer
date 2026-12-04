@@ -810,6 +810,50 @@ A map that sits inside a sky sphere renders as the sphere from the outside
   support catalog says the same for UDK meshes and maps. It lists UDK sounds as
   "not yet", but all 701 `SoundNodeWave` exports convert.
 
+## Fixes from the first full sweep (2026-12-04, branch `fix/sweep-bugs`)
+
+Each fix was checked on the failing assets themselves, then by re-running the
+sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
+
+- **UC2 strip sections hold `NumFaces + 2` indices.** `NumFaces` counts the
+  strip's triangles, not its indices: on 96 sections in `S_LI_Station` and
+  `S_NK_Tech` every strip runs exactly to the next section's `FirstIndex`.
+  Reading only `NumFaces` indices dropped two triangles from every UC2 static
+  mesh and left 2-triangle planes (sky planes, puddles, glass) with none. All
+  66 failing meshes render; the `DM-Praxis` tube goes from 118 to 120 triangles.
+- **UC2 development maps (licensee 0, versions 123-132) keep the dead 16-byte
+  `InclusiveSphereBound` in each BSP node**, which UT2004 (also v128) dropped.
+  The version cannot pick the layout, so the reader retries with the sphere
+  when the usual node layout fails. All 37 `MapsOnHold`/`TestMaps` failures
+  load; UC2 maps from v134 up never needed it.
+- **Textures saved with no pixel bytes** (all 89 `U2.u` sprite frames: a
+  32x32 mip chain whose lazy arrays are all length 0; UT2004
+  `X_jm-prefabs.jm_wall_brick2` and UC2 `TPU_Powerups_Armor` with no mips)
+  now say "texture saved empty", and the sweep counts them as skipped.
+- **Xbox 360 G8 tiles are 32 texels, and thin mips start the packed tail.**
+  `UTGame.xxx` stores a 4x256 G8 ramp as 32x256 bytes and a 256x2 one as
+  256x32, with the texels 16 in along the short side (a full untile shows the
+  smaller mips at 8, 4 and 0). Small square G8 surfaces are padded to 4 KB, so
+  tiled offsets are checked against the stored bytes. 7 failures fixed; 4 thin
+  DXT/G8 gradients that came out striped or blank (`LowContrast_Gradient`,
+  `T_CH_Necris_Gradient`, `T_VH_All_Burnout_*`) are now smooth; all other
+  textures in `UTGame.xxx` and `Engine.xxx` are byte-identical. Square DXT
+  mips under 16 texels keep the old placement (a 64-texel tail offset made
+  `Engine.Gray` 8x8 black).
+- **UE4 font packages hold several `Texture2D` pages**; `batch` now writes
+  each (`<Package>_<Page>.png` after the first). UT4 `fntAmbex36/72`: 16 more pages.
+- **Dreamcast PVRT data formats 0x10/0x11 are small VQ**: VQ with a codebook
+  sized by width (16/32/128/256 entries; 16/64/256 with mipmaps, PuyoTools).
+  `DPWWW/MODEL/HIFU.PVR` (32x32, mips, 64 entries) decodes.
+- **Unreal II `System/ParticleRes/*.u` hold the editor's `MyLevel`**, empty or
+  half-built (licensees 1331/1585/2481). They are not maps; the sweep now skips
+  a failing level inside a `.u`. Adding 1331/1585 to `is_unreal2` did not make
+  their BSP or `ImpactFX.StaticMesh1` read, so it was left out.
+- Left open: `WAR-ColdHarbor.xxx` and `VCTF-Suspense_Necris.xxx` (UT3 Xbox
+  360) fail LZX at the first block ("invalid path lengths"; other window sizes
+  fail earlier), possibly a damaged rip. Four UT4 announcer `SoundWave`s are
+  741-byte stubs with no inline or `.ubulk` payload; the error now says so.
+
 ## UE1 short palettes (UT99 build 222 menus, 2026-12-03)
 
 - **A `UPalette` can hold fewer than 256 colors.** UT99 prototype build 222

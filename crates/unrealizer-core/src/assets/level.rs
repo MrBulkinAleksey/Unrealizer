@@ -540,14 +540,34 @@ pub fn read_model_polys(
     let vectors = read_vector_array(&mut r)?;
     let points = read_vector_array(&mut r)?;
 
-    let node_count = ensure_count(r.read_compact_index()?, "bsp nodes")?;
-    let mut nodes = Vec::with_capacity(node_count.min(65_536));
     let ue2 = pkg.header.generation == EngineGeneration::Ue2;
     // Early UE2 nodes keep a dead 16-byte InclusiveSphereBound after
     // ExclusiveSphereBound: Unreal II (v110) and UT2003-era saves (ChaosUT2
     // v121/29 maps), gone by v126 (UT2004). UC1 (v119) is left as before.
     let dead_sphere = pkg.header.is_unreal2()
         || (ue2 && pkg.header.version < 122 && !pkg.header.uses_uc1_names());
+    let body_start = r.pos();
+    match read_model_body(&mut r, ue2, dead_sphere) {
+        // UC2 development maps (versions 123-132, licensee 0) still carry the
+        // dead sphere that UT2004 (v128) dropped; the version alone cannot
+        // tell them apart, so retry with it when the usual layout fails.
+        Err(e) if ue2 && !dead_sphere => {
+            r.seek(body_start)?;
+            read_model_body(&mut r, ue2, true).map_err(|_| e)
+        }
+        other => other,
+    }
+    .and_then(|(nodes, surfs, vert_points)| {
+        assemble_bsp_polys(&vectors, &points, &nodes, &surfs, &vert_points)
+    })
+}
+
+type ModelBody = (Vec<BspNode>, Vec<BspSurf>, Vec<i32>);
+
+/// BSP nodes, surfaces and vertices of a UE1/UE2 `UModel`.
+fn read_model_body(r: &mut PkgReader<'_>, ue2: bool, dead_sphere: bool) -> Result<ModelBody> {
+    let node_count = ensure_count(r.read_compact_index()?, "bsp nodes")?;
+    let mut nodes = Vec::with_capacity(node_count.min(65_536));
     for _ in 0..node_count {
         r.skip(16 + 8 + 1)?; // FPlane, ZoneMask (QWORD), NodeFlags
         let i_vert_pool = r.read_compact_index()?;
@@ -577,7 +597,7 @@ pub fn read_model_polys(
     let surf_count = ensure_count(r.read_compact_index()?, "bsp surfs")?;
     let mut surfs = Vec::with_capacity(surf_count.min(65_536));
     for _ in 0..surf_count {
-        surfs.push(read_bsp_surf(&mut r, ue2)?);
+        surfs.push(read_bsp_surf(r, ue2)?);
     }
 
     let vert_count = ensure_count(r.read_compact_index()?, "bsp verts")?;
@@ -586,8 +606,7 @@ pub fn read_model_polys(
         vert_points.push(r.read_compact_index()?);
         let _side = r.read_compact_index()?;
     }
-
-    assemble_bsp_polys(&vectors, &points, &nodes, &surfs, &vert_points)
+    Ok((nodes, surfs, vert_points))
 }
 
 fn read_bsp_surf(r: &mut PkgReader<'_>, ue2: bool) -> Result<BspSurf> {
