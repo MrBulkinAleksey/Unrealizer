@@ -640,3 +640,231 @@ lives in `stages/*/output/`; this file is the short form for the Unreal canon
 - **UT2004 `FinalBlend` (`FB_AlphaBlend` / `FB_AlphaModulate_MightNotFogCorrectly` + `AlphaTest` + `ZWrite`) (`assets/ue2/material.rs`)**: `UFinalBlend.ZWrite` defaults to `true` in UE2; when `FrameBufferBlending` is `2` or `3` with `AlphaTest = true` and `ZWrite != false`, `eval_final_blend` maps to `BlendMode::Masked` (preserving `0.5` cutoff when `AlphaRef` is omitted/`0` so DXT5 `alpha == 1` padding is discarded) instead of `BlendMode::Translucent`, fixing depth-sorting bleed-through on cutout hair/clothing (e.g., KOF XIV Model Pack). When `ZWrite = false` or `AlphaTest = false`, it stays `BlendMode::Translucent`.
 - **UT2004 bare `UTexture.bAlphaTexture = true` depth-writing cutout classification (`ir/material.rs`, `viewer/src/scene.rs`)**: In UE2 (`D3DDrv`/`OpenGLDrv`/`UEViewer`), bare `UTexture` exports with `bAlphaTexture = true` keep `ZWrite = true` and alpha-test transparent holes. Mapping every `bAlphaTexture = true` skin unconditionally to `BlendMode::Translucent` (`ZWrite = false`) caused inside-out depth-sorting shredding across mods like *Dead or Alive Dimensions* (all 426 skins use `bAlphaTexture = true`) as well as stock UT2004 skins (`MercMaleBHeadA`, `AlienFemaleBBodyA`, `Hellion_Garrett_head`). `classify_alpha_texture` inspects the base mip's alpha distribution when `bAlphaTexture` is set: all-opaque (`min >= 250`, e.g., `BSQ_Alpha152_Color1_Body`) -> `Opaque`; `>= 50%` of visible texels (`a >= 16`) opaque (`a >= 240`, e.g., cutout hair/fishnets/solid bodies) -> `Masked`; genuine partial-alpha ghosts/decals (`max = 56`, e.g., `BSQ_FameDouglas_Ghost_Costume`) -> `Translucent`.
 - **UT2004 `Combiner` opacity and `CO_Add_With_Mask_Modulation` (`assets/ue2/material.rs`)**: `UCombiner::IsTranslucent()` is unconditionally `false` in UE2 (only a parent `Shader` or `FinalBlend` grants translucency); `eval_combiner` now resets `blend_mode` to `Opaque`, `two_sided` to `false`, and clears `masked`/`alpha_texture`/`two_sided` on the output `IrTexture` so unresolved siblings or env-map specular masks (`BSQ_Zack_Head_Comb`, `BSQ_Zack_Costume4_Comb`) do not turn the mesh invisible or ghost-translucent. `CO_Add_With_Mask_Modulation` (`CombineOperation = 6`, `D3DTOP_MODULATEALPHA_ADDCOLOR`) computes `c1 * mask + c2` (modulating `Material1` env map by `Mask` and adding onto `Material2` diffuse), matching stock UT2004 (`AS_Vehicles_TX.utx`, `AS_FX_TX.utx`) and DOAD (`BSQ_Zack_Costume3_Comb`, `BSQ_Zack_Costume4_Comb`).
+
+## UE2 skeletal meshes with stripped base mesh: LOD 0 render data (2026-12-03)
+
+- Many shipped UT2004 mod meshes (Ballistic, ChaosUT2, Domain, HaloUT, U4E, UnWheel, Jailbreak, FHI, DPM: 44 in the top-50 sweep) have empty base `Wedges`/`Triangles`/`VertInfluences` TLazyArrays and empty LOD `Influences`/`Wedges`/`Faces` (only `Points` survive). UEViewer fails on them too ("bad LOD#0 mesh, switching to base" then "bad base mesh"). The geometry only exists as LOD render data, so Unrealizer now decodes LOD 0's render data when the base mesh has no wedges.
+- `FSkelMeshSection` real field order (UC2004 engine source, `UnSkeletalMesh.h`): MaterialIndex, FirstIndex, MinIndex, MaxIndex, TotalVerts, MaxInfluences, ShaderIndex, FirstFace, TotalFaces. Rigid sections reuse `MaxInfluences` as the bone index (UEViewer calls it `BoneIndex`).
+- `SkinningData` (engine `SkinningStream`, built by `CreateSkinningStream` in `UnSkeletalTools.cpp`), one entry per wedge in order, ended by `0xFFFFFFFF`: either `0xFnnnnnnn` = copy the (n/6)-th stored vertex, then U, V floats; or `count` influence dwords then U, V. First influence dword: bit 31 = store this vertex for later copies, bits 28-30 = count-1; every influence dword holds `weight*65535` in bits 12-27 and `bone*6` in bits 0-11. Each non-copy wedge consumes the next `SkinPoints` entry (reference-pose, mesh-space position + packed normal). `SoftIndices` (section `FirstFace*3`, `TotalFaces*3`) index the wedges the stream produces.
+- Rigid sections: `RigidIndices[FirstIndex .. FirstIndex + TotalFaces*3]` index `VertexStream.Verts` (`FAnimMeshVertex`: pos, normal, U, V; reference-pose mesh space, not bone-local). The engine fills that stream with every wedge, so only referenced vertices are kept.
+- Checked against stock meshes with an intact base mesh: HumanFemaleA.ukx meshes and the stock 1st-person weapons (Weapons.ukx) and ONS vehicles rebuild the same positions, UVs, materials and main bones. Expected differences: stream weights are 16-bit and the LOD build drops tiny influences; some 3rd-person weapons (Minigun_3rd, ShieldGun_3rd, AssaultRifle_3rd) are one rigid section on bone 0 (frozen single piece), and a few faces of some materials are dropped from the LOD (AVRiL_3rd, PowerNode), so the LOD path is only used when the base mesh is empty.
+
+## Viewer render guards: empty meshes, huge maps, RotOrigin tilt (2026-12-03)
+
+- **wgpu cannot bind an empty buffer slice** (`viewer/src/render.rs`): `Buffer::slice(..)` on a 0-byte buffer panics ("buffer slice can not be empty"), so a mesh with 0 triangles (e.g. 45 mod skeletal meshes whose geometry lives only in LODs) crashed `render` and the viewer. `split_parts` now gives no GPU parts for an empty mesh and line overlays are a list of chunks (empty list = nothing to draw). `unrealizer render` refuses a 0-triangle subject with a clear "has no geometry" error.
+- **Default wgpu `max_buffer_size` is 256 MiB** (`downlevel_defaults` and eframe's default): the wireframe line list of `VCTF-{UEM}GridlockHP` (2.16M triangles) needed 362 MB. Line buffers are chunked by whole line pairs and mesh vertex/index buffers split into re-indexed parts, both sized from `device.limits().max_buffer_size`. A forced 16 MiB split renders the same map pixel-identical.
+- **UE2 `RotOrigin` pitch/roll stands non-Z-up meshes up** (UEViewer `CSkelMeshInstance::SetMesh` puts `RotOrigin`/`MeshScale`/`MeshOrigin` in `BaseTransformScaled`): UnWheel `FormulaCar` has `RotOrigin (0, -16384, 16384)`; without the roll it stands on its nose. Stand-alone views and the glTF export now apply only the tilt (`LegacyMeshPlacement::upright_rotator`: pitch and roll, yaw 0), since yaw only turns the model about Z and stock UT2004 characters (`(0, -16384, 0)`) stay byte-identical. The glTF puts it on the mesh node, which is the parent of the root bones (skinned vertices follow the joints); the viewer's glTF loader now places the bind pose by the joints' non-joint ancestor so it matches Blender.
+- **Domain 2049 `RebelC00` lies down in bind pose by design**: its placement equals stock `MercMaleD` (`origin (0,0,116)`, `RotOrigin (0,-16384,0)`, scale 0.39); the 3ds Max biped reference pose is horizontal and every animation (`Idle_Rest`, `RunF`) stands it up. Not a placement bug.
+
+## UE2 map-embedded StaticMeshes, early BSP nodes and P8 terrain (2026-12-03)
+
+- **UE2 writes container `DataSize` too small (`assets/common.rs`)**: `FPropertyTag` sizes a struct or array-of-structs value with `FArchiveCountSize`, whose nested tags map every object/name through the base `FArchive::MapObject` (index 0). An inner object ref that is really a 3-byte compact index is written as `0x55 03 xx xx xx` but counted as 1 byte with no size byte, so the outer `DataSize` is one byte short per such ref. Only packages with more than 8191 exports/imports hit it, so it shows up in big maps (UCMP4 `DM-UCMP4-Elucidation`, Rocketeer, HaloUT): StaticMesh `Materials` (array of `FStaticMeshMaterial`) and TerrainInfo `Layers` (struct `TerrainLayer`). The engine never reads `DataSize` for a known property, so we walk tagged-list structs (v118+, all structs except Vector/Rotator/Color; UnProp.cpp `UStructProperty::SerializeItem`) and the named struct arrays, keeping the walk when it is at least `DataSize`. Before v118 structs are binary (DanielsMeshes.usx v115 `Materials` is 3 bytes).
+- **Map StaticMeshes with no vertices are real**: ~200-byte exports (CarBall `rf_hat`, UWBA `tower5`, XMPM `MCDBX_force_col`) have sections but empty vertex/index streams and an empty `RawTriangles` lazy array. They now say "empty static mesh". A mesh with vertices but no triangles, or indices past the vertex stream, is reported as a misread instead of exported.
+- **Early UE2 `FBspNode` has a dead 16-byte `InclusiveSphereBound`** after `ExclusiveSphereBound` (UC2 source `UnModel.cpp`, removed there at v134). Unreal II (v110) and ChaosUT2/DPM v121/29 maps have it; UT2004 v126-128 do not. We skip it for UE2 below v122 (not UC1).
+- **P8 terrain heightmaps (UT2003-era maps)**: `ATerrainInfo::GetHeightmap` returns `256 * byte` for `TEXF_P8` (the palette is ignored; `ConvertHeightmapFormat` does the same when converting to G16). DesertGrave, JunglePass, Orena and Tyhra use them.
+
+## Batch and package search (mod sweep fix, 2026-12-03)
+
+- **A UE1/UE2 class export has a null class reference** (`ClassIndex == 0`
+  means the object is a `UClass`), so its class name reads `<none>`; counting
+  by class name gave `classes: 0` for Alien Swarm `System/AoAI.u` (21 classes,
+  as `script extract` lists). Verified on the real package.
+- **A UE2 `Cubemap` export has no mips of its own**: its `Faces[6]` property
+  points at six ordinary `Texture` exports, which convert by themselves.
+  Reading it as a texture fails with "texture has no mip levels"; this was
+  every `partial` package in the 50-mod sweep (CarBall `CB_GameTex.utx` CB1,
+  `CB_VehicleSkins2.utx` cellcube).
+- **The package version picks the install to borrow stock packages from**:
+  the first 8 bytes are the tag `0x9E2A83C1` and the version word (low 16 bits
+  version, high 16 licensee); 61-69 UT99, 100-129 UT2004 (UT2004 is 128/29),
+  512 UT3. A `.uz2` file has no tag until decompressed.
+- **UT2004 Linux installs use lowercase `maps`** next to capitalised
+  `Textures`/`System`; search-folder matching must ignore case.
+
+## UT2004 top-50 community mod sweep (2026-12-03, v0.3.2)
+
+Full report: `report/SUMMARY.md` in that sweep's output folder
+(2,453 packages, 15,030 viewer renders, 34/50 mods pass).
+
+- **LOD-only UE2 skeletal meshes (`assets/ue2/mesh.rs`)**: 44 community meshes have an empty base `Points`
+  array and keep geometry only in `LODModels` (UEViewer converts from `LODModels[0]`). We skip LOD geometry,
+  so they load with 0 vertices, and the viewer's renderer then panics on an empty wgpu buffer.
+- **UE2 StaticMesh parse failures (`assets/ue2/static_mesh.rs`, `convert/map.rs`)**: 48 meshes (mostly map
+  `myLevel` meshes, v128/29) fail with "implausible vertex stream array count" or an over-long compact index.
+  `load_static_mesh` drops the real error (`.ok()?`) and reports "could not read StaticMesh".
+- **wgpu limits**: a 2.1 M-triangle map needs a 362 MB `lines` buffer; `max_buffer_size` is 256 MB and the
+  viewer panics. Terrain with a non-G16 heightmap is skipped (17 maps).
+- **Batch (`batch`)**: static-mesh glTFs carry no materials; `--search` is not recursive (a game root finds
+  nothing); `Cubemap` exports count as failed textures ("no mip levels"); "partial" has no reason in the JSON.
+- **Viewer package search**: `default_search_dirs` only looks beside the package, so a mod outside the game
+  folder renders untextured. Stand-alone viewer meshes with pitch/roll `RotOrigin` (Domain 2049 players,
+  UnWheel cars) show lying down or on end.
+
+**Re-run after the fixes (v0.3.3, `scripts/sweep.py`, output in `sweep-v2/` beside `report/`):** 43/50 pass
+(17 clean, 26 with warnings), 0 failed packages out of 2,713, 15,910 renders. The 7 remaining FAILs are 25
+render units: meshes saved empty in the mod itself ("saved empty, nothing to convert", e.g. CarBall `rf_hat`,
+UnWheel `hipRoofWall`), which the sweep should score as notes, and 5 "cannot identify image file" hits where
+the PNG was valid on re-read (checked while still being written to NFS). Only two of the 25 were re-checked
+by hand. GitHub note: a `pull_request` CI run can start minutes late; `gh workflow run ci.yml --ref <branch>`
+gives a run on the same commit right away.
+
+## Full asset sweep tooling, 2026-12-03
+
+- A redump Dreamcast GD-ROM (`.cue` with one `.bin` per track) can be read without
+  a disc tool: the high-density area starts at sector 45000, each track file
+  follows the one before it, a MODE1/2352 sector holds 2048 data bytes after a
+  16-byte header, and the ISO 9660 volume descriptor is at sector 45016. File
+  extents in the directory records are absolute sector numbers. UT99 Dreamcast
+  extracted this way gives 864 files (`BOTPACK.U`, 86 `.DAT`, 88 `.PVR`, 325 `.ADX`).
+- `unrealizer batch` does not pick up linear-load streams or loose console files.
+  `scan` says "linear-load map stream" for the ones that hold a map;
+  `convert <file> --to gltf` converts those, and `render` takes the written glTF
+  (`render` on the `.lin` / `.DAT` itself fails on the package tag).
+- `render --anim` plays bone animation only. A UE1 vertex mesh loads with
+  "0 animations", from the package and from its converted glTF alike, though the
+  glTF carries one morph-weight animation per sequence.
+- `batch` exits 1 with "no Unreal packages found" on a folder that holds only
+  loose files (the PS2 disc root, an unpacked `PSX2LINS.UMD`).
+- A full UT99 install takes about 3 minutes through the sweep (batch 131 s, 719
+  renders in under a minute, 8 jobs).
+
+## Full asset sweep, first full run (2026-12-03, v0.3.3)
+
+`sweep.py all` over 12 sources: 8.67 million exports listed, 441,028 of them
+asset rows (262,432 pass, 7,720 warn, 2,403 fail, 168,473 skipped), the rest
+actors and other objects. About 1.5 hours for the 11 UE1-UE3 sources and 25
+minutes for UT4, 8 jobs, 63 GB of output. Not tested: UT2003 and UDK (no
+files), UE5 (owner's call).
+
+Tool facts:
+
+- **UT4: point `--game` at the client's `Content/Paks`, not the install root.**
+  The root also holds a `WindowsServer` pak. Its assets are stripped and win
+  over the client's, so every texture fails with "no cooked platform data"
+  (0 of 13,354 packages converted on the first pass).
+- `batch` on a Paks folder writes one file per package and reports no
+  `contents`. It does not convert `.umap` (34 of 38 are "nothing to convert";
+  `convert --game <Paks> <map>.umap --to gltf` does, in 8-17 s a map). A font
+  package with several `Texture2D` pages gets one PNG (16 pages unwritten).
+- `list --game <Paks> <in-archive path>` takes 0.03 s and `render --game` 0.15 s,
+  textured. The glTF that `batch` writes for a pak mesh carries no textures,
+  so a render of that file is white.
+- Over NFS, `unlink` followed by another process writing the same path can
+  still read as "no such file" for a moment: 11 of 47,000 renders were
+  recorded as failed with their PNG on disk. The sweep now retries.
+- Five large UT4 maps timed out at 300 s when eight converted at once onto
+  NFS. Alone they take 8-16 s.
+
+What failed, by game (class-default `Default__*` objects left out):
+
+| Game | Count | What |
+|---|---|---|
+| UC1 | 1,968 | sounds: audio is in XACT banks (catalog: not yet) |
+| UC1 | 116 | static meshes: "failed to load StaticMesh" (catalog: open and list only) |
+| UC1 | 1 | `MenuLevel.lin`: "failed to load linear-load map" |
+| UC2 | 66 | static meshes that fail to load: flat planes and billboards (cloud layers, glass planes, puddles, banners, sky planes) |
+| UC2 | 37 | maps: "compact index ... exceeds maximum encoded length", mostly `MapsOnHold` and `TestMaps` |
+| Unreal II | 89 | textures in `U2.u`: "no mip levels" |
+| Unreal II | 60 | `.u` packages under `System/ParticleRes` that hold a `Level` with no geometry: not playable maps |
+| Unreal II | 5 | BSP index out of range, same `ParticleRes` packages |
+| UT3 Xbox 360 | 7 | textures: "mip smaller than aligned tile" |
+| UT3 Xbox 360 | 2 | `VCTF-Suspense_Necris.xxx` unreadable |
+| UT4 | 16 | extra font pages that `batch` does not write |
+| UT4 | 4 | 741-byte `SoundWave` stubs with no payload |
+| UT4 | 3 | `Vista_01`, `Vista_02` and the map that uses them (`DM-Outpost23`): bounds over 100 km |
+| UT4 | 1 | `Landmass_M` texture does not decode |
+| UT2004, UC2, Dreamcast | 1 each | one texture with no mips each; `HIFU.PVR` |
+
+UT99 PC, Unreal Gold and UT99 PS2 have no failures. Unreal II has no
+skeletal column: its characters are Golem `.gem` files, not package exports.
+
+Largest warning groups: static meshes that render mostly white (UT3 1,005,
+Unreal II 961, UT4 650 of 2,221, UT3 Xbox 360 806, PS3 625, UT2004 163), maps
+with unresolved textures (most UE1 and UT3 maps, all console maps run without
+a stock install), UT2004 skeletal meshes with unresolved textures (303) and
+UC2 characters whose skins live in `T_CharacterSkins.utx` (109).
+
+A map that sits inside a sky sphere renders as the sphere from the outside
+(UT4 `DM-Backspace`, `CTF-Pistola`): the shot is not blank, so it passes.
+
+## UDK 2015-02 through the asset sweep (2026-12-03, v0.3.3)
+
+- Epic's UDK download is gone. The Internet Archive item `udkbeta-2015` holds
+  the last release as `UDKBeta2015.iso` (2.0 GB, SHA-1
+  `81abdcbb9d144fd76a9416081a5ea9a0b5d4a7e2`) with `UDKInstall-2015-02.exe`
+  inside. `7z x` opens the ISO and then the installer itself, so nothing has to
+  be run: 5,636 files, 283 packages, 279 of them UE3 version 868.
+- Sweep as a standalone source with the `ut3` profile, 2 minutes:
+
+  | Class | Result |
+  |---|---|
+  | Textures | 2,268 pass, 402 warn (368 fully transparent editor textures), 20 fail (HDR float, render-target and V8U8 formats) |
+  | Sounds | 701 pass |
+  | Scripts | 2,368 classes extracted from 18 `.u` packages |
+  | Skeletal meshes | 0 of 31: "UE3 multi-size skeletal index buffer (package version 868 >= 806)" |
+  | Static meshes | 0 of 671: "UE3 StaticMesh for package version 868 (only 472..685 is implemented)" |
+  | Maps | 0 of 20: they load with 0 triangles |
+  | Packages | 3 `RefShaderCache` / `LocalShaderCache` files unreadable |
+
+- Every mesh and map failure is a clean "unsupported" error, not a crash. The
+  support catalog says the same for UDK meshes and maps. It lists UDK sounds as
+  "not yet", but all 701 `SoundNodeWave` exports convert.
+
+## Fixes from the first full sweep (2026-12-04, branch `fix/sweep-bugs`)
+
+Each fix was checked on the failing assets themselves, then by re-running the
+sweep on UC2, Unreal II, UT2004, UT3 Xbox 360, UT99 Dreamcast and UT4.
+
+- **UC2 strip sections hold `NumFaces + 2` indices.** `NumFaces` counts the
+  strip's triangles, not its indices: on 96 sections in `S_LI_Station` and
+  `S_NK_Tech` every strip runs exactly to the next section's `FirstIndex`.
+  Reading only `NumFaces` indices dropped two triangles from every UC2 static
+  mesh and left 2-triangle planes (sky planes, puddles, glass) with none. All
+  66 failing meshes render; the `DM-Praxis` tube goes from 118 to 120 triangles.
+- **UC2 development maps (licensee 0, versions 123-132) keep the dead 16-byte
+  `InclusiveSphereBound` in each BSP node**, which UT2004 (also v128) dropped.
+  The version cannot pick the layout, so the reader retries with the sphere
+  when the usual node layout fails. All 37 `MapsOnHold`/`TestMaps` failures
+  load; UC2 maps from v134 up never needed it.
+- **Textures saved with no pixel bytes** (all 89 `U2.u` sprite frames: a
+  32x32 mip chain whose lazy arrays are all length 0; UT2004
+  `X_jm-prefabs.jm_wall_brick2` and UC2 `TPU_Powerups_Armor` with no mips)
+  now say "texture saved empty", and the sweep counts them as skipped.
+- **Xbox 360 G8 tiles are 32 texels, and thin mips start the packed tail.**
+  `UTGame.xxx` stores a 4x256 G8 ramp as 32x256 bytes and a 256x2 one as
+  256x32, with the texels 16 in along the short side (a full untile shows the
+  smaller mips at 8, 4 and 0). Small square G8 surfaces are padded to 4 KB, so
+  tiled offsets are checked against the stored bytes. 7 failures fixed; 4 thin
+  DXT/G8 gradients that came out striped or blank (`LowContrast_Gradient`,
+  `T_CH_Necris_Gradient`, `T_VH_All_Burnout_*`) are now smooth; all other
+  textures in `UTGame.xxx` and `Engine.xxx` are byte-identical. Square DXT
+  mips under 16 texels keep the old placement (a 64-texel tail offset made
+  `Engine.Gray` 8x8 black).
+- **UE4 font packages hold several `Texture2D` pages**; `batch` now writes
+  each (`<Package>_<Page>.png` after the first). UT4 `fntAmbex36/72`: 16 more pages.
+- **Dreamcast PVRT data formats 0x10/0x11 are small VQ**: VQ with a codebook
+  sized by width (16/32/128/256 entries; 16/64/256 with mipmaps, PuyoTools).
+  `DPWWW/MODEL/HIFU.PVR` (32x32, mips, 64 entries) decodes.
+- **Unreal II `System/ParticleRes/*.u` hold the editor's `MyLevel`**, empty or
+  half-built (licensees 1331/1585/2481). They are not maps; the sweep now skips
+  a failing level inside a `.u`. Adding 1331/1585 to `is_unreal2` did not make
+  their BSP or `ImpactFX.StaticMesh1` read, so it was left out.
+- Left open: `WAR-ColdHarbor.xxx` and `VCTF-Suspense_Necris.xxx` (UT3 Xbox
+  360) fail LZX at the first block ("invalid path lengths"; other window sizes
+  fail earlier), possibly a damaged rip. Four UT4 announcer `SoundWave`s are
+  741-byte stubs with no inline or `.ubulk` payload; the error now says so.
+
+## UE1 short palettes (UT99 build 222 menus, 2026-12-03)
+
+- **A `UPalette` can hold fewer than 256 colors.** UT99 prototype build 222
+  ships 61 menu textures (43 in `UMenu.u`, e.g. `ChkChecked`; 18 in
+  `UWindow.u`, e.g. `MenuBar`) whose palettes store 4-5 `FColor`s. The game
+  loads them. Unrealizer 0.3.3 and umodel both rejected them; the reader now
+  accepts 1-256 colors and pads the rest with zeroed `FColor`s (black,
+  alpha 0) before the usual P8 alpha rules run, so an all-alpha-0 short
+  palette still comes out opaque. 0 or more than 256 colors is still an error.
+- Checked with `unrealizer batch` on the build 222 `System` folder: both
+  packages convert fully, and all 95 of their textures match the reference
+  PNGs RGB-for-RGB (a standalone decoder that pads with black and matched
+  umodel on every normal texture). The same research found no short palettes
+  in build 221 or retail UT99 (about 17,000 textures).

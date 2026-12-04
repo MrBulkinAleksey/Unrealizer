@@ -71,6 +71,11 @@ pub fn read_texture(pkg: &Package, data: &[u8]) -> Result<IrTexture> {
     read_texture_export(pkg, export, data)
 }
 
+/// Error message for a texture whose mips are all saved with no bytes: there
+/// is nothing to convert (the asset sweep counts it as skipped, not failed).
+pub const EMPTY_TEXTURE: &str =
+    "texture saved empty: its mips hold no pixel data (nothing to convert)";
+
 /// Read every exportable `UTexture` in the package, in export order.
 /// Placeholder textures with zero pixel data (`TEXF_NODATA` or no non-empty
 /// mips) are skipped while real decode errors propagate.
@@ -84,7 +89,7 @@ pub fn read_all_textures(pkg: &Package, data: &[u8]) -> Result<Vec<IrTexture>> {
         match read_texture_export(pkg, e, data) {
             Ok(tex) => out.push(tex),
             Err(ParseError::InvalidData { message, .. })
-                if message == "texture has no mip levels" => {}
+                if message == "texture has no mip levels" || message == EMPTY_TEXTURE => {}
             Err(ParseError::Unsupported(message))
                 if message.starts_with("texture format 6 for UE2") => {}
             Err(err) => return Err(err),
@@ -102,7 +107,9 @@ pub fn texture_format(pkg: &Package, export: &ExportEntry, data: &[u8]) -> Resul
 }
 
 /// Read a UE2 terrain heightmap (`TEXF_G16`, 16-bit unsigned heights): the
-/// base mip's width, height and samples, row by row.
+/// base mip's width, height and samples, row by row. An 8-bit (`TEXF_P8`)
+/// heightmap, as UT2003-era maps save, gives `256 * index` per sample like
+/// `ATerrainInfo::GetHeightmap` (the palette is not used).
 pub fn read_heightmap(
     pkg: &Package,
     export: &ExportEntry,
@@ -116,6 +123,14 @@ pub fn read_heightmap(
     let width = r.read_i32()?;
     let height = r.read_i32()?;
     let (w, h) = (width.max(0) as u32, height.max(0) as u32);
+    if bytes.len() == (w * h) as usize
+        && read_texture_props(&mut export_reader(pkg, export, data)?, pkg)?
+            .format
+            .unwrap_or(TEXF_P8)
+            == TEXF_P8
+    {
+        return Ok((w, h, bytes.iter().map(|&b| u16::from(b) << 8).collect()));
+    }
     if bytes.len() != (w * h * 2) as usize {
         return Err(ParseError::InvalidData {
             offset: 0,
@@ -177,6 +192,15 @@ pub fn read_texture_export(pkg: &Package, export: &ExportEntry, data: &[u8]) -> 
         .iter()
         .position(|(bytes, _, _)| !bytes.is_empty())
         .unwrap_or(0);
+    // No mips, or every mip saved with zero bytes (Unreal II `U2.u` sprite
+    // frames, a UT2004 `X_jm-prefabs` brick): the package holds no pixels for
+    // this texture at all.
+    if raw_mips.iter().all(|(bytes, _, _)| bytes.is_empty()) {
+        return Err(ParseError::InvalidData {
+            offset: 0,
+            message: EMPTY_TEXTURE.into(),
+        });
+    }
     let mut texture = IrTexture::new(export.object_name.clone());
     // UE2 ignores surface PolyFlags and uses these texture properties
     // (UEViewer `UnTexture2.cpp`); UE1 uses PolyFlags, so leave them false.
@@ -447,7 +471,12 @@ fn grayscale_palette() -> Vec<[u8; 4]> {
     (0..=255).map(|i| [i, i, i, 255]).collect()
 }
 
-/// Read the referenced `UPalette` export's 256 RGBA colors.
+/// Read the referenced `UPalette` export's RGBA colors, always returning 256
+/// entries. Real packages can store fewer: UT99 build 222 `UMenu.u` and
+/// `UWindow.u` ship menu textures whose palettes hold 4-5 colors and that the
+/// game loads fine. Missing entries are padded with zeroed `FColor`s (black,
+/// alpha 0) so the usual P8 alpha rules in [`fix_palette_alpha`] apply to
+/// them like any stored entry.
 fn read_palette_export(pkg: &Package, data: &[u8], export_index: u32) -> Result<Vec<[u8; 4]>> {
     let export = pkg
         .exports
@@ -461,18 +490,19 @@ fn read_palette_export(pkg: &Package, data: &[u8], export_index: u32) -> Result<
     skip_property_list(&mut r, pkg)?; // UPalette has no script properties
 
     let count = ensure_count(r.read_array_count()?, "palette colors")?;
-    if count != 256 {
+    if !(1..=256).contains(&count) {
         return Err(ParseError::InvalidData {
             offset: 0,
-            message: format!("UE1 palette has {count} colors, expected 256"),
+            message: format!("UE1 palette has {count} colors, expected 1-256"),
         });
     }
 
-    let mut palette = Vec::with_capacity(count);
+    let mut palette = Vec::with_capacity(256);
     for _ in 0..count {
         let color = r.read_fcolor()?;
         palette.push([color.r, color.g, color.b, color.a]);
     }
+    palette.resize(256, [0, 0, 0, 0]);
     Ok(palette)
 }
 
@@ -627,6 +657,89 @@ mod tests {
             source_dir: None,
         };
         (pkg, w.into_bytes())
+    }
+
+    /// A UE1 package whose exports are `UPalette`s with the given colors.
+    fn build_ue1_palette_pkg(palettes: &[Vec<[u8; 4]>]) -> (Package, Vec<u8>) {
+        use crate::binary::BinaryWriter;
+        use crate::package::compact_index::write_compact_index;
+        use crate::package::{ExportEntry, ObjectRef};
+
+        let (mut pkg, _) = build_ue2_texture_pkg(&[]);
+        pkg.header.generation = EngineGeneration::Ue1;
+        pkg.header.version = 69;
+        let mut w = BinaryWriter::new();
+        for (i, colors) in palettes.iter().enumerate() {
+            let off = w.position() as i64;
+            w.write_u8(0); // "None": UPalette has no script properties
+            write_compact_index(&mut w, colors.len() as i32);
+            for c in colors {
+                w.write_bytes(c);
+            }
+            pkg.exports.push(ExportEntry {
+                class: ObjectRef::Import(0),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: format!("Pal{i}"),
+                flags: 0,
+                serial_size: w.position() as i64 - off,
+                serial_offset: off,
+            });
+        }
+        (pkg, w.into_bytes())
+    }
+
+    #[test]
+    fn short_ue1_palette_is_padded_to_256_black_entries() {
+        // UT99 build 222 UMenu/UWindow menu textures store 4-5 colors.
+        let short = vec![
+            [10, 20, 30, 0],
+            [40, 50, 60, 0],
+            [70, 80, 90, 0],
+            [100, 110, 120, 0],
+            [130, 140, 150, 0],
+        ];
+        let (pkg, data) = build_ue1_palette_pkg(&[short.clone(), vec![[1, 2, 3, 4]; 256]]);
+
+        let mut pal = read_palette_export(&pkg, &data, 0).unwrap();
+        assert_eq!(pal.len(), 256);
+        assert_eq!(&pal[..5], &short[..]);
+        assert!(pal[5..].iter().all(|c| *c == [0, 0, 0, 0]));
+        // Stored entries all have alpha 0, so the opaque quirk covers padding too.
+        fix_palette_alpha(&mut pal, false);
+        assert_eq!(pal[4], [130, 140, 150, 255]);
+        assert_eq!(pal[200], [0, 0, 0, 255]);
+
+        // Full palettes read unchanged.
+        assert_eq!(
+            read_palette_export(&pkg, &data, 1).unwrap(),
+            vec![[1, 2, 3, 4]; 256]
+        );
+    }
+
+    #[test]
+    fn empty_or_oversized_ue1_palette_is_rejected() {
+        let (pkg, data) = build_ue1_palette_pkg(&[vec![], vec![[0; 4]; 257]]);
+        assert!(read_palette_export(&pkg, &data, 0).is_err());
+        assert!(read_palette_export(&pkg, &data, 1).is_err());
+    }
+
+    #[test]
+    fn heightmap_reads_g16_and_p8_like_the_engine() {
+        let (pkg, data) = build_ue2_texture_pkg(&[
+            (
+                "G16",
+                vec![(2, 1, vec![0x34, 0x12, 0xFF, 0xFF])],
+                crate::codecs::texture::TEXF_G16,
+            ),
+            ("P8", vec![(2, 2, vec![0, 1, 0x80, 0xFF])], TEXF_P8),
+        ]);
+        let g16 = read_heightmap(&pkg, &pkg.exports[0], &data).unwrap();
+        assert_eq!(g16, (2, 1, vec![0x1234, 0xFFFF]));
+        // ATerrainInfo::GetHeightmap: P8 height = 256 * palette index.
+        let p8 = read_heightmap(&pkg, &pkg.exports[1], &data).unwrap();
+        assert_eq!(p8, (2, 2, vec![0, 0x100, 0x8000, 0xFF00]));
     }
 
     #[test]

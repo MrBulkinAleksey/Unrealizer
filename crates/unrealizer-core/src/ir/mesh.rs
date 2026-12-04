@@ -116,6 +116,17 @@ pub struct LegacyMeshPlacement {
     pub scale: [f32; 3],
 }
 
+impl LegacyMeshPlacement {
+    /// The tilt part of `RotOrigin` (pitch and roll, yaw dropped) when it is not
+    /// zero: what stands a mesh up whose mesh space is not Z-up (UnWheel cars
+    /// use roll 16384). Yaw only turns the model about Z, so stand-alone
+    /// views and exports leave it, `MeshOrigin` and `MeshScale` out as before.
+    pub fn upright_rotator(&self) -> Option<[i32; 3]> {
+        let [pitch, _, roll] = self.rotation;
+        (pitch & 0xFFFF != 0 || roll & 0xFFFF != 0).then_some([pitch, 0, roll])
+    }
+}
+
 /// A skinned mesh bound to a reference skeleton.
 #[derive(Debug, Clone, PartialEq)]
 pub struct IrSkeletalMesh {
@@ -256,6 +267,23 @@ pub fn smooth_vertex_normals(mesh: &IrSkeletalMesh) -> Vec<[f32; 3]> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upright_rotator_keeps_only_the_tilt() {
+        let placement = |rotation| LegacyMeshPlacement {
+            origin: [0.0, 0.0, 116.0],
+            rotation,
+            scale: [0.39; 3],
+        };
+        // Stock UT2004 characters: yaw only, nothing to stand up.
+        assert_eq!(placement([0, -16384, 0]).upright_rotator(), None);
+        assert_eq!(placement([65536, -16384, 0]).upright_rotator(), None);
+        // UnWheel FormulaCar.
+        assert_eq!(
+            placement([0, -16384, 16384]).upright_rotator(),
+            Some([0, 0, 16384])
+        );
+    }
 
     #[test]
     fn ensure_smooth_normals_replaces_placeholders_only() {

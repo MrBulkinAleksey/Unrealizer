@@ -11,7 +11,10 @@ unrealizer batch MyMod/ -o mymod-out --check                     # just check wh
 
 Options: `--check` reads every file and reports its contents without
 converting; `--search <dir>` (repeatable) adds folders whose packages satisfy
-imports; `-j/--jobs <n>` sets how many packages convert at once (default: one
+imports. A search folder covers its package subfolders too (up to four levels,
+any letter case, skipping folders such as `Help`, `Web`, `Music`), so a game
+root like `~/Games/UT2004` finds `Textures`, `StaticMeshes`, `System` and
+`maps` by itself; `-j/--jobs <n>` sets how many packages convert at once (default: one
 per CPU core); `--timeout <secs>` (default 600) gives up on a package that
 hangs. The global `--json` flag prints the report to stdout as well.
 
@@ -24,13 +27,22 @@ The output mirrors the source layout, one folder per package
 |---|---|---|
 | A map (`Level`) | `map/` (glTF scene + `map.json`, same as `convert --to gltf`) | UE1, UE2 |
 | Skeletal or vertex meshes | `meshes/<Name>/` glTF closure per mesh | UE1, UE2, UE3 |
-| Static meshes | `static-meshes/<Name>.gltf` | UE2 |
+| Static meshes | `static-meshes/<Name>.gltf` with its textures in `static-meshes/textures/` (same materials as `convert --asset <Name> --to gltf`) | UE2 |
 | Textures | `textures/<Name>.png` | UE1-UE5 |
 | Sounds | `sounds/<Name>.wav` | UE1, UE2 (embedded WAV) |
 
-Skipped with a note: music, procedural (fire/water/ice) textures, and mesh
-types an engine doesn't support yet. A map package converts as a map only; its
+Skipped with a note: music, procedural (fire/water/ice) textures, cubemaps
+(a UE2 `Cubemap` only points at its six face textures, which export on their
+own), and mesh types an engine doesn't support yet. A map package converts as a map only; its
 embedded textures go into the map's `textures/`.
+
+From UE4/UE5 archives (`--game <Paks>`), each package writes one file next to
+its path: `<Package>.gltf`, `.png` or the sound. A font package with several
+`Texture2D` pages writes the first as `<Package>.png` and each other page as
+`<Package>_<Page>.png`.
+
+A texture saved with no pixel data in any mip (Unreal II `U2.u` sprite frames)
+is reported as "texture saved empty": there is nothing to convert.
 
 ## Statuses
 
@@ -38,6 +50,24 @@ embedded textures go into the map's `textures/`.
 `failed` (nothing written, with problems), `unreadable` (the file couldn't be
 opened), `nothing-to-convert` (code-only packages or unsupported content), and
 `readable` (with `--check`).
+
+Each package's `notes` say what was skipped and, for `partial`/`failed`
+packages, each item that failed and why (also in `problems`). An unreadable
+UMOD installer (`.umod`, `.ut2mod`, `.ut4mod`) gets a note to run
+`unrealizer unpack <file> -o <dir>` and batch the extracted folder.
+`contents.classes` counts the UnrealScript classes of a code package.
+
+## Finding the game's own packages
+
+Imports resolve from, in order: the `--search` folders, the package's own
+folder and the game folders beside it, then the package folders of the
+matching game install found on this machine (UT99 for UE1 packages, UT2004
+for UE2, UT3 for UE3 version 512; Steam libraries, as `unrealizer games`
+lists them). So a mod kept outside the game folder still gets the stock
+textures, in `batch`, `convert`, `render` and the viewer alike; a mod inside
+the install resolves exactly as before. Set `UNREALIZER_NO_GAME_SEARCH=1` to
+turn the install fallback off. `missing_dependencies` takes the same folders
+into account.
 
 ## Reading community packages
 

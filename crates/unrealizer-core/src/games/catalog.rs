@@ -251,7 +251,7 @@ pub static CATALOG: &[TitleInfo] = &[
             s(Weapons, Works, "same stripped/compressed LodMesh format in BOTPACK.U"),
             s(Maps, Partial, "standalone .UNR maps (DM_BARRICADE_DC, DOM_HOOD_DC) and *_DC.DAT linear-load stream world BSP convert to glTF (placed actors inside .DAT omitted)"),
             s(StaticMeshes, No, "UE1 has no static meshes"),
-            s(Textures, Partial, ".UTX mipmaps wrap Sega PowerVR PVRT (VQ/Twiddled/Rectangle ARGB1555/RGB565/ARGB4444); palette/YUV/small-VQ are not implemented"),
+            s(Textures, Partial, ".UTX mipmaps wrap Sega PowerVR PVRT (VQ/small VQ/Twiddled/Rectangle ARGB1555/RGB565/ARGB4444); palette/YUV are not implemented"),
             s(Sounds, Works, ".U sounds (1-ch RIFF/WAVE Yamaha AICA ADPCM) and standalone VOICE*/*.ADX export to 16-bit PCM WAV"),
         ],
         quirks: &[

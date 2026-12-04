@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{anyhow, Context};
+use anyhow::{anyhow, bail, Context};
 use clap::Args;
 use unrealizer_viewer::loaders;
 use unrealizer_viewer::photo::{
@@ -303,6 +303,12 @@ pub fn run(args: &RenderArgs) -> anyhow::Result<()> {
         subject.triangle_count(),
         subject.skin.as_ref().map_or(0, |s| s.animations.len())
     );
+    if subject.triangle_count() == 0 {
+        bail!(
+            "{} has no geometry (0 triangles), so there is nothing to render",
+            subject.name
+        );
+    }
     scene.set_single(subject);
     if let Some(anim) = photo::apply_pose(&mut scene, &settings.pose)? {
         eprintln!("Posed from {anim}");

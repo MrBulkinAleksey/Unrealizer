@@ -195,6 +195,62 @@ pub fn detect_installs(steam_roots: &[PathBuf], extra: &[PathBuf]) -> Vec<GameIn
     found
 }
 
+/// The game whose stock packages a package of this header version imports:
+/// UE1 versions (61-69) use UT99's, UE2 (100-129, UT2003/UT2004) UT2004's,
+/// UT3's 512 UT3's. Other versions (UC2's 151, other UE3 games, UE4+) none.
+pub fn game_for_package_version(version: i32) -> Option<Game> {
+    match version {
+        61..=69 => Some(Game::Ut99),
+        100..=129 => Some(Game::Ut2004),
+        512 => Some(Game::Ut3),
+        _ => None,
+    }
+}
+
+/// [`game_for_package_version`] of the package file at `path`, read from its
+/// first 8 bytes (tag, then the version in the low 16 bits). `None` for
+/// anything else, including compressed `.uz2` files.
+pub fn package_game(path: &Path) -> Option<Game> {
+    use std::io::Read;
+    let mut head = [0u8; 8];
+    std::fs::File::open(path).ok()?.read_exact(&mut head).ok()?;
+    if u32::from_le_bytes([head[0], head[1], head[2], head[3]]) != 0x9E2A_83C1 {
+        return None;
+    }
+    game_for_package_version(i32::from(u16::from_le_bytes([head[4], head[5]])))
+}
+
+/// Package folders of this machine's install of `game` (detected once from
+/// the Steam libraries under `$HOME`), for resolving stock packages a mod
+/// outside the install imports. Empty when there is no install, or when
+/// `UNREALIZER_NO_GAME_SEARCH` is set.
+pub fn install_search_dirs(game: Game) -> Vec<PathBuf> {
+    static DIRS: std::sync::OnceLock<Vec<(Game, Vec<PathBuf>)>> = std::sync::OnceLock::new();
+    if std::env::var_os("UNREALIZER_NO_GAME_SEARCH").is_some() {
+        return Vec::new();
+    }
+    DIRS.get_or_init(|| {
+        let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+        else {
+            return Vec::new();
+        };
+        let mut out: Vec<(Game, Vec<PathBuf>)> = Vec::new();
+        for install in detect_installs(&default_steam_roots(Path::new(&home)), &[]) {
+            if !out.iter().any(|(g, _)| *g == install.game) {
+                out.push((
+                    install.game,
+                    crate::convert::map::expand_search_dir(&install.root),
+                ));
+            }
+        }
+        out
+    })
+    .iter()
+    .find(|(g, _)| *g == game)
+    .map(|(_, dirs)| dirs.clone())
+    .unwrap_or_default()
+}
+
 /// Whether a planned file can be produced today.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", content = "reason", rename_all = "snake_case")]
@@ -599,6 +655,24 @@ mod tests {
         let found = detect_installs(&[steam], &[]);
         let games: Vec<Game> = found.iter().map(|f| f.game).collect();
         assert_eq!(games, vec![Game::Ut99, Game::Ut3]);
+    }
+
+    #[test]
+    fn package_versions_map_to_their_game() {
+        assert_eq!(game_for_package_version(69), Some(Game::Ut99));
+        assert_eq!(game_for_package_version(128), Some(Game::Ut2004));
+        assert_eq!(game_for_package_version(512), Some(Game::Ut3));
+        assert_eq!(game_for_package_version(151), None);
+        let dir = tmp("pkgver");
+        let pkg = dir.join("A.usx");
+        let mut head = 0x9E2A_83C1u32.to_le_bytes().to_vec();
+        head.extend_from_slice(&128u16.to_le_bytes());
+        head.extend_from_slice(&29u16.to_le_bytes());
+        std::fs::write(&pkg, &head).unwrap();
+        assert_eq!(package_game(&pkg), Some(Game::Ut2004));
+        std::fs::write(&pkg, b"[Public]\n").unwrap();
+        assert_eq!(package_game(&pkg), None);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

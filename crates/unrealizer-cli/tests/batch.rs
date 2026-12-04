@@ -133,6 +133,8 @@ fn batch_check_reads_without_converting() {
         .arg("-o")
         .arg(&out)
         .arg("--check")
+        // Keep `missing_dependencies` independent of the games installed here.
+        .env("UNREALIZER_NO_GAME_SEARCH", "1")
         .output()
         .unwrap();
     assert!(

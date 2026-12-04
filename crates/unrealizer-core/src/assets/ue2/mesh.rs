@@ -1,8 +1,9 @@
 //! UE2 `USkeletalMesh` deserialization (UEViewer `UnMesh2.h` /
 //! `UnMesh2.cpp`): float positions and UVs, `FVertInfluence` skinning, and the
-//! embedded reference skeleton. LOD models are parsed structurally but geometry
-//! is built from the base mesh (the path UEViewer's `ConvertBaseMesh` uses);
-//! soft/rigid section geometry is deferred to a later phase.
+//! embedded reference skeleton. Geometry is built from the base mesh (the path
+//! UEViewer's `ConvertBaseMesh` uses). Packages whose base mesh TLazyArrays
+//! were stripped fall back to LOD 0's render data (skinning stream + rigid
+//! vertex stream), decoded the way the engine's renderer reads it.
 //!
 //! UE2 stores no X-mirror (that is a UE1-only quirk), and `VTriangle` indices
 //! are used in stored order (no wedge swap), so data enters IR as-is.
@@ -24,14 +25,14 @@ use super::{
 
 /// `FMeshWedge` (UE2): a vertex reference with float UVs.
 struct RawWedge {
-    i_vertex: u16,
+    i_vertex: u32,
     u: f32,
     v: f32,
 }
 
 /// `VTriangle`: three wedge indices + material slots + smoothing groups.
 struct RawTriangle {
-    wedge_index: [u16; 3],
+    wedge_index: [u32; 3],
     mat_index: u8,
     _aux_mat_index: u8,
     _smoothing_groups: u32,
@@ -40,8 +41,33 @@ struct RawTriangle {
 /// `FVertInfluence`: one (weight, point, bone) influence.
 struct RawInfluence {
     weight: f32,
-    point_index: u16,
+    point_index: u32,
     bone_index: u16,
+}
+
+/// `FSkelMeshSection` fields used to rebuild faces from LOD render data
+/// (engine order: MaterialIndex, FirstIndex, MinIndex, MaxIndex, TotalVerts,
+/// MaxInfluences, ShaderIndex, FirstFace, TotalFaces).
+struct RawSection {
+    material_index: u16,
+    first_index: u16,
+    /// `MaxInfluences`, reused by rigid sections as the bone index.
+    bone_index: u16,
+    first_face: u16,
+    num_faces: u16,
+}
+
+/// Render data of LOD 0, used when the base mesh TLazyArrays are empty.
+#[derive(Default)]
+struct LodRenderData {
+    skinning: Vec<u32>,
+    skin_points: Vec<FVector>,
+    smooth_sections: Vec<RawSection>,
+    rigid_sections: Vec<RawSection>,
+    smooth_indices: Vec<u16>,
+    rigid_indices: Vec<u16>,
+    /// `FAnimMeshVertex` position and UV (reference pose, mesh space).
+    rigid_verts: Vec<([f32; 3], [f32; 2])>,
 }
 
 /// `FMeshMaterial`: poly flags + texture index (same as UE1).
@@ -101,6 +127,17 @@ pub(super) fn parse_skeletal_mesh(
     export: &ExportEntry,
     data: &[u8],
 ) -> Result<(IrSkeletalMesh, i32)> {
+    parse_skeletal_mesh_with(pkg, export, data, false)
+}
+
+/// `force_lod_geometry` builds from LOD 0 render data even when the base mesh
+/// is present (tests compare both paths on stock meshes).
+fn parse_skeletal_mesh_with(
+    pkg: &Package,
+    export: &ExportEntry,
+    data: &[u8],
+    force_lod_geometry: bool,
+) -> Result<(IrSkeletalMesh, i32)> {
     let SkeletalHeader {
         mut r,
         version,
@@ -155,14 +192,22 @@ pub(super) fn parse_skeletal_mesh(
             let _f338 = r.read_i32()?;
         }
         // Modern layout: LODModels, then the base mesh TLazyArrays.
-        read_lod_models(&mut r)?;
+        let lod0 = read_lod_models(&mut r)?;
         let _f224 = read_object_ref(&mut r)?;
-        let points = read_fvector_tlazy(&mut r)?;
-        let wedges = read_wedges_tlazy(&mut r)?;
-        let triangles = read_triangles_tlazy(&mut r)?;
-        let influences = read_influences_tlazy(&mut r)?;
+        let mut points = read_fvector_tlazy(&mut r)?;
+        let mut wedges = read_wedges_tlazy(&mut r)?;
+        let mut triangles = read_triangles_tlazy(&mut r)?;
+        let mut influences = read_influences_tlazy(&mut r)?;
         let _collapse_wedge = read_u16_tlazy(&mut r)?;
         let _f1c8 = read_u16_tlazy(&mut r)?;
+
+        // Some shipped packages strip the editable TLazyArrays (base mesh and
+        // LOD wedges/faces/influences); only LOD render data is left.
+        if wedges.is_empty() || force_lod_geometry {
+            if let Some(lod) = lod0 {
+                (points, wedges, triangles, influences) = lod_render_geometry(&lod);
+            }
+        }
 
         build_mesh(
             export, skeleton, points, wedges, triangles, influences, materials, textures,
@@ -236,7 +281,7 @@ fn read_wedges_tlazy(r: &mut PkgReader<'_>) -> Result<Vec<RawWedge>> {
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         out.push(RawWedge {
-            i_vertex: r.read_u16()?,
+            i_vertex: r.read_u16()? as u32,
             u: r.read_f32()?,
             v: r.read_f32()?,
         });
@@ -249,7 +294,11 @@ fn read_triangles_tlazy(r: &mut PkgReader<'_>) -> Result<Vec<RawTriangle>> {
     let mut out = Vec::with_capacity(count);
     for _ in 0..count {
         out.push(RawTriangle {
-            wedge_index: [r.read_u16()?, r.read_u16()?, r.read_u16()?],
+            wedge_index: [
+                r.read_u16()? as u32,
+                r.read_u16()? as u32,
+                r.read_u16()? as u32,
+            ],
             mat_index: r.read_u8()?,
             _aux_mat_index: r.read_u8()?,
             _smoothing_groups: r.read_u32()?,
@@ -264,7 +313,7 @@ fn read_influences_tlazy(r: &mut PkgReader<'_>) -> Result<Vec<RawInfluence>> {
     for _ in 0..count {
         out.push(RawInfluence {
             weight: r.read_f32()?,
-            point_index: r.read_u16()?,
+            point_index: r.read_u16()? as u32,
             bone_index: r.read_u16()?,
         });
     }
@@ -363,29 +412,43 @@ fn read_ref_skeleton(r: &mut PkgReader<'_>, pkg: &Package) -> Result<IrSkeleton>
     Ok(skeleton)
 }
 
-/// Consume one `FStaticLODModel`. Geometry is deferred; the byte layout is
-/// still parsed exactly so packages with LODs do not misalign the reader.
-fn read_lod_models(r: &mut PkgReader<'_>) -> Result<()> {
+/// Consume every `FStaticLODModel`, keeping LOD 0's render data (sections,
+/// index buffers, skinning stream and rigid vertex stream). The editable
+/// TLazyArrays are skipped; the byte layout is parsed exactly so packages with
+/// LODs do not misalign the reader.
+fn read_lod_models(r: &mut PkgReader<'_>) -> Result<Option<LodRenderData>> {
     let count = ensure_count(r.read_array_count()?, "LOD models")?;
+    let mut lod0 = None;
     for _ in 0..count {
-        let skinning = r.read_array_count()?;
-        skip_fixed(r, skinning, 4)?; // TArray<uint32> SkinningData
-        let skin_points = r.read_array_count()?;
-        skip_fixed(r, skin_points, 16)?; // FSkinPoint = FVector + FMeshNorm(uint32)
+        let mut lod = LodRenderData::default();
+        let skinning = ensure_count(r.read_array_count()?, "skinning data")?;
+        for _ in 0..skinning {
+            lod.skinning.push(r.read_u32()?);
+        }
+        let skin_points = ensure_count(r.read_array_count()?, "skin points")?;
+        for _ in 0..skin_points {
+            // FSkinPoint = FVector + FMeshNorm(uint32)
+            lod.skin_points.push(r.read_fvector()?);
+            let _normal = r.read_u32()?;
+        }
         let _num_soft_wedges = r.read_i32()?;
-        let soft = r.read_array_count()?;
-        skip_fixed(r, soft, 18)?; // FSkelMeshSection = 9 * uint16
-        let rigid = r.read_array_count()?;
-        skip_fixed(r, rigid, 18)?;
-        skip_raw_index_buffer(r)?; // SoftIndices
-        skip_raw_index_buffer(r)?; // RigidIndices
-                                   // FSkinVertexStream: Revision, f18, f1C, Verts.
+        lod.smooth_sections = read_sections(r)?;
+        lod.rigid_sections = read_sections(r)?;
+        lod.smooth_indices = read_raw_index_buffer(r)?; // SoftIndices
+        lod.rigid_indices = read_raw_index_buffer(r)?; // RigidIndices
+                                                       // FSkinVertexStream: Revision, f18, f1C, Verts.
         let _revision = r.read_i32()?;
         let _f18 = r.read_i32()?;
         let _f1c = r.read_i32()?;
-        let verts = r.read_array_count()?;
-        skip_fixed(r, verts, 32)?; // FAnimMeshVertex = Pos + Norm + UV(float)
-                                   // TLazyArrays.
+        let verts = ensure_count(r.read_array_count()?, "rigid verts")?;
+        for _ in 0..verts {
+            // FAnimMeshVertex = Pos + Norm + UV(float)
+            let pos = r.read_fvector()?;
+            let _norm = r.read_fvector()?;
+            let uv = [r.read_f32()?, r.read_f32()?];
+            lod.rigid_verts.push(([pos.x, pos.y, pos.z], uv));
+        }
+        // TLazyArrays.
         let inf = read_lazy_count(r)?;
         skip_fixed(r, inf, 8)?; // FVertInfluence
         let wedges = read_lazy_count(r)?;
@@ -403,8 +466,36 @@ fn read_lod_models(r: &mut PkgReader<'_>) -> Result<()> {
         if r.pkg().header.uses_int32_indices() {
             skip_uc2_lod_tail(r)?;
         }
+        if lod0.is_none() {
+            lod0 = Some(lod);
+        }
     }
-    Ok(())
+    Ok(lod0)
+}
+
+/// `TArray<FSkelMeshSection>` (9 * uint16 each).
+fn read_sections(r: &mut PkgReader<'_>) -> Result<Vec<RawSection>> {
+    let count = ensure_count(r.read_array_count()?, "LOD sections")?;
+    let mut out = Vec::with_capacity(count.min(4096));
+    for _ in 0..count {
+        let material_index = r.read_u16()?;
+        let first_index = r.read_u16()?;
+        let _min_index = r.read_u16()?;
+        let _max_index = r.read_u16()?;
+        let _total_verts = r.read_u16()?;
+        let bone_index = r.read_u16()?;
+        let _shader_index = r.read_u16()?;
+        let first_face = r.read_u16()?;
+        let num_faces = r.read_u16()?;
+        out.push(RawSection {
+            material_index,
+            first_index,
+            bone_index,
+            first_face,
+            num_faces,
+        });
+    }
+    Ok(out)
 }
 
 /// UC2 (UE2X) extends `FStaticLODModel` with Xbox render data (UEViewer
@@ -441,11 +532,157 @@ fn skip_uc2_lod_tail(r: &mut PkgReader<'_>) -> Result<()> {
     Ok(())
 }
 
-fn skip_raw_index_buffer(r: &mut PkgReader<'_>) -> Result<()> {
-    let count = r.read_array_count()?;
-    skip_fixed(r, count, 2)?; // TArray<uint16>
+/// `FRawIndexBuffer`: TArray<uint16> + Revision.
+fn read_raw_index_buffer(r: &mut PkgReader<'_>) -> Result<Vec<u16>> {
+    let indices = read_u16_array(r)?;
     let _revision = r.read_i32()?;
-    Ok(())
+    Ok(indices)
+}
+
+/// Base-mesh style geometry: points, wedges, triangles, influences.
+type BaseGeometry = (
+    Vec<FVector>,
+    Vec<RawWedge>,
+    Vec<RawTriangle>,
+    Vec<RawInfluence>,
+);
+
+/// Rebuild base-mesh style points/wedges/triangles/influences (one point per
+/// render vertex) from LOD render data, as the engine draws it:
+/// smooth sections index the vertices the `SkinningStream` expands to, rigid
+/// sections index `RigidVertexStream` and follow one bone. Both store
+/// reference-pose, mesh-space positions.
+fn lod_render_geometry(lod: &LodRenderData) -> BaseGeometry {
+    let mut points = Vec::new();
+    let mut wedges = Vec::new();
+    let mut triangles = Vec::new();
+    let mut influences = Vec::new();
+
+    // SkinningStream (UnSkeletalTools CreateSkinningStream): per wedge either
+    // 0xFnnnnnnn = copy the n/6-th stored vertex, then U, V; or influence
+    // dwords [bit31 store flag | (count-1) << 28 | weight*65535 << 12 |
+    // bone*6], then U, V. Each non-copy wedge consumes the next SkinPoint.
+    // 0xFFFFFFFF ends the stream.
+    let s = &lod.skinning;
+    let mut stored: Vec<(u32, usize, usize)> = Vec::new(); // (point, first inf, inf count)
+    let mut next_point = 0usize;
+    let mut i = 0usize;
+    while let Some(&dw) = s.get(i) {
+        if dw == 0xFFFF_FFFF {
+            break;
+        }
+        let (point, uv_at) = if dw >= 0xF000_0000 {
+            let Some(&(point, first, count)) = stored.get(((dw & 0x0FFF_FFFF) / 6) as usize) else {
+                break;
+            };
+            let p = points.len() as u32;
+            points.push(points[point as usize]);
+            for k in first..first + count {
+                let inf: &RawInfluence = &influences[k];
+                let (weight, bone_index) = (inf.weight, inf.bone_index);
+                influences.push(RawInfluence {
+                    weight,
+                    point_index: p,
+                    bone_index,
+                });
+            }
+            (p, i + 1)
+        } else {
+            let count = (((dw >> 28) & 7) + 1) as usize;
+            let Some(pos) = lod.skin_points.get(next_point) else {
+                break;
+            };
+            next_point += 1;
+            let p = points.len() as u32;
+            points.push(*pos);
+            let first = influences.len();
+            for &w in s.iter().skip(i).take(count) {
+                influences.push(RawInfluence {
+                    weight: ((w & 0x0FFF_FFFF) >> 12) as f32 / 65535.0,
+                    point_index: p,
+                    bone_index: ((w & 0x0FFF) / 6) as u16,
+                });
+            }
+            if dw & 0x8000_0000 != 0 {
+                stored.push((p, first, influences.len() - first));
+            }
+            (p, i + count)
+        };
+        let (Some(&u), Some(&v)) = (s.get(uv_at), s.get(uv_at + 1)) else {
+            points.pop();
+            break;
+        };
+        wedges.push(RawWedge {
+            i_vertex: point,
+            u: f32::from_bits(u),
+            v: f32::from_bits(v),
+        });
+        i = uv_at + 2;
+    }
+    let smooth_wedges = wedges.len() as u32;
+    for sec in &lod.smooth_sections {
+        let first = sec.first_face as usize * 3;
+        let run = lod
+            .smooth_indices
+            .get(first..first + sec.num_faces as usize * 3)
+            .unwrap_or(&[]);
+        for tri in run.as_chunks::<3>().0 {
+            if tri.iter().all(|&w| (w as u32) < smooth_wedges) {
+                triangles.push(RawTriangle {
+                    wedge_index: [tri[0] as u32, tri[1] as u32, tri[2] as u32],
+                    mat_index: sec.material_index as u8,
+                    _aux_mat_index: 0,
+                    _smoothing_groups: 0,
+                });
+            }
+        }
+    }
+
+    // Rigid sections: one render vertex per referenced (stream vertex, bone).
+    let mut rigid_map: HashMap<(u16, u16), u32> = HashMap::new();
+    for sec in &lod.rigid_sections {
+        let first = sec.first_index as usize;
+        let run = lod
+            .rigid_indices
+            .get(first..first + sec.num_faces as usize * 3)
+            .unwrap_or(&[]);
+        for tri in run.as_chunks::<3>().0 {
+            let mut wedge_index = [0u32; 3];
+            for (dst, &vi) in wedge_index.iter_mut().zip(tri) {
+                let Some(&(pos, uv)) = lod.rigid_verts.get(vi as usize) else {
+                    continue;
+                };
+                *dst = *rigid_map.entry((vi, sec.bone_index)).or_insert_with(|| {
+                    let p = points.len() as u32;
+                    points.push(FVector {
+                        x: pos[0],
+                        y: pos[1],
+                        z: pos[2],
+                    });
+                    influences.push(RawInfluence {
+                        weight: 1.0,
+                        point_index: p,
+                        bone_index: sec.bone_index,
+                    });
+                    wedges.push(RawWedge {
+                        i_vertex: p,
+                        u: uv[0],
+                        v: uv[1],
+                    });
+                    wedges.len() as u32 - 1
+                });
+            }
+            if tri.iter().all(|&vi| (vi as usize) < lod.rigid_verts.len()) {
+                triangles.push(RawTriangle {
+                    wedge_index,
+                    mat_index: sec.material_index as u8,
+                    _aux_mat_index: 0,
+                    _smoothing_groups: 0,
+                });
+            }
+        }
+    }
+    (points, wedges, triangles, influences)
 }
 
 // ---------------------------------------------------------------------------
@@ -506,9 +743,7 @@ fn build_mesh(
             order.push(tri.mat_index);
             Vec::new()
         });
-        slot.push(tri.wedge_index[0] as u32);
-        slot.push(tri.wedge_index[1] as u32);
-        slot.push(tri.wedge_index[2] as u32);
+        slot.extend(tri.wedge_index);
     }
     let mut indices = Vec::new();
     for mat in order {
@@ -541,4 +776,133 @@ fn build_mesh(
 /// to the slice end (consuming the deferred collision/physics tail).
 fn skip_to_export_end(r: &mut PkgReader<'_>) -> Result<()> {
     r.seek(r.len() as u64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vector(x: f32, y: f32, z: f32) -> FVector {
+        FVector { x, y, z }
+    }
+
+    fn section(material_index: u16, first: u16, bone_index: u16, num_faces: u16) -> RawSection {
+        RawSection {
+            material_index,
+            first_index: first * 3,
+            bone_index,
+            first_face: first,
+            num_faces,
+        }
+    }
+
+    #[test]
+    fn decodes_skinning_stream_and_rigid_sections() {
+        let f = |x: f32| x.to_bits();
+        let lod = LodRenderData {
+            skinning: vec![
+                // Wedge 0: one influence (bone 2), stored for reuse.
+                0x8000_0000 | (65535 << 12) | (2 * 6),
+                f(0.1),
+                f(0.2),
+                // Wedge 1: two influences, bones 1 and 3, half each.
+                0x1000_0000 | (32768 << 12) | 6,
+                (32767 << 12) | (3 * 6),
+                f(0.3),
+                f(0.4),
+                // Wedge 2: copy of stored vertex 0 with its own UV.
+                0xF000_0000,
+                f(0.5),
+                f(0.6),
+                0xFFFF_FFFF,
+            ],
+            skin_points: vec![vector(1.0, 2.0, 3.0), vector(4.0, 5.0, 6.0)],
+            smooth_sections: vec![section(1, 0, 0, 1)],
+            rigid_sections: vec![section(0, 0, 7, 1)],
+            smooth_indices: vec![0, 1, 2],
+            rigid_indices: vec![1, 0, 1],
+            rigid_verts: vec![([7.0, 8.0, 9.0], [0.7, 0.8]), ([1.0, 1.0, 1.0], [0.0, 0.0])],
+        };
+        let (points, wedges, triangles, influences) = lod_render_geometry(&lod);
+
+        assert_eq!(wedges.len(), 5);
+        assert_eq!(points[wedges[2].i_vertex as usize], vector(1.0, 2.0, 3.0));
+        assert_eq!((wedges[2].u, wedges[2].v), (0.5, 0.6));
+        assert_eq!(points[wedges[1].i_vertex as usize], vector(4.0, 5.0, 6.0));
+        let bones = |p: u32| {
+            influences
+                .iter()
+                .filter(|i| i.point_index == p)
+                .map(|i| (i.bone_index, (i.weight * 100.0).round() as i32))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(bones(wedges[0].i_vertex), vec![(2, 100)]);
+        assert_eq!(bones(wedges[1].i_vertex), vec![(1, 50), (3, 50)]);
+        assert_eq!(bones(wedges[2].i_vertex), vec![(2, 100)]);
+
+        assert_eq!(triangles.len(), 2);
+        assert_eq!(triangles[0].wedge_index, [0, 1, 2]);
+        assert_eq!(triangles[0].mat_index, 1);
+        // Rigid: stream vertices 1 and 0 become new wedges 3 and 4 on bone 7.
+        assert_eq!(triangles[1].wedge_index, [3, 4, 3]);
+        assert_eq!(triangles[1].mat_index, 0);
+        assert_eq!(points[wedges[4].i_vertex as usize], vector(7.0, 8.0, 9.0));
+        assert_eq!(bones(wedges[3].i_vertex), vec![(7, 100)]);
+    }
+
+    /// On a stock mesh (base mesh present) the LOD 0 render-data path must
+    /// rebuild the same faces (positions, UVs, materials) and main bones as
+    /// the base mesh. Weights differ slightly: the stream stores 16-bit
+    /// weights and the LOD build drops tiny influences.
+    #[test]
+    fn lod_render_geometry_matches_base_mesh_on_real_character() {
+        let Some(path) =
+            crate::test_support::test_asset(env!("CARGO_MANIFEST_DIR"), "HumanFemaleA.ukx")
+        else {
+            return;
+        };
+        let bytes = std::fs::read(&path).expect("read HumanFemaleA.ukx");
+        let pkg = Package::parse(&bytes).expect("parse");
+        let mut checked = 0;
+        for export in &pkg.exports {
+            if !crate::assets::common::export_class_name(&pkg, export)
+                .eq_ignore_ascii_case("SkeletalMesh")
+            {
+                continue;
+            }
+            let (base, _) = parse_skeletal_mesh_with(&pkg, export, &bytes, false).unwrap();
+            let (lod, _) = parse_skeletal_mesh_with(&pkg, export, &bytes, true).unwrap();
+            assert_eq!(base.materials.len(), lod.materials.len());
+            // Triangles as (material, [(position, uv, main bone); 3]), sorted.
+            let tris = |m: &IrSkeletalMesh| {
+                let key = |v: u32| {
+                    let v = &m.vertices[v as usize];
+                    (
+                        v.position.map(|c| (c * 100.0).round() as i64),
+                        v.uv.map(|c| (c * 10000.0).round() as i64),
+                        v.influences.first().map(|i| i.bone),
+                    )
+                };
+                let mut out = Vec::new();
+                for sec in &m.sections {
+                    let first = sec.first_index as usize;
+                    let run = &m.indices[first..first + sec.index_count as usize];
+                    for t in run.as_chunks::<3>().0 {
+                        let mut k = [key(t[0]), key(t[1]), key(t[2])];
+                        // Rotate so the smallest key leads (winding preserved).
+                        let min = (0..3).min_by_key(|&i| k[i]).unwrap();
+                        k.rotate_left(min);
+                        out.push((sec.material_index, k));
+                    }
+                }
+                out.sort();
+                out
+            };
+            let (a, b) = (tris(&base), tris(&lod));
+            assert!(!a.is_empty());
+            assert!(a == b, "{}", export.object_name);
+            checked += 1;
+        }
+        assert!(checked > 0);
+    }
 }

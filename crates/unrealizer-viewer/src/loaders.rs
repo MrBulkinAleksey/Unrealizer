@@ -1111,9 +1111,35 @@ fn from_character(
         .iter()
         .map(|a| a.name.clone())
         .collect();
+    // UE2 RotOrigin tilt (pitch/roll): stand the mesh up like the engine and
+    // the glTF export do.
+    let base = character
+        .mesh
+        .legacy_placement
+        .and_then(|p| p.upright_rotator())
+        .map_or(Mat4::IDENTITY, |[pitch, yaw, roll]| {
+            let [x, y, z] = unrealizer_core::ir::math::rotator_axes(pitch, yaw, roll);
+            Mat4::from_cols(
+                Vec3::from(x).extend(0.0),
+                Vec3::from(y).extend(0.0),
+                Vec3::from(z).extend(0.0),
+                glam::Vec4::W,
+            )
+        });
+    if base != Mat4::IDENTITY {
+        for p in &mut view.positions {
+            *p = base.transform_point3(Vec3::from(*p)).to_array();
+        }
+        for n in &mut view.normals {
+            *n = base.transform_vector3(Vec3::from(*n)).to_array();
+        }
+        for b in &mut view.bones {
+            b.position = base.transform_point3(b.position);
+        }
+    }
     view.skin =
         crate::anim::Skin::from_ir(&character.mesh, &character.skeleton, &character.animations)
-            .map(Arc::new);
+            .map(|skin| Arc::new(skin.with_base(base)));
     view
 }
 
@@ -1954,6 +1980,21 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
         })
         .unwrap_or_default();
     let joint_count = joint_slot.len();
+    // Joints inherit the transform of their non-joint ancestors (an armature
+    // object's tilt, or Unrealizer's UE2 RotOrigin tilt on the mesh node);
+    // glTF draws the skinned mesh with it, so the bind pose takes it too.
+    let skin_root = primary_skin
+        .as_ref()
+        .and_then(|s| {
+            s.joints().find(|j| {
+                !parent_of
+                    .get(&j.index())
+                    .is_some_and(|p| joint_slot.contains_key(p))
+            })
+        })
+        .and_then(|j| parent_of.get(&j.index()))
+        .and_then(|p| world.get(p).copied())
+        .unwrap_or(Mat4::IDENTITY);
 
     let mut needs_default_material = false;
     let mut computed_normals = false;
@@ -1962,13 +2003,14 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
 
     for node in doc.nodes() {
         let Some(mesh) = node.mesh() else { continue };
-        // Skinned meshes are drawn in bind pose, which glTF defines in the
-        // mesh's own space; only rigid meshes take the node transform.
+        // Skinned meshes are drawn in bind pose: the mesh's own space placed
+        // by the joints' non-joint ancestors; rigid meshes take the node
+        // transform.
         let xf = if node
             .skin()
             .is_some_and(|s| Some(s.index()) == primary_skin_idx)
         {
-            Mat4::IDENTITY
+            skin_root
         } else {
             world.get(&node.index()).copied().unwrap_or(Mat4::IDENTITY)
         };
@@ -2168,7 +2210,7 @@ fn load_gltf(path: &Path) -> anyhow::Result<ViewMesh> {
             vertex_influences,
             anims,
         )
-        .map(Arc::new);
+        .map(|sk| Arc::new(sk.with_base(skin_root)));
         if let Some(sk) = &out.skin {
             out.animation_names = sk.animations.iter().map(|a| a.name.clone()).collect();
         }

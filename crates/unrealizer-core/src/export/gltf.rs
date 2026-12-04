@@ -213,11 +213,19 @@ fn build_character_document(character: &IrCharacter, bin_uri: &str) -> (Document
     if mesh_children.is_empty() {
         mesh_children = vec![1];
     }
+    // A UE2 RotOrigin tilt stands the model up: the root bones inherit it
+    // from this node (a skinned mesh follows its joints, not its own node).
+    let upright = character
+        .mesh
+        .legacy_placement
+        .and_then(|p| p.upright_rotator())
+        .map(rotator_to_gltf_quat);
     nodes.push(GltfNode {
         name: Some(character.mesh.name.clone()),
         mesh: Some(mesh_index),
         skin: Some(0),
         children: Some(mesh_children),
+        rotation: upright,
         ..Default::default()
     });
     for (i, bone) in character.skeleton.bones.iter().enumerate() {
