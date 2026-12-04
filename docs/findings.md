@@ -727,3 +727,18 @@ gives a run on the same commit right away.
   loose files (the PS2 disc root, an unpacked `PSX2LINS.UMD`).
 - A full UT99 install takes about 3 minutes through the sweep (batch 131 s, 719
   renders in under a minute, 8 jobs).
+
+## UE1 short palettes (UT99 build 222 menus, 2026-12-03)
+
+- **A `UPalette` can hold fewer than 256 colors.** UT99 prototype build 222
+  ships 61 menu textures (43 in `UMenu.u`, e.g. `ChkChecked`; 18 in
+  `UWindow.u`, e.g. `MenuBar`) whose palettes store 4-5 `FColor`s. The game
+  loads them. Unrealizer 0.3.3 and umodel both rejected them; the reader now
+  accepts 1-256 colors and pads the rest with zeroed `FColor`s (black,
+  alpha 0) before the usual P8 alpha rules run, so an all-alpha-0 short
+  palette still comes out opaque. 0 or more than 256 colors is still an error.
+- Checked with `unrealizer batch` on the build 222 `System` folder: both
+  packages convert fully, and all 95 of their textures match the reference
+  PNGs RGB-for-RGB (a standalone decoder that pads with black and matched
+  umodel on every normal texture). The same research found no short palettes
+  in build 221 or retail UT99 (about 17,000 textures).

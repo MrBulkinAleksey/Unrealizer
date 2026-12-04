@@ -457,7 +457,12 @@ fn grayscale_palette() -> Vec<[u8; 4]> {
     (0..=255).map(|i| [i, i, i, 255]).collect()
 }
 
-/// Read the referenced `UPalette` export's 256 RGBA colors.
+/// Read the referenced `UPalette` export's RGBA colors, always returning 256
+/// entries. Real packages can store fewer: UT99 build 222 `UMenu.u` and
+/// `UWindow.u` ship menu textures whose palettes hold 4-5 colors and that the
+/// game loads fine. Missing entries are padded with zeroed `FColor`s (black,
+/// alpha 0) so the usual P8 alpha rules in [`fix_palette_alpha`] apply to
+/// them like any stored entry.
 fn read_palette_export(pkg: &Package, data: &[u8], export_index: u32) -> Result<Vec<[u8; 4]>> {
     let export = pkg
         .exports
@@ -471,18 +476,19 @@ fn read_palette_export(pkg: &Package, data: &[u8], export_index: u32) -> Result<
     skip_property_list(&mut r, pkg)?; // UPalette has no script properties
 
     let count = ensure_count(r.read_array_count()?, "palette colors")?;
-    if count != 256 {
+    if !(1..=256).contains(&count) {
         return Err(ParseError::InvalidData {
             offset: 0,
-            message: format!("UE1 palette has {count} colors, expected 256"),
+            message: format!("UE1 palette has {count} colors, expected 1-256"),
         });
     }
 
-    let mut palette = Vec::with_capacity(count);
+    let mut palette = Vec::with_capacity(256);
     for _ in 0..count {
         let color = r.read_fcolor()?;
         palette.push([color.r, color.g, color.b, color.a]);
     }
+    palette.resize(256, [0, 0, 0, 0]);
     Ok(palette)
 }
 
@@ -637,6 +643,72 @@ mod tests {
             source_dir: None,
         };
         (pkg, w.into_bytes())
+    }
+
+    /// A UE1 package whose exports are `UPalette`s with the given colors.
+    fn build_ue1_palette_pkg(palettes: &[Vec<[u8; 4]>]) -> (Package, Vec<u8>) {
+        use crate::binary::BinaryWriter;
+        use crate::package::compact_index::write_compact_index;
+        use crate::package::{ExportEntry, ObjectRef};
+
+        let (mut pkg, _) = build_ue2_texture_pkg(&[]);
+        pkg.header.generation = EngineGeneration::Ue1;
+        pkg.header.version = 69;
+        let mut w = BinaryWriter::new();
+        for (i, colors) in palettes.iter().enumerate() {
+            let off = w.position() as i64;
+            w.write_u8(0); // "None": UPalette has no script properties
+            write_compact_index(&mut w, colors.len() as i32);
+            for c in colors {
+                w.write_bytes(c);
+            }
+            pkg.exports.push(ExportEntry {
+                class: ObjectRef::Import(0),
+                super_field: ObjectRef::Null,
+                archetype: ObjectRef::Null,
+                outer: ObjectRef::Null,
+                object_name: format!("Pal{i}"),
+                flags: 0,
+                serial_size: w.position() as i64 - off,
+                serial_offset: off,
+            });
+        }
+        (pkg, w.into_bytes())
+    }
+
+    #[test]
+    fn short_ue1_palette_is_padded_to_256_black_entries() {
+        // UT99 build 222 UMenu/UWindow menu textures store 4-5 colors.
+        let short = vec![
+            [10, 20, 30, 0],
+            [40, 50, 60, 0],
+            [70, 80, 90, 0],
+            [100, 110, 120, 0],
+            [130, 140, 150, 0],
+        ];
+        let (pkg, data) = build_ue1_palette_pkg(&[short.clone(), vec![[1, 2, 3, 4]; 256]]);
+
+        let mut pal = read_palette_export(&pkg, &data, 0).unwrap();
+        assert_eq!(pal.len(), 256);
+        assert_eq!(&pal[..5], &short[..]);
+        assert!(pal[5..].iter().all(|c| *c == [0, 0, 0, 0]));
+        // Stored entries all have alpha 0, so the opaque quirk covers padding too.
+        fix_palette_alpha(&mut pal, false);
+        assert_eq!(pal[4], [130, 140, 150, 255]);
+        assert_eq!(pal[200], [0, 0, 0, 255]);
+
+        // Full palettes read unchanged.
+        assert_eq!(
+            read_palette_export(&pkg, &data, 1).unwrap(),
+            vec![[1, 2, 3, 4]; 256]
+        );
+    }
+
+    #[test]
+    fn empty_or_oversized_ue1_palette_is_rejected() {
+        let (pkg, data) = build_ue1_palette_pkg(&[vec![], vec![[0; 4]; 257]]);
+        assert!(read_palette_export(&pkg, &data, 0).is_err());
+        assert!(read_palette_export(&pkg, &data, 1).is_err());
     }
 
     #[test]
